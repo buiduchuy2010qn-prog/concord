@@ -1,13 +1,12 @@
 mod chunk;
 pub(crate) mod crypto;
 mod legacy;
-mod udp;
+pub(crate) mod udp;
 pub(crate) mod window;
 
 use std::io;
 use std::sync::Arc;
 
-use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use concord_common::{
     Address, BoxStream, DialCx, Outbound, OutboundInfo, OutboundKind, PacketSession,
@@ -24,9 +23,9 @@ use self::udp::SsUdp;
 use crate::ctx::{BuildCtx, BuildError, Clock};
 use crate::dgram::UdpRelay;
 use crate::lazy::Kick;
-use crate::link::{EnvSlot, shadow_tls_layer};
+use crate::link::shadow_tls_layer;
 use crate::node::{Link, info_for};
-use crate::tlsmap::{TlsSpec, connector, looks_up_ech};
+use crate::tlsmap::{TlsSpec, connector};
 use crate::uot;
 
 struct Shadowsocks {
@@ -70,8 +69,8 @@ impl Outbound for Shadowsocks {
             return uot::session(Box::new(stream), version, hint, self.link.tasks());
         }
         let server = self.link.server_socket(cx).await?;
-        let codec = SsUdp::new(self.key.kind, self.key.key(), self.clock.clone())?
-            .with_identity(self.key.identity_keys());
+        let key = &self.key;
+        let codec = SsUdp::new(key.kind, key.key(), key.identity_keys(), self.clock.clone())?;
         let session = UdpRelay::open(&self.link.egress, cx, server, codec, None).await?;
         Ok(Arc::new(session))
     }
@@ -81,7 +80,6 @@ fn plugin_link(def: &ProxyDef, opts: &SsOpts, ctx: &BuildCtx) -> Result<Link, Bu
     let mut tls = None;
     let mut sni = opts.server.clone();
     let mut transport_host = opts.server.clone();
-    let mut env_slot = None;
     let layers = match &opts.plugin {
         None => Vec::new(),
         Some(SsPlugin::Obfs { mode, host }) => {
@@ -129,11 +127,7 @@ fn plugin_link(def: &ProxyDef, opts: &SsOpts, ctx: &BuildCtx) -> Result<Link, Bu
                     sni: sni.clone(),
                     alpn: node_tls.alpn.clone(),
                 };
-                let slot: EnvSlot = Arc::new(ArcSwapOption::empty());
-                tls = Some(connector(&node_tls, spec, ctx, Some(&slot))?);
-                if looks_up_ech(&node_tls) {
-                    env_slot = Some(slot);
-                }
+                tls = Some(connector(&node_tls, spec, ctx, true)?);
             }
             let options = V2rayPluginOptions {
                 host: plugin.host.clone(),
@@ -176,7 +170,6 @@ fn plugin_link(def: &ProxyDef, opts: &SsOpts, ctx: &BuildCtx) -> Result<Link, Bu
         sni_fallback: sni,
         stack: TransportStack::new(layers, ctx.tasks.clone()),
         transport_host,
-        env_slot,
         ..Link::plain(def, &opts.server, opts.port, &ctx.tasks)
     })
 }

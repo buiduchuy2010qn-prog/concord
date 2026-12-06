@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::future::Future;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,16 +8,16 @@ use bytes::Bytes;
 use rand::RngExt;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until};
+use tokio_util::sync::CancellationToken;
 
 use super::congestion::{Cubic, Rtt};
-use super::meta::{self, Meta};
-use super::packet::{Inbound, PacketUnderlay};
+use super::meta::{self, Kinds, Meta};
+use super::packet::{Datagrams, Inbound, PacketUnderlay};
 use super::underlay::{Event, Out};
 
 const MIN_WINDOW: u32 = 16;
 const TREE: usize = 4096;
 const SEND_QUEUE: usize = 1024;
-const MAX_OPEN_PAYLOAD: usize = meta::MAX_OPEN_PAYLOAD;
 const ACK_DELAY: Duration = Duration::from_millis(1);
 const RETRANSMISSION_CHECK: Duration = Duration::from_millis(10);
 const MIN_OUTPUT: Duration = Duration::from_millis(1);
@@ -31,10 +32,80 @@ const SILENCE_LIMIT: Duration = Duration::from_secs(60);
 const CLOSE_DRAIN: Duration = Duration::from_secs(1);
 const BURST: usize = 128;
 
+pub(crate) enum OutAction {
+    First { data: Vec<u8>, separate_open: bool },
+    Data(Vec<u8>),
+}
+
+/// Role-specific framing and transport hooks for the shared mieru UDP ARQ session.
+pub(crate) trait SessionRole: Send {
+    const KINDS: &'static Kinds;
+    const DEFER_DATA: bool;
+    const REPLY_OPEN_ON_IN: bool;
+
+    fn die(&self) -> &CancellationToken;
+    fn datagrams(&self) -> &Datagrams;
+    fn takes_low_entropy(&self) -> bool {
+        true
+    }
+    fn classify_out(&self, out: Out) -> Option<OutAction>;
+    fn transmit(&self, datagram: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
+    fn reply_detached(&self, datagram: Vec<u8>);
+    fn on_data_in(&mut self, _kind: u8) {}
+    fn on_remove(&self, id: u32);
+}
+
+impl SessionRole for Arc<PacketUnderlay> {
+    const KINDS: &'static Kinds = &meta::CLIENT;
+    const DEFER_DATA: bool = true;
+    const REPLY_OPEN_ON_IN: bool = false;
+
+    fn die(&self) -> &CancellationToken {
+        &self.die
+    }
+
+    fn datagrams(&self) -> &Datagrams {
+        &self.datagrams
+    }
+
+    fn classify_out(&self, out: Out) -> Option<OutAction> {
+        Some(match out {
+            Out::First { data, .. } => OutAction::First {
+                separate_open: meta::separate_open(
+                    self.datagrams.pattern.low_entropy.is_some(),
+                    data.len(),
+                ),
+                data,
+            },
+            Out::Data { data, .. } => OutAction::Data(data),
+            Out::OpenResp { .. } | Out::Close { .. } | Out::CloseAck { .. } => return None,
+        })
+    }
+
+    async fn transmit(&self, datagram: &[u8]) -> io::Result<()> {
+        PacketUnderlay::transmit(self, datagram).await
+    }
+
+    fn reply_detached(&self, datagram: Vec<u8>) {
+        let wire = self.clone();
+        self.tasks.spawn_detached(async move {
+            let _ = wire.transmit(&datagram).await;
+        });
+    }
+
+    fn on_remove(&self, id: u32) {
+        PacketUnderlay::remove(self, id);
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Kind {
     Open,
-    Data(u8),
+    /// `low` is settled where the payload is cut: the other encoding may not fit its size.
+    Data {
+        fragment: u8,
+        low: bool,
+    },
 }
 
 struct Seg {
@@ -48,9 +119,10 @@ struct Seg {
 }
 
 enum End {
-    /// The peer closed the session; data it sent before is still delivered.
-    Peer,
-    Local,
+    /// Closed by either side; data received before is still delivered.
+    Closed,
+    /// What carries the session stopped.
+    Stopped,
     Failed(io::Error),
 }
 
@@ -67,11 +139,10 @@ struct Stats {
     timeouts: u64,
 }
 
-pub(super) struct Session {
+pub(crate) struct Session<R: SessionRole> {
     id: u32,
-    wire: Arc<PacketUnderlay>,
+    role: R,
     events: mpsc::Sender<Event>,
-    out_rx: mpsc::Receiver<Out>,
     in_rx: mpsc::Receiver<Inbound>,
     send_queue: VecDeque<Seg>,
     send_buf: BTreeMap<u32, Seg>,
@@ -99,20 +170,18 @@ fn beat() -> Duration {
     Duration::from_millis(u64::try_from(base + ms).unwrap_or(0))
 }
 
-impl Session {
-    pub(super) fn new(
-        wire: Arc<PacketUnderlay>,
+impl<R: SessionRole> Session<R> {
+    pub(crate) fn new(
+        role: R,
         id: u32,
         events: mpsc::Sender<Event>,
-        out_rx: mpsc::Receiver<Out>,
         in_rx: mpsc::Receiver<Inbound>,
-    ) -> Session {
+    ) -> Session<R> {
         let now = Instant::now();
         Session {
             id,
-            wire,
+            role,
             events,
-            out_rx,
             in_rx,
             send_queue: VecDeque::new(),
             send_buf: BTreeMap::new(),
@@ -135,8 +204,8 @@ impl Session {
         }
     }
 
-    pub(super) async fn run(mut self) {
-        let end = self.drive().await;
+    pub(crate) async fn run(mut self, out_rx: mpsc::Receiver<Out>) {
+        let end = self.drive(out_rx).await;
         tracing::debug!(
             id = self.id,
             sent = self.stats.sent,
@@ -145,36 +214,42 @@ impl Session {
             window = self.cubic.window(),
             "mieru: udp session ended"
         );
+        // The id is free at once; delivering waits on the reader.
+        self.role.on_remove(self.id);
         match end {
-            End::Peer => {
+            End::Closed => {
+                // Only what is still to be read outlives the session; the task's owner stops it.
                 self.ready.push_back(Event::Closed);
-                while let Some(event) = self.ready.pop_front() {
-                    if self.events.send(event).await.is_err() {
+                let (events, ready) = (self.events.clone(), std::mem::take(&mut self.ready));
+                drop(self);
+                for event in ready {
+                    if events.send(event).await.is_err() {
                         break;
                     }
                 }
             }
-            End::Local => {}
+            End::Stopped => {}
             End::Failed(err) => tracing::debug!(%err, id = self.id, "mieru: udp session failed"),
         }
-        self.wire.remove(self.id);
     }
 
-    async fn drive(&mut self) -> End {
+    /// The send queue lives only as long as this loop, so a later write fails even while what
+    /// the peer sent is still being delivered.
+    async fn drive(&mut self, mut out_rx: mpsc::Receiver<Out>) -> End {
         loop {
             if let Err(end) = self.output().await {
                 return end;
             }
-            if let Some(end) = self.finished().await {
+            if let Some(end) = self.finished(&out_rx).await {
                 return end;
             }
             let wake = self.next_wake();
-            let room = self.closing.is_none() && self.send_room();
+            let room = self.send_room() && (self.closing.is_none() || !out_rx.is_empty());
             let events = self.events.clone();
             tokio::select! {
-                () = self.wire.die.cancelled() => return End::Local,
+                () = self.role.die().cancelled() => return End::Stopped,
                 segment = self.in_rx.recv() => {
-                    let Some(segment) = segment else { return End::Local };
+                    let Some(segment) = segment else { return End::Stopped };
                     if let Err(end) = self.input(segment) {
                         return end;
                     }
@@ -185,14 +260,17 @@ impl Session {
                         }
                     }
                 }
-                out = self.out_rx.recv(), if room => match out {
-                    Some(out) => self.accept(out),
-                    None => self.closing = self.closing.or(Some(Instant::now())),
-                },
+                out = out_rx.recv(), if room => {
+                    if let Some(out) = out {
+                        self.accept(out);
+                    }
+                }
                 permit = events.reserve(), if !self.ready.is_empty() => {
                     match (permit, self.ready.pop_front()) {
                         (Ok(permit), Some(event)) => permit.send(event),
-                        _ => self.abandon(),
+                        // A stream that stopped reading ends delivery only; the queue it
+                        // writes to says when the session closes.
+                        _ => self.ready.clear(),
                     }
                 }
                 () = sleep_until(wake) => {}
@@ -200,32 +278,27 @@ impl Session {
         }
     }
 
-    /// The application dropped its end: nothing more is read, and the session winds down.
-    fn abandon(&mut self) {
-        self.ready.clear();
-        if self.closing.is_none() {
-            self.closing = Some(Instant::now());
-        }
-    }
-
     fn accept(&mut self, out: Out) {
-        match out {
-            Out::First { data, .. } => {
+        let Some(action) = self.role.classify_out(out) else {
+            return;
+        };
+        match action {
+            OutAction::First {
+                data,
+                separate_open,
+            } => {
                 if self.opened {
                     return;
                 }
                 self.opened = true;
-                if self.wire.low_entropy() || data.len() > MAX_OPEN_PAYLOAD {
+                if separate_open {
                     self.push(Kind::Open, Vec::new());
                     self.enqueue(&data);
                 } else {
                     self.push(Kind::Open, data);
                 }
             }
-            Out::Data { data, .. } => self.enqueue(&data),
-            Out::Close { .. } | Out::CloseAck { .. } => {
-                self.closing = Some(self.closing.unwrap_or_else(Instant::now));
-            }
+            OutAction::Data(data) => self.enqueue(&data),
         }
     }
 
@@ -243,46 +316,56 @@ impl Session {
         self.next_send = self.next_send.wrapping_add(1);
     }
 
-    /// Room for one more application chunk: all its fragments, with a slot left for the close.
+    /// Room for one more application chunk: its fragments, and the open the first one may add.
     fn send_room(&self) -> bool {
-        let fragments = meta::MAX_PDU.div_ceil(self.wire.fragment_size().max(1));
-        SEND_QUEUE - self.send_queue.len() > fragments
+        let low = self.role.takes_low_entropy();
+        let fragments = meta::MAX_PDU.div_ceil(self.fragment_size(low));
+        SEND_QUEUE.saturating_sub(self.send_queue.len()) > fragments
+    }
+
+    fn fragment_size(&self, low: bool) -> usize {
+        self.role.datagrams().fragment_size(low).max(1)
     }
 
     fn enqueue(&mut self, data: &[u8]) {
-        let size = self.wire.fragment_size().max(1);
+        let low = self.role.takes_low_entropy();
+        let size = self.fragment_size(low);
         let count = data.len().div_ceil(size);
         for (index, part) in data.chunks(size).enumerate() {
             let fragment = u8::try_from((count - 1 - index) & 0xff).unwrap_or(0);
-            self.push(Kind::Data(fragment), part.to_vec());
+            self.push(Kind::Data { fragment, low }, part.to_vec());
         }
     }
 
-    async fn finished(&mut self) -> Option<End> {
-        if !self.opened && self.events.is_closed() {
-            return Some(End::Local);
-        }
+    /// The stream letting go of its queue is the one local end. The drain starts when that is
+    /// seen, with or without room to take what is queued: at once while the queue is read,
+    /// else at the next wake, at most [`HEARTBEAT`] later.
+    async fn finished(&mut self, queue: &mpsc::Receiver<Out>) -> Option<End> {
         if self.opened && self.last_rx.elapsed() > SILENCE_LIMIT {
             return Some(End::Failed(io::ErrorKind::TimedOut.into()));
         }
-        let started = self.closing?;
-        let drained = self.send_queue.is_empty() && self.send_buf.is_empty();
+        if !queue.is_closed() {
+            return None;
+        }
+        let started = *self.closing.get_or_insert_with(Instant::now);
+        let drained = queue.is_empty() && self.send_queue.is_empty() && self.send_buf.is_empty();
         if !drained && started.elapsed() < CLOSE_DRAIN {
             return None;
         }
         if self.opened {
             let seq = self.next_send;
             match self
-                .wire
-                .session_datagram(meta::CLOSE_REQUEST, self.id, seq, &[])
+                .role
+                .datagrams()
+                .session(meta::CLOSE_REQUEST, self.id, seq, &[])
             {
                 Ok(close) => {
-                    let _ = self.wire.transmit(&close).await;
+                    let _ = self.role.transmit(&close).await;
                 }
                 Err(err) => return Some(End::Failed(err)),
             }
         }
-        Some(End::Local)
+        Some(End::Closed)
     }
 
     fn receive_window(&self) -> u16 {
@@ -304,11 +387,12 @@ impl Session {
     }
 
     fn defer_data(&self) -> bool {
-        !self.established
+        R::DEFER_DATA
+            && !self.established
             && self
                 .send_queue
                 .front()
-                .is_some_and(|seg| matches!(seg.kind, Kind::Data(_)))
+                .is_some_and(|seg| matches!(seg.kind, Kind::Data { .. }))
     }
 
     async fn emit(&mut self, seq: u32) -> io::Result<()> {
@@ -316,82 +400,91 @@ impl Session {
         let Some(seg) = self.send_buf.get(&seq) else {
             return Ok(());
         };
+        let datagrams = self.role.datagrams();
         let datagram = match seg.kind {
-            Kind::Open => {
-                self.wire
-                    .session_datagram(meta::OPEN_REQUEST, self.id, seg.seq, &seg.payload)
-            }
-            Kind::Data(fragment) => self.wire.data_datagram(
-                meta::DATA_C2S,
+            Kind::Open => datagrams.session(R::KINDS.open_out, self.id, seg.seq, &seg.payload),
+            Kind::Data { fragment, low } => datagrams.data(
+                R::KINDS.data_out,
                 self.id,
                 seg.seq,
                 ack,
                 fragment,
                 &seg.payload,
+                low,
             ),
         }?;
-        self.wire.transmit(&datagram).await?;
+        self.role.transmit(&datagram).await?;
         self.last_tx = Instant::now();
         Ok(())
     }
 
     async fn output(&mut self) -> Result<(), End> {
+        let mut transmissions = self.retransmit().await?;
+        self.flush_queue(&mut transmissions).await?;
+        self.maybe_ack().await
+    }
+
+    async fn retransmit(&mut self) -> Result<usize, End> {
         let mut transmissions = 0usize;
         let now = Instant::now();
-        if !self.send_buf.is_empty() && now >= self.next_retransmission {
-            let (mut loss, mut timeout) = (false, false);
-            let mut next = None;
-            let seqs: Vec<u32> = self.send_buf.keys().copied().collect();
-            for seq in seqs {
-                let rto = self.rtt.rto();
-                let Some(seg) = self.send_buf.get_mut(&seq) else {
-                    continue;
-                };
-                if seg.tx_count >= TX_LIMIT {
-                    return Err(End::Failed(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "too many retransmissions",
-                    )));
-                }
-                let early = seg.ack_count >= EARLY_RETRANSMISSION
-                    && seg.tx_count <= EARLY_RETRANSMISSION_LIMIT;
-                if early || now.saturating_duration_since(seg.tx_time) >= seg.tx_timeout {
-                    if early {
-                        self.stats.early += 1;
-                        loss = true;
-                    } else {
-                        self.stats.timeouts += 1;
-                        timeout = true;
-                    }
-                    seg.ack_count = 0;
-                    seg.tx_count += 1;
-                    seg.tx_time = Instant::now();
-                    seg.tx_timeout = rto
-                        .mul_f64(BACK_OFF.powi(i32::from(seg.tx_count)))
-                        .min(MAX_BACK_OFF);
-                    self.emit(seq).await?;
-                    transmissions += 1;
-                }
-                if let Some(seg) = self.send_buf.get(&seq) {
-                    let due = seg.tx_time + seg.tx_timeout;
-                    next = Some(next.map_or(due, |current: Instant| current.min(due)));
-                }
+        if self.send_buf.is_empty() || now < self.next_retransmission {
+            return Ok(0);
+        }
+        let (mut loss, mut timeout) = (false, false);
+        let mut next = None;
+        let seqs: Vec<u32> = self.send_buf.keys().copied().collect();
+        for seq in seqs {
+            let rto = self.rtt.rto();
+            let Some(seg) = self.send_buf.get_mut(&seq) else {
+                continue;
+            };
+            if seg.tx_count >= TX_LIMIT {
+                return Err(End::Failed(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "too many retransmissions",
+                )));
             }
-            if let Some(next) = next {
-                self.next_retransmission = next;
+            let early =
+                seg.ack_count >= EARLY_RETRANSMISSION && seg.tx_count <= EARLY_RETRANSMISSION_LIMIT;
+            if early || now.saturating_duration_since(seg.tx_time) >= seg.tx_timeout {
+                if early {
+                    self.stats.early += 1;
+                    loss = true;
+                } else {
+                    self.stats.timeouts += 1;
+                    timeout = true;
+                }
+                seg.ack_count = 0;
+                seg.tx_count += 1;
+                seg.tx_time = Instant::now();
+                seg.tx_timeout = rto
+                    .mul_f64(BACK_OFF.powi(i32::from(seg.tx_count)))
+                    .min(MAX_BACK_OFF);
+                self.emit(seq).await?;
+                transmissions += 1;
             }
-            if timeout {
-                self.cubic.on_timeout();
-            } else if loss {
-                self.cubic.on_loss();
+            if let Some(seg) = self.send_buf.get(&seq) {
+                let due = seg.tx_time + seg.tx_timeout;
+                next = Some(next.map_or(due, |current: Instant| current.min(due)));
             }
         }
+        if let Some(next) = next {
+            self.next_retransmission = next;
+        }
+        if timeout {
+            self.cubic.on_timeout();
+        } else if loss {
+            self.cubic.on_loss();
+        }
+        Ok(transmissions)
+    }
 
+    async fn flush_queue(&mut self, transmissions: &mut usize) -> Result<(), End> {
         while !self.send_queue.is_empty() && self.send_window() > 0 {
             if self.send_buf.len() + 1 >= TREE || self.defer_data() {
                 break;
             }
-            if transmissions >= self.send_window() {
+            if *transmissions >= self.send_window() {
                 break;
             }
             let Some(mut seg) = self.send_queue.pop_front() else {
@@ -410,24 +503,28 @@ impl Session {
             self.send_buf.insert(seq, seg);
             self.stats.sent += 1;
             self.emit(seq).await?;
-            transmissions += 1;
+            *transmissions += 1;
         }
+        Ok(())
+    }
 
+    async fn maybe_ack(&mut self) -> Result<(), End> {
         let now = Instant::now();
         let due = self.ack_deadline.is_some_and(|at| now >= at);
         let silent = now.saturating_duration_since(self.last_tx) > self.heartbeat;
         if self.established && (due || silent) {
             self.ack_deadline = None;
             let ack = (self.next_recv, self.receive_window());
-            let datagram = self.wire.data_datagram(
-                meta::ACK_C2S,
+            let datagram = self.role.datagrams().data(
+                R::KINDS.ack_out,
                 self.id,
                 self.next_send.saturating_sub(1),
                 ack,
                 0,
                 &[],
+                false,
             )?;
-            self.wire.transmit(&datagram).await?;
+            self.role.transmit(&datagram).await?;
             self.last_tx = Instant::now();
             self.heartbeat = beat();
         }
@@ -461,23 +558,29 @@ impl Session {
 
     fn input(&mut self, segment: Inbound) -> Result<(), End> {
         self.last_rx = Instant::now();
+        let kinds = R::KINDS;
         match segment.meta {
             Meta::Session { kind, seq, .. } => match kind {
-                meta::OPEN_RESPONSE => {
+                kind if kind == kinds.open_in => {
                     self.accept_segment(seq, segment);
+                    if R::REPLY_OPEN_ON_IN && !self.established {
+                        self.opened = true;
+                        self.push(Kind::Open, Vec::new());
+                    }
                     self.established = true;
                 }
                 meta::CLOSE_REQUEST => {
                     let seq = self.next_send;
                     if let Ok(reply) =
-                        self.wire
-                            .session_datagram(meta::CLOSE_RESPONSE, self.id, seq, &[])
+                        self.role
+                            .datagrams()
+                            .session(meta::CLOSE_RESPONSE, self.id, seq, &[])
                     {
-                        self.reply(reply);
+                        self.role.reply_detached(reply);
                     }
-                    return Err(End::Peer);
+                    return Err(End::Closed);
                 }
-                _ => return Err(End::Peer),
+                _ => return Err(End::Closed),
             },
             Meta::Data {
                 kind,
@@ -486,8 +589,9 @@ impl Session {
                 window,
                 ..
             } => {
+                self.role.on_data_in(kind);
                 self.acknowledge(unack, window);
-                if kind == meta::ACK_S2C {
+                if kind == kinds.ack_in {
                     if let Some(first) = self.send_buf.values_mut().next()
                         && first.seq == unack
                     {
@@ -499,13 +603,6 @@ impl Session {
             }
         }
         Ok(())
-    }
-
-    fn reply(&self, datagram: Vec<u8>) {
-        let wire = self.wire.clone();
-        self.wire.tasks.spawn_detached(async move {
-            let _ = wire.transmit(&datagram).await;
-        });
     }
 
     fn acknowledge(&mut self, unack: u32, window: u16) {

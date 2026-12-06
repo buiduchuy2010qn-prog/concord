@@ -254,7 +254,7 @@ fn decrypt_legacy(
         "AES-128-CBC" => (&AES_128, 16),
         "AES-192-CBC" => (&AES_192, 24),
         "AES-256-CBC" => (&AES_256, 32),
-        other => return Err(format!("unsupported PEM encryption {other}")),
+        _ => return Err("unsupported PEM encryption".to_string()),
     };
     let wrong = || "x509: decryption password incorrect".to_string();
     let iv: [u8; 16] = iv.as_slice().try_into().map_err(|_| wrong())?;

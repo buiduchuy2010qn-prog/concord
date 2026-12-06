@@ -24,7 +24,7 @@ pub fn build_outbound(def: &ProxyDef, ctx: &BuildCtx) -> Result<Arc<dyn Outbound
 fn build_kind(def: &ProxyDef, ctx: &BuildCtx) -> Result<Arc<dyn Outbound>, BuildError> {
     match &def.kind {
         ProxyKind::Direct(_) => Ok(Arc::new(Direct::new(
-            direct::info(&def.name, OutboundKind::Direct),
+            direct::info_of(def),
             Some(Egress::new(&def.name, &def.common)),
             ctx.loopback.clone(),
             ctx.tasks.clone(),
@@ -47,7 +47,6 @@ fn build_kind(def: &ProxyDef, ctx: &BuildCtx) -> Result<Arc<dyn Outbound>, Build
         ProxyKind::Masque(opts) => crate::masque::build(def, opts, ctx),
         ProxyKind::Naive(opts) => crate::naive::build(def, opts, ctx),
         ProxyKind::OpenVpn(opts) => crate::openvpn::build(def, opts, ctx),
-        ProxyKind::Tailscale(opts) => crate::tailscale::build(def, opts, ctx),
         ProxyKind::Ssr(opts) => crate::ssr::build(def, opts, ctx),
         ProxyKind::Snell(opts) => crate::snell::build(def, opts, ctx),
         ProxyKind::Ssh(opts) => crate::ssh::build(def, opts, ctx),

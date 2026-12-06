@@ -1,8 +1,8 @@
-use std::future::Future;
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use concord_common::{CoreError, DialCx};
 use tokio::sync::watch;
 
 use crate::util::lock;
@@ -72,6 +72,7 @@ pub(crate) struct Dial<T> {
 /// A node's one shared connection.
 pub(crate) struct SessionSlot<T> {
     held: Mutex<Held<T>>,
+    dialing: tokio::sync::Mutex<()>,
 }
 
 struct Held<T> {
@@ -88,6 +89,7 @@ impl<T> Default for SessionSlot<T> {
                 conn: None,
                 detached: None,
             }),
+            dialing: tokio::sync::Mutex::default(),
         }
     }
 }
@@ -111,8 +113,6 @@ impl<T> SessionSlot<T> {
         true
     }
 
-    /// `offer`'s last step, for a dial that runs outside it, such as a handshake its callers
-    /// share from a task of its own.
     pub(crate) fn adopt(
         &self,
         ticket: Ticket,
@@ -126,27 +126,32 @@ impl<T> SessionSlot<T> {
         Ok(conn)
     }
 
-    /// The held connection if `usable` says it still is, or the one `establish` makes. `dialing`
-    /// lets one dial run at a time, so the callers that wait for it take what it made.
+    /// The held connection if `usable` says it still is, or the one `establish` makes. One dial
+    /// runs at a time, so the callers that wait for it take what it made.
+    /// A barred dial bypasses the shared slot so it never reuses or seeds pooled carriers.
     pub(crate) async fn offer<F>(
         &self,
-        dialing: &tokio::sync::Mutex<()>,
+        cx: &DialCx<'_>,
         usable: impl Fn(&T) -> bool,
-        establish: impl FnOnce() -> F,
+        establish: F,
         discard: impl FnOnce(Arc<T>),
     ) -> io::Result<Arc<T>>
     where
-        F: Future<Output = io::Result<Arc<T>>>,
+        F: AsyncFnOnce(&DialCx<'_>) -> io::Result<Arc<T>>,
     {
+        if cx.barred().is_some() {
+            return establish(cx).await;
+        }
         if let (Some(conn), _) = self.get(&usable) {
             return Ok(conn);
         }
-        let _turn = dialing.lock().await;
+        let _turn = self.dialing.lock().await;
         let (held, ticket) = self.get(&usable);
         if let Some(conn) = held {
             return Ok(conn);
         }
-        self.adopt(ticket, establish().await?, discard)
+        let conn = establish(cx).await?;
+        self.adopt(ticket, conn, discard)
     }
 
     /// Like `offer`, but `start` spawns the dial with the [`Dial`] it then settles, so a caller that
@@ -190,7 +195,10 @@ impl<T> SessionSlot<T> {
         };
         match settled.map_err(|_| dropped())?.clone() {
             Some(Ok(conn)) => Ok(conn),
-            Some(Err(err)) => Err(io::Error::new(err.kind(), SharedFailure(err))),
+            Some(Err(err)) => match CoreError::of(&err) {
+                Some(core) => Err(core.clone().into()),
+                None => Err(io::Error::new(err.kind(), SharedFailure(err))),
+            },
             None => Err(dropped()),
         }
     }
@@ -273,16 +281,31 @@ mod tests {
     #[tokio::test]
     async fn callers_that_wait_take_what_the_one_dial_made() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let (slot, dialing) = (SessionSlot::default(), tokio::sync::Mutex::new(()));
+        let env = crate::testing::test_env();
+        let cx = DialCx::new(&env, concord_common::Initiator::Other, None);
+        let slot = SessionSlot::default();
         let dials = AtomicUsize::new(0);
-        let dial = || async {
-            dials.fetch_add(1, Ordering::SeqCst);
-            tokio::task::yield_now().await;
-            Ok(Arc::new(7u8))
-        };
         let (first, second) = tokio::join!(
-            slot.offer(&dialing, |_| true, dial, |_| {}),
-            slot.offer(&dialing, |_| true, dial, |_| {}),
+            slot.offer(
+                &cx,
+                |_| true,
+                async |_| {
+                    dials.fetch_add(1, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                    Ok(Arc::new(7u8))
+                },
+                |_| {},
+            ),
+            slot.offer(
+                &cx,
+                |_| true,
+                async |_| {
+                    dials.fetch_add(1, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                    Ok(Arc::new(7u8))
+                },
+                |_| {},
+            ),
         );
         assert!(Arc::ptr_eq(&first.unwrap(), &second.unwrap()));
         assert_eq!(dials.load(Ordering::SeqCst), 1);
@@ -291,15 +314,21 @@ mod tests {
     #[tokio::test]
     async fn a_dial_a_reset_overtook_is_discarded() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        let (slot, dialing) = (SessionSlot::default(), tokio::sync::Mutex::new(()));
+        let env = crate::testing::test_env();
+        let cx = DialCx::new(&env, concord_common::Initiator::Other, None);
+        let slot = SessionSlot::default();
         let discarded = AtomicBool::new(false);
-        let dial = || async {
-            slot.reset();
-            Ok(Arc::new(1u8))
-        };
         let discard = |_| discarded.store(true, Ordering::SeqCst);
         let err = slot
-            .offer(&dialing, |_| true, dial, discard)
+            .offer(
+                &cx,
+                |_| true,
+                async |_| {
+                    slot.reset();
+                    Ok(Arc::new(1u8))
+                },
+                discard,
+            )
             .await
             .err()
             .unwrap();
@@ -358,5 +387,60 @@ mod tests {
         let err = waiting.await.unwrap().err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
         assert!(slot.get(|_| true).0.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_barred_caller_bypasses_and_never_seeds_the_shared_slot() {
+        use concord_common::mesh::TAILSCALE;
+        let env = crate::testing::test_env();
+        let open = DialCx::new(&env, concord_common::Initiator::Other, None);
+        let barred = DialCx::new(&env, concord_common::Initiator::Other, None).barring(TAILSCALE);
+        let slot = SessionSlot::default();
+        let fresh = slot
+            .offer(&barred, |_| true, async |_| Ok(Arc::new(7u8)), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(*fresh, 7);
+        assert!(
+            slot.get(|_| true).0.is_none(),
+            "barred dial must not seed the pool"
+        );
+
+        let warm = slot
+            .offer(&open, |_| true, async |_| Ok(Arc::new(9u8)), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(*warm, 9);
+        let bypass = slot
+            .offer(&barred, |_| true, async |_| Ok(Arc::new(11u8)), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(*bypass, 11, "barred dial must bypass warmed pooled carrier");
+        assert_eq!(
+            slot.get(|_| true).0.as_deref(),
+            Some(&9),
+            "warmed carrier stays intact"
+        );
+
+        let detached = Arc::new(SessionSlot::<u8>::default());
+        let runner = detached.clone();
+        let err = detached
+            .offer_detached(
+                |_| true,
+                None,
+                move |dial| {
+                    runner.settle(
+                        dial,
+                        Err(CoreError::BarredNode(TAILSCALE.into()).into()),
+                        |_| {},
+                    );
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            CoreError::of(&err),
+            Some(CoreError::BarredNode(_))
+        ));
     }
 }

@@ -38,6 +38,7 @@ enum Answer {
 #[derive(Default)]
 pub(super) struct Seen {
     pub(super) connections: AtomicUsize,
+    closed_connections: AtomicUsize,
     early_data: AtomicUsize,
     pub(super) requests: Mutex<Vec<(String, HeaderMap)>>,
     preface: Mutex<Vec<u8>>,
@@ -109,7 +110,12 @@ async fn server(answer: Answer) -> Server {
         loop {
             let (tcp, _) = listener.accept().await.unwrap();
             shared.connections.fetch_add(1, Ordering::Relaxed);
-            tokio::spawn(serve(tcp, acceptor.clone(), answer, shared.clone()));
+            let shared = shared.clone();
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                serve(tcp, acceptor, answer, shared.clone()).await;
+                shared.closed_connections.fetch_add(1, Ordering::Release);
+            });
         }
     });
     Server { addr, seen, task }
@@ -195,7 +201,11 @@ fn built(port: u16, extra: Value) -> Result<Naive, BuildError> {
     let concord_config::proxy::ProxyKind::Naive(opts) = &def.kind else {
         unreachable!()
     };
-    naive(&def, opts, &BuildCtx::new(TrustStore::new(b"", vec![])))
+    naive(
+        &def,
+        opts,
+        &BuildCtx::new(TrustStore::new(b"", vec![]), crate::testing::test_tasks()),
+    )
 }
 
 pub(super) async fn echo(node: &dyn Outbound, payload: &[u8]) -> std::io::Result<Vec<u8>> {
@@ -260,7 +270,7 @@ async fn a_goaway_sends_new_tunnels_to_a_new_connection_and_keeps_the_old_one() 
     assert_eq!(&byte, b"a");
     let slot = lock(&node.slots).first().cloned().unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while slot.session.get(Conn::usable).0.is_some() {
+        while slot.get(Conn::usable).0.is_some() {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     })
@@ -588,4 +598,83 @@ async fn udp_needs_udp_over_tcp() {
 fn windows_follow_naive_and_cronet_go() {
     assert_eq!(Windows::new(0), Windows::new(128 << 20));
     assert_ne!(Windows::new(0), Windows::new(1 << 20));
+}
+
+#[tokio::test]
+async fn reset_sessions_closes_underlying_connection_while_old_tunnel_is_held() {
+    let server = server(Answer::Padded).await;
+    let node = node(&server, json!({}));
+    let mut old = tunnel(&*node).await;
+    assert_eq!(server.seen.connections.load(Ordering::Acquire), 1);
+
+    node.reset_sessions();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while server.seen.closed_connections.load(Ordering::Acquire) < 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("reset_sessions must close the underlying TCP/TLS connection even while a tunnel handle lives");
+
+    let result = async {
+        old.write_all(b"after reset").await?;
+        old.flush().await
+    }
+    .await;
+    assert!(result.is_err());
+    drop(old);
+}
+
+#[tokio::test]
+async fn naive_h2_opens_whole_read_tls() {
+    use concord_common::Stream;
+
+    let (mut tls_cfg, _) = concord_test_support::localhost_tls(rustls::DEFAULT_VERSIONS);
+    tls_cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        tls.write_all(b"first").await.unwrap();
+        tls.flush().await.unwrap();
+        tls.write_all(b"second").await.unwrap();
+        tls.flush().await.unwrap();
+        let _ = tls.shutdown().await;
+    });
+
+    let raw = json!({
+        "name": "naive-test",
+        "type": "naive",
+        "server": addr.ip().to_string(),
+        "port": addr.port(),
+        "skip-cert-verify": true,
+        "sni": "localhost",
+    });
+    let Ok(ProxyParse::Ok(def)) = parse_proxy(raw.as_object().unwrap(), &Capabilities::full())
+    else {
+        panic!("naive config did not parse");
+    };
+    let concord_config::ProxyKind::Naive(opts) = &def.kind else {
+        panic!("expected naive kind");
+    };
+    let ctx = BuildCtx::new(
+        TrustStore::new(b"", Vec::new()),
+        crate::testing::test_tasks(),
+    );
+    let outbound = naive(&def, opts, &ctx).unwrap();
+    let Dialer::H2 { link, .. } = &outbound.dialer else {
+        panic!("expected h2 dialer");
+    };
+    let env = test_env();
+    let cx = DialCx::new(&env, Initiator::Direct, None);
+    let tls = h2::Session::connect_tls(link, &cx).await.unwrap();
+    assert!(matches!(tls, concord_tls::TlsConn::Buffered(_)));
+
+    let (mut rd, _wr) = Box::new(tls).into_split();
+    server.await.unwrap();
+    let mut buf = [0u8; 64];
+    let n = rd.read(&mut buf).await.unwrap();
+    assert_eq!(&buf[..n], b"firstsecond");
 }

@@ -1,15 +1,25 @@
+//! The user-space IP stack a tunnel runs its connections on. What is `pub` here is what a crate
+//! that joins a network builds its own tunnel from; the rest serves the outbounds in this crate.
+
+mod direct;
+pub mod dns;
+mod egress;
 mod session;
 mod stream;
-pub(crate) use session::{SessionTunnel, StackSession};
+use direct::{Direct, RxSource};
+pub use direct::{DirectRx, RxReturn};
+use egress::TxState;
+pub use egress::{GSO_MAX_SEGMENTS, OUTBOUND_QUEUE, Outbound, StackRecv, TAILSCALE_MTU};
+pub use session::{SessionTunnel, StackSession};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
-pub(crate) use stream::IpStream;
+pub use stream::IpStream;
 
 use concord_common::{Stream, Tasks};
 use concord_netstack::frag::Reassembler;
@@ -17,54 +27,34 @@ use concord_netstack::wire::{
     BuildError, IpView, L4Checksum, L4Kind, Parsed, build_echo_reply, build_udp, parse_packet,
     parse_udp,
 };
-use concord_netstack::{Admit, Egress, NetReadHalf, NetStream, NetWriteHalf, TcpConfig, TcpStack};
-use gotatun::packet::{Ip, Packet, PacketBufPool};
-use gotatun::tun::{IpRecv, IpSend, MtuWatcher};
+use concord_netstack::{
+    Admit, Egress, Gather, NetReadHalf, NetStream, NetWriteHalf, TcpConfig, TcpStack,
+};
+use gotatun::packet::{Ip, Packet};
+use gotatun::tun::{IpSend, MtuWatcher};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
 use crate::util::lock;
 
-pub(crate) use concord_netstack::Congestion;
+pub use concord_netstack::{Congestion, INLINE_RX_SUPPORTED};
 
 #[cfg(test)]
 mod serve;
+#[cfg(test)]
+mod tests;
 
 const UDP_RECEIVE_CAPACITY: usize = 212_992;
-pub(crate) const OUTBOUND_QUEUE: usize = 1024;
-const MAX_TX_BACKLOG: usize = 256;
 const RX_BATCH: usize = 64;
 const EPHEMERAL_START: u16 = 32768;
 const EPHEMERAL_END: u16 = 60999;
 
-pub(crate) struct StackConfig {
-    pub(crate) addrs: Vec<IpAddr>,
-    pub(crate) mtu: usize,
-}
-
-/// Builds the stack's packets into buffers from gotatun's pool, at most one MTU each.
-struct Out<'a> {
-    queue: &'a mut VecDeque<Packet>,
-    pool: &'a mut PacketBufPool,
-    mtu: usize,
-}
-
-impl Egress for Out<'_> {
-    fn send(&mut self, build: &mut dyn FnMut(&mut [u8]) -> Option<usize>) -> bool {
-        if self.queue.len() >= MAX_TX_BACKLOG {
-            return false;
-        }
-        let mut packet = self.pool.get();
-        packet.buf_mut().resize(self.mtu, 0);
-        let room = self.mtu;
-        if let Some(len) = packet.get_mut(..room).and_then(build) {
-            packet.truncate(len);
-            self.queue.push_back(packet);
-        }
-        true
-    }
+pub struct StackConfig {
+    pub addrs: Vec<IpAddr>,
+    pub mtu: usize,
+    pub gso: bool,
 }
 
 #[derive(Default)]
@@ -86,9 +76,8 @@ struct Inner {
     v4: Option<IpAddr>,
     v6: Option<IpAddr>,
     rx: VecDeque<Packet>,
-    tx: VecDeque<Packet>,
-    pool: PacketBufPool,
-    mtu: usize,
+    direct: Option<Direct>,
+    tx: TxState,
     next_port: u16,
     send_wakers: Vec<Waker>,
 }
@@ -114,40 +103,69 @@ impl Inner {
         port
     }
 
-    fn handle_rx(&mut self) {
-        let mut whole = Vec::new();
-        while let Some(packet) = self.rx.pop_front() {
-            match parse_packet(&packet) {
-                Ok(Parsed::Packet(view)) => self.dispatch(&view),
+    fn feed_packets<'a>(&mut self, packets: impl Iterator<Item = &'a [u8]>, whole: &mut Vec<u8>) {
+        let mut gather = Gather::default();
+        let mut now = self.tcp.now();
+        self.tcp.set_batch_now(Some(now));
+        for (index, packet) in packets.enumerate() {
+            if index > 0 && index % RX_BATCH == 0 {
+                now = self.tcp.now();
+                self.tcp.set_batch_now(Some(now));
+            }
+            match parse_packet(packet) {
+                Ok(Parsed::Packet(view)) => self.dispatch(&view, &mut gather),
                 Ok(Parsed::Fragment(frag)) => {
-                    if self.fragments.push(&frag, self.tcp.now(), &mut whole)
-                        && let Ok(Parsed::Packet(view)) = parse_packet(&whole)
+                    self.tcp.flush(&mut gather);
+                    if self.fragments.push(&frag, now, whole)
+                        && let Ok(Parsed::Packet(view)) = parse_packet(whole)
                     {
-                        self.dispatch(&view);
+                        let mut own = Gather::default();
+                        self.dispatch(&view, &mut own);
+                        self.tcp.flush(&mut own);
                     }
                 }
                 Err(_) => {}
             }
         }
+        self.tcp.set_batch_now(None);
+        self.tcp.flush(&mut gather);
     }
 
-    fn dispatch(&mut self, view: &IpView<'_>) {
+    fn handle_rx(&mut self) {
+        let mut whole = Vec::new();
+        if !self.rx.is_empty() {
+            let mut packets = std::mem::take(&mut self.rx);
+            self.feed_packets(packets.iter().map(Packet::as_ref), &mut whole);
+            packets.clear();
+            self.rx = packets;
+        }
+        if let Some(mut direct) = self.direct.take() {
+            direct.source.drain_batches(&mut |slices| {
+                self.feed_packets(slices.iter().copied(), &mut whole);
+            });
+            self.direct = Some(direct);
+        }
+    }
+
+    fn dispatch<'a>(&mut self, view: &IpView<'a>, gather: &mut Gather<'a>) {
         match view.kind {
             L4Kind::Tcp => {
                 let listeners = &self.listeners;
-                let mut out = Out {
-                    queue: &mut self.tx,
-                    pool: &mut self.pool,
-                    mtu: self.mtu,
-                };
-                self.tcp
-                    .input(view.src, view.dst, view.l4, &mut out, |_, local| {
+                let mut out = self.tx.out();
+                self.tcp.input_gathered(
+                    view.src,
+                    view.dst,
+                    view.l4,
+                    &mut out,
+                    |_, local| {
                         if listeners.contains_key(&local.port()) {
                             Admit::Accept(u32::from(local.port()))
                         } else {
                             Admit::Reject
                         }
-                    });
+                    },
+                    gather,
+                );
             }
             L4Kind::Udp => {
                 if let Ok(udp) = parse_udp(view)
@@ -164,23 +182,14 @@ impl Inner {
             }
             // Pings to the stack's own address, as the peer's `ping` of this node expects.
             L4Kind::Icmp if [self.v4, self.v6].contains(&Some(view.dst)) => {
-                let mut out = Out {
-                    queue: &mut self.tx,
-                    pool: &mut self.pool,
-                    mtu: self.mtu,
-                };
-                out.send(&mut |buf| build_echo_reply(buf, view));
+                self.tx.out().send(&mut |buf| build_echo_reply(buf, view));
             }
             L4Kind::Icmp => {}
         }
     }
 
     fn poll_tcp(&mut self) -> Option<Instant> {
-        let mut out = Out {
-            queue: &mut self.tx,
-            pool: &mut self.pool,
-            mtu: self.mtu,
-        };
+        let mut out = self.tx.out();
         let next = self.tcp.poll(&mut out);
         while let Some(accepted) = self.tcp.take_accepted() {
             let port = u16::try_from(accepted.tag).unwrap_or_default();
@@ -191,16 +200,32 @@ impl Inner {
         next.map(|at| self.tcp.instant_at(at))
     }
 
-    fn drain(&mut self, out: &mpsc::Sender<Packet>) {
-        while let Some(packet) = self.tx.pop_front() {
-            if let Err(err) = out.try_send(packet) {
-                if let mpsc::error::TrySendError::Full(packet) = err {
-                    self.tx.push_front(packet);
+    fn drain(&mut self, out: &mpsc::Sender<Outbound>, channel_units: &AtomicUsize) {
+        while let Some(front) = self.tx.queue.front() {
+            let units = front.units();
+            if self.tx.gso {
+                let queued = channel_units.load(Ordering::Acquire);
+                if queued > 0 && queued + units > OUTBOUND_QUEUE {
+                    break;
                 }
+            }
+            let Some(packet) = self.tx.pop() else {
                 break;
+            };
+            match out.try_send(packet) {
+                Ok(()) => {
+                    if self.tx.gso {
+                        channel_units.fetch_add(units, Ordering::Release);
+                    }
+                }
+                Err(mpsc::error::TrySendError::Full(packet)) => {
+                    self.tx.push_front(packet);
+                    break;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => break,
             }
         }
-        if self.tx.len() < MAX_TX_BACKLOG {
+        if self.tx.has_room() {
             for waker in self.send_wakers.drain(..) {
                 waker.wake();
             }
@@ -208,9 +233,12 @@ impl Inner {
     }
 }
 
-pub(crate) struct Stack {
+pub struct Stack {
     inner: Mutex<Inner>,
     wake: Arc<Notify>,
+    tx_space: Arc<Notify>,
+    channel_units: Arc<AtomicUsize>,
+    gso: bool,
     active: AtomicUsize,
 }
 
@@ -227,36 +255,51 @@ impl Wake for NotifyWake {
 }
 
 #[derive(Clone)]
-pub(crate) struct StackDriver {
+pub struct StackDriver {
     stop: CancellationToken,
-    finished: Arc<AtomicBool>,
+    done: watch::Receiver<bool>,
 }
 
 impl StackDriver {
-    pub(crate) fn stop(&self) {
+    pub fn stop(&self) {
         self.stop.cancel();
     }
 
-    pub(crate) fn is_finished(&self) -> bool {
-        self.finished.load(Ordering::Acquire)
+    pub fn is_finished(&self) -> bool {
+        *self.done.borrow()
+    }
+
+    pub async fn wait_finished(&self, timeout: Duration) -> bool {
+        self.wait_finished_until(Instant::now() + timeout).await
+    }
+
+    pub async fn wait_finished_until(&self, deadline: Instant) -> bool {
+        let mut done = self.done.clone();
+        tokio::time::timeout_at(deadline, done.wait_for(|done| *done))
+            .await
+            .is_ok_and(|res| res.is_ok())
+    }
+
+    pub async fn wait_exited(&self) {
+        let mut done = self.done.clone();
+        let _ = done.wait_for(|done| *done).await;
     }
 }
 
 /// The two halves gotatun talks to, and the handle the application side uses.
-pub(crate) struct Wired {
-    pub(crate) stack: Arc<Stack>,
-    pub(crate) send: StackSend,
-    pub(crate) recv: StackRecv,
-    pub(crate) driver: StackDriver,
+pub struct Wired {
+    pub stack: Arc<Stack>,
+    pub send: StackSend,
+    pub recv: StackRecv,
+    pub driver: StackDriver,
+    /// Delivers the owned `DirectRx` back once `drive_loop` exits and closes it, guaranteeing no
+    /// old consumer can still borrow ring slots when a replacement stack takes ownership. Only
+    /// this reports a lost source, by erring; `driver` says no more than that it has finished.
+    pub rx_return: RxReturn,
 }
 
-pub(crate) struct StackSend {
+pub struct StackSend {
     tx: mpsc::Sender<Packet>,
-}
-
-pub(crate) struct StackRecv {
-    rx: mpsc::Receiver<Packet>,
-    mtu: MtuWatcher,
 }
 
 impl IpSend for StackSend {
@@ -268,48 +311,45 @@ impl IpSend for StackSend {
     }
 }
 
-impl StackRecv {
-    /// Waits for the stack's next packet and takes up to `max` in all into `out`, for a
-    /// carrier that seals and sends a batch at a time.
-    pub(crate) async fn recv_many(&mut self, out: &mut Vec<Packet>, max: usize) -> io::Result<()> {
-        if self.rx.recv_many(out, max).await == 0 {
-            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
-        }
-        Ok(())
-    }
-}
-
-impl IpRecv for StackRecv {
-    async fn recv<'a>(
-        &'a mut self,
-        _pool: &mut PacketBufPool,
-    ) -> io::Result<impl Iterator<Item = Packet<Ip>> + Send + 'a> {
-        loop {
-            let Some(packet) = self.rx.recv().await else {
-                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
-            };
-            if let Ok(ip) = packet.try_into_ip() {
-                return Ok(std::iter::once(ip));
-            }
-        }
-    }
-
-    fn mtu(&self) -> MtuWatcher {
-        self.mtu.clone()
-    }
-}
-
 impl Stack {
-    pub(crate) fn start(config: &StackConfig, tasks: &Tasks) -> Wired {
+    pub fn start(config: &StackConfig, tasks: &Tasks) -> Wired {
+        Stack::start_with_rx(config, tasks, None)
+    }
+
+    pub fn start_with_rx(
+        config: &StackConfig,
+        tasks: &Tasks,
+        direct_rx: Option<Box<dyn DirectRx>>,
+    ) -> Wired {
         let (to_wg, from_stack) = mpsc::channel(OUTBOUND_QUEUE);
         let (to_stack, from_wg) = mpsc::channel(OUTBOUND_QUEUE);
-        let tcp = TcpStack::new(concord_netstack::StackConfig {
+        let mut tcp = TcpStack::new(concord_netstack::StackConfig {
             tcp: TcpConfig {
                 mtu: config.mtu,
                 ..TcpConfig::default()
             },
             ..concord_netstack::StackConfig::default()
         });
+        let gso_pool = Arc::new(Mutex::new(Vec::new()));
+        let tx_space = Arc::new(Notify::new());
+        let channel_units = Arc::new(AtomicUsize::new(0));
+        let (rx_return_tx, rx_return) = oneshot::channel();
+        let (wake, direct, rx_source) = match direct_rx {
+            Some(mut source) => {
+                let wake = source.wake();
+                tcp.enable_inline_rx();
+                source.open();
+                (
+                    wake,
+                    Some(Direct {
+                        source,
+                        return_tx: rx_return_tx,
+                    }),
+                    RxSource::Direct,
+                )
+            }
+            None => (Arc::new(Notify::new()), None, RxSource::Channel(from_wg)),
+        };
         let stack = Arc::new(Stack {
             inner: Mutex::new(Inner {
                 tcp,
@@ -319,36 +359,41 @@ impl Stack {
                 v4: config.addrs.iter().copied().find(IpAddr::is_ipv4),
                 v6: config.addrs.iter().copied().find(IpAddr::is_ipv6),
                 rx: VecDeque::new(),
-                tx: VecDeque::new(),
-                pool: PacketBufPool::new(0),
-                mtu: config.mtu,
+                direct,
+                tx: TxState::new(gso_pool.clone(), config.mtu, config.gso),
                 next_port: rand::random_range(EPHEMERAL_START..=EPHEMERAL_END),
                 send_wakers: Vec::new(),
             }),
-            wake: Arc::new(Notify::new()),
+            wake,
+            tx_space: tx_space.clone(),
+            channel_units: channel_units.clone(),
+            gso: config.gso,
             active: AtomicUsize::new(0),
         });
         let stop = CancellationToken::new();
-        let finished = Arc::new(AtomicBool::new(false));
-        let task = drive(
-            stack.clone(),
-            to_wg,
-            from_wg,
-            stop.clone(),
-            finished.clone(),
-        );
-        assert!(
-            tasks.spawn_to_end(task),
-            "Stack::start requires a Tokio runtime"
-        );
+        let (done_tx, done_rx) = watch::channel(false);
+        let stopped = Stopped {
+            stack: stack.clone(),
+            done: done_tx,
+        };
+        let task = drive(stopped, to_wg, rx_source, stop.clone());
+        tasks.spawn_to_end(task);
         Wired {
             stack,
             send: StackSend { tx: to_stack },
             recv: StackRecv {
                 rx: from_stack,
+                gso_pool,
+                channel_units,
+                tx_space,
+                gso: config.gso,
                 mtu: MtuWatcher::new(u16::try_from(config.mtu).unwrap_or(u16::MAX)),
             },
-            driver: StackDriver { stop, finished },
+            driver: StackDriver {
+                stop,
+                done: done_rx,
+            },
+            rx_return,
         }
     }
 
@@ -356,11 +401,29 @@ impl Stack {
         self.active.load(Ordering::Relaxed)
     }
 
+    /// Attempts non-blocking single-packet inline TCP write via `try_lock`; defers to `drive_loop`
+    /// if locked, queued, batched, or already closed.
+    pub fn try_inline_rx(&self) -> bool {
+        let Ok(mut inner) = self.inner.try_lock() else {
+            return false;
+        };
+        let Inner {
+            tcp, rx, direct, ..
+        } = &mut *inner;
+        if !rx.is_empty() {
+            return false;
+        }
+        let Some(Direct { source, .. }) = direct else {
+            return false;
+        };
+        source.try_drain_single(&mut |pkt| tcp.try_inline_packet(pkt))
+    }
+
     fn poke(&self) {
         self.wake.notify_one();
     }
 
-    pub(crate) fn connect_tcp(
+    pub fn connect_tcp(
         self: &Arc<Self>,
         remote: SocketAddr,
         congestion: Congestion,
@@ -381,7 +444,7 @@ impl Stack {
         })
     }
 
-    pub(crate) fn bind_udp(self: &Arc<Self>) -> io::Result<UdpPort> {
+    pub fn bind_udp(self: &Arc<Self>) -> io::Result<UdpPort> {
         let mut inner = lock(&self.inner);
         let mut port = inner.port();
         while inner.udp.contains_key(&port) {
@@ -406,47 +469,45 @@ impl Stack {
     }
 }
 
-/// Fails every connection and wakes every parked receive when the driver ends, whether its
-/// loop returned or its task was cancelled.
-struct Stopped<'a> {
-    stack: &'a Stack,
-    finished: &'a AtomicBool,
+/// Sole owner of `DirectRx` close/return, TCP shutdown, UDP waiter wakeup, and `finished`
+/// publication. Constructed before spawning so dropping an unpolled driver future still cleans up.
+struct Stopped {
+    stack: Arc<Stack>,
+    done: watch::Sender<bool>,
 }
 
-impl Drop for Stopped<'_> {
+impl Drop for Stopped {
     fn drop(&mut self) {
-        self.finished.store(true, Ordering::Release);
-        let mut inner = lock(&self.stack.inner);
-        inner.tcp.shutdown();
-        for slot in inner.udp.values_mut() {
-            if let Some(waker) = slot.waker.take() {
-                waker.wake();
+        {
+            let mut inner = lock(&self.stack.inner);
+            if let Some(direct) = inner.direct.take() {
+                direct.close_and_return();
+            }
+            inner.tcp.shutdown();
+            for slot in inner.udp.values_mut() {
+                if let Some(waker) = slot.waker.take() {
+                    waker.wake();
+                }
             }
         }
+        let _ = self.done.send(true);
     }
 }
 
 async fn drive(
-    stack: Arc<Stack>,
-    out: mpsc::Sender<Packet>,
-    mut from_wg: mpsc::Receiver<Packet>,
+    stopped: Stopped,
+    out: mpsc::Sender<Outbound>,
+    mut rx_source: RxSource,
     stop: CancellationToken,
-    finished: Arc<AtomicBool>,
 ) {
-    let stopped = Stopped {
-        stack: &stack,
-        finished: &finished,
-    };
     let disconnected = stop
-        .run_until_cancelled(drive_loop(&stack, &out, &mut from_wg))
+        .run_until_cancelled(drive_loop(&stopped.stack, &out, &mut rx_source, &stop))
         .await
         .is_some();
     drop(stopped);
     if disconnected {
         let drain = async {
-            tokio::join!(out.closed(), async {
-                while from_wg.recv().await.is_some() {}
-            });
+            tokio::join!(out.closed(), rx_source.drain_channel_to_end());
         };
         let _ = stop.run_until_cancelled(drain).await;
     }
@@ -454,45 +515,64 @@ async fn drive(
 
 async fn drive_loop(
     stack: &Stack,
-    out: &mpsc::Sender<Packet>,
-    from_wg: &mut mpsc::Receiver<Packet>,
+    out: &mpsc::Sender<Outbound>,
+    rx_source: &mut RxSource,
+    stop: &CancellationToken,
 ) {
     let waker = Waker::from(Arc::new(NotifyWake(stack.wake.clone())));
     loop {
-        let (deadline, backlog) = {
+        let (deadline, backlog, blocked, need_drain) = {
             let mut inner = lock(&stack.inner);
+            if let Some(direct) = &mut inner.direct {
+                direct.source.unpark();
+            }
             inner.tcp.register_waker(&waker);
             inner.handle_rx();
+            if stop.is_cancelled() {
+                break;
+            }
             let deadline = inner.poll_tcp();
-            inner.drain(out);
-            (deadline, !inner.tx.is_empty())
+            inner.drain(out, &stack.channel_units);
+            let backlog = !inner.tx.queue.is_empty();
+            let blocked = inner.tcp.has_blocked() && inner.tx.has_room();
+            let need_drain = !blocked
+                && inner
+                    .direct
+                    .as_mut()
+                    .is_some_and(|direct| direct.source.prepare_park());
+            (deadline, backlog, blocked, need_drain)
         };
-        let deadline = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
+        if blocked || need_drain {
+            tokio::task::coop::consume_budget().await;
+            continue;
+        }
         tokio::select! {
-            packet = from_wg.recv() => {
+            packet = rx_source.recv_channel() => {
                 let Some(packet) = packet else { break };
                 let mut inner = lock(&stack.inner);
                 inner.rx.push_back(packet);
-                while inner.rx.len() < RX_BATCH {
-                    match from_wg.try_recv() {
-                        Ok(more) => inner.rx.push_back(more),
-                        Err(_) => break,
-                    }
-                }
+                rx_source.drain_channel_ready(&mut inner.rx, RX_BATCH);
             }
-            permit = out.reserve(), if backlog => {
+            permit = out.reserve(), if backlog && !stack.gso => {
                 let Ok(permit) = permit else { break };
-                if let Some(packet) = lock(&stack.inner).tx.pop_front() {
+                if let Some(packet) = lock(&stack.inner).tx.pop() {
                     permit.send(packet);
                 }
             }
+            () = stack.tx_space.notified(), if backlog && stack.gso => {}
+            () = out.closed(), if backlog && stack.gso => break,
             () = stack.wake.notified() => {}
-            () = sleep_until(deadline) => {}
+            () = async {
+                match deadline {
+                    Some(deadline) => sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => {}
         }
     }
 }
 
-pub(crate) struct TcpConn {
+pub struct TcpConn {
     stream: NetStream,
     active: Active,
 }
@@ -512,7 +592,7 @@ impl TcpConn {
         (read, write, self.active)
     }
 
-    pub(crate) fn poll_established(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    pub fn poll_established(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.stream.poll_established(cx)
     }
 }
@@ -552,7 +632,7 @@ impl Stream for TcpConn {
             tcp, peer_addr, needs_handshake, into_tcp);
 }
 
-pub(crate) struct UdpPort {
+pub struct UdpPort {
     stack: Arc<Stack>,
     port: u16,
 }
@@ -579,17 +659,12 @@ impl UdpPort {
         let mut guard = lock(&self.stack.inner);
         let inner = &mut *guard;
         let src = SocketAddr::new(inner.local_for(dst.ip())?, self.port);
-        if inner.tx.len() >= MAX_TX_BACKLOG {
+        if !inner.tx.has_room() {
             inner.send_wakers.push(cx.waker().clone());
             return Poll::Pending;
         }
         let mut result = Ok(());
-        Out {
-            queue: &mut inner.tx,
-            pool: &mut inner.pool,
-            mtu: inner.mtu,
-        }
-        .send(
+        inner.tx.out().send(
             &mut |buf| match build_udp(buf, src, dst, data, L4Checksum::Full) {
                 Ok(len) => Some(len),
                 Err(BuildError::TooLarge | BuildError::Family) => {
@@ -635,90 +710,5 @@ impl Drop for UdpPort {
     fn drop(&mut self) {
         lock(&self.stack.inner).udp.remove(&self.port);
         self.stack.active.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used, reason = "tests assert on fixed packets")]
-
-    use std::net::{Ipv4Addr, Ipv6Addr};
-
-    use concord_netstack::wire::{
-        PROTO_ICMP, PROTO_ICMPV6, emit_ip, finish, parse_ip, pseudo_header, sum_bytes,
-    };
-
-    use super::*;
-
-    const ADDR: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 2);
-    const ADDR6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 2);
-    const PEER6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1);
-    const NEIGHBOR_SOLICITATION: u8 = 135;
-
-    fn icmp(src: IpAddr, dst: IpAddr, kind: u8) -> Packet {
-        let (proto, header) = if src.is_ipv4() {
-            (PROTO_ICMP, 20)
-        } else {
-            (PROTO_ICMPV6, 40)
-        };
-        let mut raw = vec![0u8; header + 12];
-        emit_ip(&mut raw, src, dst, proto, 12).unwrap();
-        let body = &mut raw[header..];
-        body.copy_from_slice(&[kind, 0, 0, 0, 0, 7, 0, 1, 1, 2, 3, 4]);
-        let pseudo = if src.is_ipv4() {
-            0
-        } else {
-            pseudo_header(src, dst, proto, 12)
-        };
-        let sum = finish(sum_bytes(pseudo, body));
-        body[2..4].copy_from_slice(&sum.to_be_bytes());
-        Packet::from_bytes(raw.as_slice().into())
-    }
-
-    #[tokio::test]
-    async fn answers_pings_to_its_own_addresses_only() {
-        let wired = Stack::start(
-            &StackConfig {
-                addrs: vec![ADDR.into(), ADDR6.into()],
-                mtu: 1280,
-            },
-            &Default::default(),
-        );
-        let (mut send, mut recv) = (wired.send, wired.recv);
-        let peer = IpAddr::from(Ipv4Addr::new(100, 64, 0, 1));
-        let peer6 = IpAddr::from(PEER6);
-        for (src, dst, kind) in [
-            (peer, Ipv4Addr::new(100, 64, 0, 9).into(), 8),
-            (
-                peer6,
-                Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 9).into(),
-                128,
-            ),
-            (peer6, ADDR6.into(), NEIGHBOR_SOLICITATION),
-            (peer, ADDR.into(), 8),
-            (peer6, ADDR6.into(), 128),
-        ] {
-            send.send(icmp(src, dst, kind).try_into_ip().unwrap())
-                .await
-                .unwrap();
-        }
-        let mut out = Vec::new();
-        while out.len() < 2 {
-            recv.recv_many(&mut out, 8).await.unwrap();
-        }
-        let replies: Vec<_> = out
-            .iter()
-            .map(|reply| {
-                let view = parse_ip(reply).unwrap();
-                (view.src, view.dst, view.l4[0])
-            })
-            .collect();
-        assert_eq!(
-            replies,
-            [
-                (IpAddr::from(ADDR), peer, 0),
-                (IpAddr::from(ADDR6), peer6, 129)
-            ]
-        );
     }
 }

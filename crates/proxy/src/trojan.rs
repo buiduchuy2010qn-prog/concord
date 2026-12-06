@@ -28,13 +28,46 @@ const CRLF: &[u8; 2] = b"\r\n";
     clippy::large_enum_variant,
     reason = "one per connection; boxing the existing cipher would add an allocation to existing protocols"
 )]
-enum SsLayer {
+pub(crate) enum SsLayer {
     Crate {
         key: SsKey,
         context: SharedContext,
     },
     /// djb ChaCha20 and XChaCha20, which the `shadowsocks` crate lacks.
     Stream(SsrCipher),
+}
+
+impl SsLayer {
+    pub(crate) fn wrap_client(&self, stream: BoxStream) -> io::Result<BoxStream> {
+        Ok(match self {
+            SsLayer::Crate { key, context } => {
+                Box::new(CryptoIo::new(stream, key, context.clone()))
+            }
+            SsLayer::Stream(cipher) => stream_cipher(stream, cipher)?,
+        })
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn salt_len(&self) -> usize {
+        match self {
+            SsLayer::Crate { key, .. }
+                if key.kind.category() == shadowsocks::crypto::CipherCategory::Aead =>
+            {
+                key.kind.salt_len()
+            }
+            _ => 0,
+        }
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn wrap_server(&self, stream: BoxStream) -> io::Result<BoxStream> {
+        Ok(match self {
+            SsLayer::Crate { key, context } => {
+                Box::new(CryptoIo::server(stream, key, context.clone()))
+            }
+            SsLayer::Stream(cipher) => stream_cipher(stream, cipher)?,
+        })
+    }
 }
 
 struct Trojan {
@@ -64,13 +97,10 @@ impl Trojan {
 
     async fn open(&self, cx: &DialCx<'_>) -> io::Result<BoxStream> {
         let stream = self.link.open(cx).await?;
-        Ok(match &self.ss {
-            Some(SsLayer::Crate { key, context }) => {
-                Box::new(CryptoIo::new(stream, key, context.clone()))
-            }
-            Some(SsLayer::Stream(cipher)) => stream_cipher(stream, cipher)?,
-            None => stream,
-        })
+        match &self.ss {
+            Some(ss) => ss.wrap_client(stream),
+            None => Ok(stream),
+        }
     }
 }
 
@@ -186,31 +216,32 @@ impl Decoder for TrojanFrames {
     }
 }
 
-fn ss_layer(opts: &TrojanOpts) -> Result<Option<SsLayer>, BuildError> {
-    let Some(ss) = opts.ss.as_ref().filter(|ss| ss.enabled) else {
-        return Ok(None);
-    };
-    if ss.password.is_empty() {
+pub(crate) fn build_ss_layer(
+    method: &str,
+    password: &str,
+    context: SharedContext,
+) -> Result<SsLayer, BuildError> {
+    if password.is_empty() {
         return Err(BuildError::invalid("empty password"));
     }
-    let method = if ss.method.is_empty() {
+    let method = if method.is_empty() {
         "AES-128-GCM"
     } else {
-        ss.method.as_str()
+        method
     };
     // go-shadowsocks2's PickCipher table, which mihomo's trojan uses, less the
     // 192-bit AES AEADs and the chacha8 AEADs the crypto crate lacks.
-    if let Some(cipher) = SsrCipher::chacha(method, &ss.password) {
-        return Ok(Some(SsLayer::Stream(cipher)));
+    if let Some(cipher) = SsrCipher::chacha(method, password) {
+        return Ok(SsLayer::Stream(cipher));
     }
     let kind = match method.to_ascii_uppercase().as_str() {
         "DUMMY" => CipherKind::NONE,
-        "AES-128-GCM" => CipherKind::AES_128_GCM,
-        "AES-256-GCM" => CipherKind::AES_256_GCM,
-        "AES-128-CCM" => CipherKind::AES_128_CCM,
-        "AES-256-CCM" => CipherKind::AES_256_CCM,
-        "CHACHA20-IETF-POLY1305" => CipherKind::CHACHA20_POLY1305,
-        "XCHACHA20-IETF-POLY1305" => CipherKind::XCHACHA20_POLY1305,
+        "AES-128-GCM" | "AEAD_AES_128_GCM" => CipherKind::AES_128_GCM,
+        "AES-256-GCM" | "AEAD_AES_256_GCM" => CipherKind::AES_256_GCM,
+        "AES-128-CCM" | "AEAD_AES_128_CCM" => CipherKind::AES_128_CCM,
+        "AES-256-CCM" | "AEAD_AES_256_CCM" => CipherKind::AES_256_CCM,
+        "CHACHA20-IETF-POLY1305" | "AEAD_CHACHA20_POLY1305" => CipherKind::CHACHA20_POLY1305,
+        "XCHACHA20-IETF-POLY1305" | "AEAD_XCHACHA20_POLY1305" => CipherKind::XCHACHA20_POLY1305,
         "RC4-MD5" => CipherKind::SS_RC4_MD5,
         "AES-128-CTR" => CipherKind::AES_128_CTR,
         "AES-192-CTR" => CipherKind::AES_192_CTR,
@@ -225,10 +256,17 @@ fn ss_layer(opts: &TrojanOpts) -> Result<Option<SsLayer>, BuildError> {
             )));
         }
     };
-    Ok(Some(SsLayer::Crate {
-        key: SsKey::new(kind, &ss.password)?,
-        context: new_context(),
-    }))
+    Ok(SsLayer::Crate {
+        key: SsKey::new(kind, password)?,
+        context,
+    })
+}
+
+fn ss_layer(opts: &TrojanOpts) -> Result<Option<SsLayer>, BuildError> {
+    let Some(ss) = opts.ss.as_ref().filter(|ss| ss.enabled) else {
+        return Ok(None);
+    };
+    build_ss_layer(&ss.method, &ss.password, new_context()).map(Some)
 }
 
 pub(crate) fn build(
@@ -315,7 +353,7 @@ mod tests {
             TrojanFrames,
             TrojanFrames,
             dst.clone(),
-            &Default::default(),
+            &crate::testing::test_tasks(),
         );
         let data: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
         let mut pkt = PacketBuf::with_headroom(session.headroom());

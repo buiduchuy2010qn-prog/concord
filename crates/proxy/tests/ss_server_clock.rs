@@ -7,11 +7,13 @@
 //! clock is process-wide and its clients stamp with it too, so this runs in a binary of its
 //! own and seals every request before a server installs a clock.
 
+#[path = "../src/ss/udp/vendor_test.rs"]
+mod vendor_test;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use bytes::BytesMut;
 use concord_common::packet::{PacketBuf, UdpPayload};
 use concord_common::serve::{InboundCx, Peer, Protocol};
 use concord_common::task::Tasks;
@@ -24,7 +26,6 @@ use shadowsocks::context::Context;
 use shadowsocks::crypto::CipherKind;
 use shadowsocks::relay::socks5::Address as SsAddress;
 use shadowsocks::relay::tcprelay::proxy_stream::ProxyClientStream;
-use shadowsocks::relay::udprelay::crypto_io::encrypt_client_payload;
 use shadowsocks::relay::udprelay::options::UdpSocketControlData;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -56,15 +57,18 @@ fn server(offset: Duration) -> Protocol {
         password: PASSWORD.into(),
         users: Default::default(),
         udp: true,
-        shadow_tls: None,
+        simple_obfs: None,
+        security: None,
         mux: Default::default(),
     });
     let env = ServerEnv {
         home: &Arc::new(HomeDir::new(std::env::temp_dir())),
-        tasks: &Tasks::default(),
+        tasks: &Tasks::current(Default::default(), Default::default()),
         keep: &Keep::Named("ss".into()),
         carried: &Carried::default(),
         clock: &clock,
+        resolver: None,
+        trust: None,
     };
     build(&def, &env).unwrap().unwrap()
 }
@@ -87,8 +91,7 @@ fn datagram() -> Vec<u8> {
     let mut control = UdpSocketControlData::default();
     control.client_session_id = 1;
     control.packet_id = 1;
-    let mut out = BytesMut::new();
-    encrypt_client_payload(
+    vendor_test::encrypt_client(
         &context,
         CIPHER,
         config().key(),
@@ -96,9 +99,7 @@ fn datagram() -> Vec<u8> {
         &control,
         &[],
         b"query",
-        &mut out,
-    );
-    out.to_vec()
+    )
 }
 
 async fn serves_stream(protocol: &Protocol, wire: &[u8]) -> bool {
@@ -112,7 +113,7 @@ async fn serves_stream(protocol: &Protocol, wire: &[u8]) -> bool {
         name: "ss".into(),
         special: None,
         handler: flows.clone(),
-        tasks: Tasks::default(),
+        tasks: Tasks::current(Default::default(), Default::default()),
     });
     let stream = protocol.stream.clone().unwrap();
     tokio::time::timeout(

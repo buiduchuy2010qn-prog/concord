@@ -187,10 +187,11 @@ pub(super) fn parse(opts: &WireGuardOpts) -> Result<WgConfig, BuildError> {
         let servers: Vec<DnsServer> = opts
             .dns
             .iter()
-            .filter_map(|text| {
+            .enumerate()
+            .filter_map(|(index, text)| {
                 let parsed = dns_server(text);
                 if parsed.is_none() {
-                    tracing::warn!("wireguard dns server {text} is not supported, skipped");
+                    tracing::warn!("wireguard dns[{index}] is not supported, skipped");
                 }
                 parsed
             })

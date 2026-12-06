@@ -21,12 +21,12 @@ use quinn::congestion::ControllerFactory;
 
 use self::conn::Pool;
 use self::stream::{V4Response, check_response};
-use self::udp::{Relay, TuicPackets};
+use self::udp::{Relay, TuicPackets, UdpMode};
 use self::wire::Version;
 use crate::ctx::{BuildCtx, BuildError};
 use crate::lazy::{HeadFirst, Kick};
 use crate::node::{Egress, info_for};
-use crate::quic::{QuicLink, node_crypto};
+use crate::quic::{LinkTransport, QuicLink, node_crypto};
 use crate::uot;
 
 const MAX_FRAME: usize = 1400;
@@ -40,7 +40,7 @@ pub(crate) struct Shared {
     pub(crate) uuid: [u8; 16],
     pub(crate) password: String,
     pub(crate) token: [u8; 32],
-    pub(crate) native: bool,
+    pub(crate) udp_mode: UdpMode,
 }
 
 struct Tuic {
@@ -57,7 +57,11 @@ struct Tuic {
 
 impl Tuic {
     async fn open_stream(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
-        let slot = self.tcp.pick(false, self.max_open);
+        let slot = if cx.barred().is_some() {
+            conn::Slot::new(false)
+        } else {
+            self.tcp.pick(false, self.max_open)
+        };
         let live = slot.live(&self.shared, cx).await?;
         let counted = slot.count();
         let (mut send, mut recv) = live.quic.conn.open_bi().await.map_err(io_error)?;
@@ -114,11 +118,15 @@ impl Outbound for Tuic {
             let stream = self.open_stream(cx, &uot::destination(version)).await?;
             return uot::session(stream, version, hint, &self.shared.link.tasks);
         }
-        let slot = self.udp.pick(true, self.max_open);
+        let slot = if cx.barred().is_some() {
+            conn::Slot::new(true)
+        } else {
+            self.udp.pick(true, self.max_open)
+        };
         let live = slot.live(&self.shared, cx).await?;
         let relay = Relay {
             version: self.shared.version,
-            native: self.shared.native,
+            mode: self.shared.udp_mode,
             max_packet: self.max_packet,
         };
         Ok(Arc::new(TuicPackets::new(live, relay, slot.count())?))
@@ -157,7 +165,7 @@ fn transport(
     Transport {
         stream_window: or_default(opts.recv_window_conn, STREAM_WINDOW),
         conn_window: or_default(opts.recv_window, CONN_WINDOW),
-        peer_bounded_send: false,
+        peer_bounded_send: true,
         idle: MAX_IDLE,
         keep_alive: Some(heartbeat),
         datagram_frame: u64::try_from(frame).unwrap_or(u64::MAX),
@@ -259,10 +267,9 @@ pub(crate) fn build(
         server: Address::new(host, opts.port),
         server_name: (!opts.disable_sni).then_some(server_name),
         crypto: tls,
-        transport: transport(opts, heartbeat, client_max_open, frame),
+        transport: LinkTransport::Fixed(transport(opts, heartbeat, client_max_open, frame)),
         obfs: ObfsSpec::None,
         hop: None,
-        datagram_frame: u64::try_from(frame).ok(),
         tasks: ctx.tasks.clone(),
     };
     let shared = Arc::new(Shared {
@@ -271,7 +278,11 @@ pub(crate) fn build(
         uuid,
         password: opts.password.clone(),
         token: *blake3::hash(opts.token.as_bytes()).as_bytes(),
-        native: opts.udp_relay_mode != "quic",
+        udp_mode: if opts.udp_relay_mode == "quic" {
+            UdpMode::UniStream
+        } else {
+            UdpMode::Datagram
+        },
     });
     Ok(Arc::new(Tuic {
         info: info_for(def, OutboundKind::Tuic, &opts.server, opts.port, true),
@@ -284,4 +295,22 @@ pub(crate) fn build(
         fast_open: opts.fast_open,
         uot,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_send_window_follows_peer_credit() {
+        let cfg = transport(
+            &TuicOpts::default(),
+            Duration::from_secs(10),
+            MAX_OPEN_STREAMS,
+            MAX_FRAME,
+        );
+        let debug = format!("{cfg:?}");
+        let expected = format!("send_window: {},", 2 * STREAM_WINDOW);
+        assert!(debug.contains(&expected), "{expected} not in {debug}");
+    }
 }

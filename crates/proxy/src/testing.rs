@@ -48,6 +48,21 @@ impl HostResolver for IpOnly {
 
 const TEST_WAIT: Duration = Duration::from_secs(10);
 
+pub(crate) fn test_tasks() -> concord_common::Tasks {
+    let handle = tokio::runtime::Handle::try_current().unwrap_or_else(|_| {
+        static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+        RT.get_or_init(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        })
+        .handle()
+        .clone()
+    });
+    concord_common::Tasks::new(Default::default(), Default::default(), handle)
+}
+
 /// Tasks registered with a tracker the test can stop and wait on, as the engine's are.
 pub(crate) struct Tracked {
     pub(crate) tasks: concord_common::Tasks,
@@ -72,9 +87,10 @@ impl Tracked {
     }
 
     pub(crate) fn ctx(&self) -> crate::ctx::BuildCtx {
-        let mut ctx = crate::ctx::BuildCtx::new(concord_tls::TrustStore::new(b"", Vec::new()));
-        ctx.tasks = self.tasks.clone();
-        ctx
+        crate::ctx::BuildCtx::new(
+            concord_tls::TrustStore::new(b"", Vec::new()),
+            self.tasks.clone(),
+        )
     }
 
     pub(crate) fn running(&self) -> usize {
@@ -200,9 +216,45 @@ impl NodeDialer for Nodes {
         &self,
         name: &str,
         _cx: &DialCx<'_>,
-        _hint: &Address,
+        hint: &Address,
     ) -> io::Result<Arc<dyn PacketSession>> {
+        lock(&self.dialed).push(format!("{name} udp {hint}"));
         Err(CoreError::UnknownNode(name.to_string()).into())
+    }
+}
+
+pub(crate) fn joined_env(nodes: Arc<dyn NodeDialer>) -> DialEnv {
+    struct Tailnet;
+
+    #[async_trait]
+    impl concord_common::mesh::MeshClaims for Tailnet {
+        fn name(&self, _host: &str) -> concord_common::mesh::NameClaim {
+            concord_common::mesh::NameClaim::No
+        }
+
+        fn addr(&self, ip: std::net::IpAddr) -> Option<Arc<str>> {
+            let held = matches!(ip, std::net::IpAddr::V4(ip) if ip.octets()[..3] == [100, 64, 0]);
+            held.then(|| Arc::from("peer"))
+        }
+
+        fn subnet(&self, _ip: std::net::IpAddr) -> Option<Arc<str>> {
+            None
+        }
+
+        fn has_subnets(&self) -> bool {
+            false
+        }
+
+        async fn answer(&self, _host: &str, _query: &[u8]) -> io::Result<Vec<u8>> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        async fn settled(&self) {}
+    }
+
+    DialEnv {
+        mesh: Some(Arc::new(Tailnet)),
+        ..test_env_with(nodes)
     }
 }
 
@@ -212,6 +264,47 @@ impl NodeDialer for Nodes {
 pub(crate) struct LoopbackHop {
     pub(crate) datagrams: Arc<AtomicUsize>,
     pub(crate) cut: Arc<Cut>,
+}
+
+/// A loopback `NodeDialer` standing in for `TAILSCALE`, counting dials and datagrams and
+/// enforcing `cx.admits(TAILSCALE)` as the real outbounds table does.
+#[derive(Default)]
+pub(crate) struct TailscaleHop {
+    pub(crate) dials: Arc<AtomicUsize>,
+    pub(crate) datagrams: Arc<AtomicUsize>,
+    pub(crate) cut: Arc<Cut>,
+}
+
+#[async_trait]
+impl NodeDialer for TailscaleHop {
+    async fn dial_via(&self, name: &str, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
+        cx.admits(name)?;
+        if name != concord_common::mesh::TAILSCALE {
+            return Err(CoreError::UnknownNode(name.to_string()).into());
+        }
+        self.dials.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(
+            tokio::net::TcpStream::connect(socket_of(dst)?).await?,
+        ))
+    }
+
+    async fn associate_via(
+        &self,
+        name: &str,
+        cx: &DialCx<'_>,
+        _hint: &Address,
+    ) -> io::Result<Arc<dyn PacketSession>> {
+        cx.admits(name)?;
+        if name != concord_common::mesh::TAILSCALE {
+            return Err(CoreError::UnknownNode(name.to_string()).into());
+        }
+        self.dials.fetch_add(1, Ordering::SeqCst);
+        Ok(Arc::new(HopSession {
+            socket: tokio::net::UdpSocket::bind("127.0.0.1:0").await?,
+            sent: self.datagrams.clone(),
+            cut: self.cut.clone(),
+        }))
+    }
 }
 
 /// Once set, the hop's UDP sessions fail both ways, waking a receive parked on one.
@@ -328,6 +421,7 @@ pub(crate) fn test_env_with(nodes: Arc<dyn NodeDialer>) -> DialEnv {
         sock_opts: SockOpts::default(),
         tcp_concurrent: false,
         ipv6: true,
+        mesh: None,
     }
 }
 
@@ -370,6 +464,65 @@ pub(crate) fn quic_server_tuned(
         )
         .unwrap();
         (endpoint, port)
+    }
+}
+
+/// Matching IPv4 (`127.0.0.1`) and IPv6 (`[::1]`) QUIC servers on one port, paired with a
+/// [`DialEnv`] whose resolver returns both loopback families for any host.
+pub(crate) fn dual_stack_quic_servers(
+    alpn: &[u8],
+) -> (quinn::Endpoint, quinn::Endpoint, u16, DialEnv) {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use quinn::Runtime;
+
+    struct DualLoopback;
+
+    #[async_trait]
+    impl HostResolver for DualLoopback {
+        async fn lookup(
+            &self,
+            _host: &str,
+            _version: IpVersion,
+            _initiator: Initiator,
+        ) -> io::Result<LookupIps> {
+            Ok(LookupIps {
+                v4: vec![Ipv4Addr::LOCALHOST.into()],
+                v6: vec![Ipv6Addr::LOCALHOST.into()],
+            })
+        }
+    }
+
+    #[allow(clippy::unwrap_used, clippy::expect_used, reason = "test helper")]
+    {
+        let (v4_sock, v6_sock, port) = (0..16)
+            .find_map(|_| {
+                let v4 = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
+                let port = v4.local_addr().ok()?.port();
+                let v6 = std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, port)).ok()?;
+                Some((v4, v6, port))
+            })
+            .expect("bind matching IPv4 and IPv6 loopback UDP ports");
+        let make = |std_sock: std::net::UdpSocket| {
+            let (mut tls, _) = concord_test_support::localhost_tls(&[&rustls::version::TLS13]);
+            tls.alpn_protocols = vec![alpn.to_vec()];
+            let config = quinn::ServerConfig::with_crypto(Arc::new(
+                quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(tls)).unwrap(),
+            ));
+            let socket = quinn::TokioRuntime.wrap_udp_socket(std_sock).unwrap();
+            quinn::Endpoint::new_with_abstract_socket(
+                quinn::EndpointConfig::default(),
+                Some(config),
+                socket,
+                Arc::new(quinn::TokioRuntime),
+            )
+            .unwrap()
+        };
+        let env = DialEnv {
+            resolver: Arc::new(DualLoopback),
+            ..test_env()
+        };
+        (make(v4_sock), make(v6_sock), port, env)
     }
 }
 
@@ -430,4 +583,134 @@ pub(crate) fn capture_errors() -> (Arc<Mutex<Vec<String>>>, tracing::subscriber:
     let errors = Arc::new(Mutex::new(Vec::new()));
     let guard = tracing::subscriber::set_default(ErrorCapture(errors.clone()));
     (errors, guard)
+}
+
+pub(crate) async fn read_gun_message(
+    body: &mut h2::RecvStream,
+    buf: &mut Vec<u8>,
+) -> Option<Vec<u8>> {
+    loop {
+        if let Some(head) = buf.get(..5) {
+            let msg_len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+            if buf.len() >= 5 + msg_len {
+                let msg: Vec<u8> = buf.drain(..5 + msg_len).collect();
+                assert_eq!(msg.first().copied(), Some(0));
+                assert_eq!(msg.get(5).copied(), Some(0x0A));
+                let mut payload_len = 0usize;
+                let mut shift = 0u32;
+                let mut idx = 6;
+                loop {
+                    let byte = *msg.get(idx)?;
+                    idx += 1;
+                    payload_len |= usize::from(byte & 0x7F) << shift;
+                    if byte & 0x80 == 0 {
+                        break;
+                    }
+                    shift += 7;
+                }
+                return Some(msg.get(idx..idx + payload_len)?.to_vec());
+            }
+        }
+        let chunk = body.data().await?.ok()?;
+        let n = chunk.len();
+        buf.extend_from_slice(&chunk);
+        body.flow_control().release_capacity(n).ok()?;
+    }
+}
+
+pub(crate) fn send_gun_message(send: &mut h2::SendStream<bytes::Bytes>, payload: &[u8]) {
+    let mut varint = Vec::new();
+    let mut v = payload.len();
+    while v >= 0x80 {
+        varint.push((v as u8 & 0x7F) | 0x80);
+        v >>= 7;
+    }
+    varint.push(v as u8);
+    let msg_len = (1 + varint.len() + payload.len()) as u32;
+    let mut frame = Vec::with_capacity(5 + msg_len as usize);
+    frame.push(0);
+    frame.extend_from_slice(&msg_len.to_be_bytes());
+    frame.push(0x0A);
+    frame.extend_from_slice(&varint);
+    frame.extend_from_slice(payload);
+    let _ = send.send_data(bytes::Bytes::from(frame), false);
+}
+
+/// Real `GunClient` paired with an `h2` server advertising `initial_window_size(4)`, after a
+/// 1-byte warmup round-trip guarantees the client has applied `SETTINGS` on the pooled link.
+pub(crate) async fn gun_window4_client(
+    serve: impl Fn(
+        h2::RecvStream,
+        h2::SendStream<bytes::Bytes>,
+    ) -> futures_util::future::BoxFuture<'static, ()>
+    + Send
+    + Sync
+    + 'static,
+) -> Arc<concord_transport::GunClient> {
+    use concord_transport::{DialFn, GrpcOptions, GunClient};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    let serve = Arc::new(serve);
+    let dial: DialFn = Arc::new(move || {
+        let serve = serve.clone();
+        Box::pin(async move {
+            let (client, server) = duplex(1 << 16);
+            tokio::spawn(async move {
+                let mut builder = h2::server::Builder::new();
+                builder.initial_window_size(4);
+                let Ok(mut conn) = builder.handshake::<_, bytes::Bytes>(server).await else {
+                    return;
+                };
+                let mut stream_idx = 0usize;
+                while let Some(Ok((request, mut respond))) = conn.accept().await {
+                    let is_warmup = stream_idx == 0;
+                    stream_idx += 1;
+                    let serve = serve.clone();
+                    tokio::spawn(async move {
+                        let mut body = request.into_body();
+                        let Ok(resp) = http::Response::builder().status(200).body(()) else {
+                            return;
+                        };
+                        let Ok(mut send) = respond.send_response(resp, false) else {
+                            return;
+                        };
+                        if is_warmup {
+                            let mut buf = Vec::new();
+                            if let Some(msg) = read_gun_message(&mut body, &mut buf).await {
+                                send_gun_message(&mut send, &msg);
+                                let _ = send.send_data(bytes::Bytes::new(), true);
+                            }
+                            return;
+                        }
+                        serve(body, send).await;
+                    });
+                }
+            });
+            Ok(Box::new(client) as BoxStream)
+        })
+    });
+
+    let opts = GrpcOptions {
+        service_name: "svc".into(),
+        authority: "node.example.com:443".into(),
+        ..GrpcOptions::default()
+    };
+    let gun = GunClient::new(opts, dial, crate::testing::test_tasks());
+    let mut warmup = match gun.dial().await {
+        Ok(stream) => stream,
+        Err(err) => panic!("gun warmup dial failed: {err}"),
+    };
+    if let Err(err) = warmup.write_all(&[0xAA]).await {
+        panic!("gun warmup write failed: {err}");
+    }
+    if let Err(err) = warmup.flush().await {
+        panic!("gun warmup flush failed: {err}");
+    }
+    let mut ack = [0u8; 1];
+    if let Err(err) = warmup.read_exact(&mut ack).await {
+        panic!("gun warmup read failed: {err}");
+    }
+    assert_eq!(ack, [0xAA]);
+    drop(warmup);
+    gun
 }

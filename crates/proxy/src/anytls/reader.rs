@@ -7,13 +7,23 @@ use concord_common::stream_buffer::{ReadBufferOptions, StreamBuffer};
 use tokio::io::{AsyncRead, ReadBuf};
 
 use super::frame::{
-    CMD_ALERT, CMD_PSH, CMD_SERVER_SETTINGS, CMD_SETTINGS, CMD_SYNACK, CMD_UPDATE_PADDING,
-    CMD_WASTE, HEADER,
+    CMD_ALERT, CMD_FIN, CMD_HEART_REQUEST, CMD_HEART_RESPONSE, CMD_PSH, CMD_SERVER_SETTINGS,
+    CMD_SETTINGS, CMD_SYN, CMD_SYNACK, CMD_UPDATE_PADDING, HEADER,
 };
 
 pub(super) enum Frame {
     Data { sid: u32, payload: StreamBuffer },
     Control { cmd: u8, sid: u32, payload: Vec<u8> },
+}
+
+pub(super) enum DataTarget {
+    Read(Option<ReadBufferOptions>),
+    Discard,
+}
+
+enum AfterDiscard {
+    Skip,
+    Control { cmd: u8, sid: u32 },
 }
 
 enum Body {
@@ -27,6 +37,10 @@ enum Body {
         sid: u32,
         payload: Vec<u8>,
         filled: usize,
+    },
+    Discard {
+        remaining: usize,
+        after: AfterDiscard,
     },
 }
 
@@ -56,12 +70,14 @@ impl FrameReader {
         self.held = Some(frame);
     }
 
-    /// The next frame. A data frame is read into a buffer with the room `options` gives for its
-    /// stream, so that stream can hand it on whole.
+    /// The next frame. A data frame is read into the buffer selected by `target` so the stream can
+    /// hand it on whole. `on_header` is called once per new header,
+    /// before reading its body. A rejected frame is drained without being delivered.
     pub(super) fn poll_frame(
         &mut self,
         cx: &mut Context<'_>,
-        options: impl Fn(u32) -> Option<ReadBufferOptions>,
+        on_header: impl Fn(u8) -> bool,
+        target: impl Fn(u32) -> DataTarget,
     ) -> Poll<io::Result<Frame>> {
         if let Some(frame) = self.held.take() {
             return Poll::Ready(Ok(frame));
@@ -74,7 +90,7 @@ impl FrameReader {
                         self.filled += ready!(poll_fill(&mut self.source, cx, rest))?;
                     }
                     self.filled = 0;
-                    self.body = start(self.header, &options)?;
+                    self.body = start(self.header, &on_header, &target)?;
                 }
                 Some(Body::Data { payload, len, .. }) => {
                     while payload.len() < *len {
@@ -104,6 +120,25 @@ impl FrameReader {
                         return Poll::Ready(Ok(Frame::Control { cmd, sid, payload }));
                     }
                 }
+                Some(Body::Discard { remaining, .. }) => {
+                    let mut scratch = [0u8; 4096];
+                    while *remaining > 0 {
+                        let want = (*remaining).min(scratch.len());
+                        let rest = scratch.get_mut(..want).unwrap_or_default();
+                        *remaining -= ready!(poll_fill(&mut self.source, cx, rest))?;
+                    }
+                    if let Some(Body::Discard {
+                        after: AfterDiscard::Control { cmd, sid },
+                        ..
+                    }) = self.body.take()
+                    {
+                        return Poll::Ready(Ok(Frame::Control {
+                            cmd,
+                            sid,
+                            payload: Vec::new(),
+                        }));
+                    }
+                }
             }
         }
     }
@@ -111,37 +146,42 @@ impl FrameReader {
 
 fn start(
     header: [u8; HEADER],
-    options: &impl Fn(u32) -> Option<ReadBufferOptions>,
+    on_header: &impl Fn(u8) -> bool,
+    target: &impl Fn(u32) -> DataTarget,
 ) -> io::Result<Option<Body>> {
     let [cmd, a, b, c, d, hi, lo] = header;
+    let retained_cmd = on_header(cmd).then_some(cmd);
     let sid = u32::from_be_bytes([a, b, c, d]);
     let len = usize::from(u16::from_be_bytes([hi, lo]));
-    if cmd == CMD_PSH {
-        if len == 0 {
-            return Ok(None);
+    let after = match retained_cmd {
+        Some(CMD_PSH) if len != 0 => match target(sid) {
+            DataTarget::Read(options) => {
+                let options = match options {
+                    Some(options) => options,
+                    None => ReadBufferOptions::for_copy(Default::default(), Default::default())?,
+                };
+                let payload = options.take_for_read(len, 0)?;
+                return Ok(Some(Body::Data { sid, payload, len }));
+            }
+            DataTarget::Discard => AfterDiscard::Skip,
+        },
+        Some(CMD_SETTINGS | CMD_ALERT | CMD_UPDATE_PADDING | CMD_SERVER_SETTINGS | CMD_SYNACK) => {
+            return Ok(Some(Body::Control {
+                cmd,
+                sid,
+                payload: vec![0; len],
+                filled: 0,
+            }));
         }
-        let options = match options(sid) {
-            Some(options) => options,
-            None => ReadBufferOptions::for_copy(Default::default(), Default::default())?,
-        };
-        let payload = options.take_for_read(len, 0)?;
-        return Ok(Some(Body::Data { sid, payload, len }));
-    }
-    let carries_payload = matches!(
-        cmd,
-        CMD_SYNACK
-            | CMD_WASTE
-            | CMD_SETTINGS
-            | CMD_ALERT
-            | CMD_UPDATE_PADDING
-            | CMD_SERVER_SETTINGS
-    );
-    let len = if carries_payload { len } else { 0 };
-    Ok(Some(Body::Control {
-        cmd,
-        sid,
-        payload: vec![0; len],
-        filled: 0,
+        Some(CMD_SYN | CMD_FIN | CMD_HEART_REQUEST | CMD_HEART_RESPONSE) => {
+            AfterDiscard::Control { cmd, sid }
+        }
+        _ if len == 0 => return Ok(None),
+        _ => AfterDiscard::Skip,
+    };
+    Ok(Some(Body::Discard {
+        remaining: len,
+        after,
     }))
 }
 

@@ -1,60 +1,50 @@
 mod cfb;
 pub(crate) mod crypto;
+pub(crate) mod header;
 mod one_shot;
 pub(crate) mod stream;
 
-use std::cell::Cell;
-use std::hash::{BuildHasher, RandomState};
 use std::io;
-use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use concord_common::{
     Address, BoxStream, DialCx, Outbound, OutboundInfo, OutboundKind, PacketBuf, PacketSession,
+    Tasks,
 };
 use concord_config::proxy::{ProxyDef, VmessOpts};
 
-use self::crypto::{CHUNK, CMD_MUX, CMD_TCP, CMD_UDP, Request, Security};
-use self::stream::{BoxedVmess, VmessCfg, VmessStream};
-use crate::addr_codec::{MAX_ADDR_LEN, PACKET_ADDR, VMESS};
+use self::crypto::{CHUNK, Security};
+use self::header::{RequestOptions, RequestTarget, VmessCfg};
+use self::stream::{BoxedVmess, ReadHalf, VmessStream, Writer};
+use crate::addr_codec::{MAX_ADDR_LEN, PACKET_ADDR};
 use crate::ctx::{BuildCtx, BuildError};
-use crate::dgram::{Decoded, Decoder, Encoder, StreamSession};
+use crate::dgram::{StreamOutbox, StreamSession};
 use crate::lazy::Kick;
 use crate::link::{Flavor, LinkSpec, build_link};
 use crate::node::{Link, info_for};
 use crate::util::{invalid_data, lock};
+use crate::v2ray::{
+    PACKET_ADDR_MAGIC, PacketEncoding, XudpReceiver, XudpSender, parse_packet_encoding,
+};
 
-const PACKET_ADDR_MAGIC: &str = "sp.packet-addr.v2fly.arpa";
-const STATUS_NEW: u8 = 1;
-const STATUS_KEEP: u8 = 2;
-const STATUS_END: u8 = 3;
-const STATUS_KEEP_ALIVE: u8 = 4;
-const NETWORK_UDP: u8 = 2;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UdpMode {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VmessUdpMode {
     Plain,
     PacketAddr,
     Xudp,
 }
 
-pub(crate) fn udp_mode(packet_addr: bool, xudp: bool, encoding: &str) -> UdpMode {
-    let (mut packet_addr, mut xudp) = (packet_addr, xudp);
-    match encoding {
-        "packetaddr" | "packet" => packet_addr = true,
-        "xudp" => xudp = true,
-        _ => {}
-    }
-    if xudp {
-        packet_addr = false;
-    }
-    match (xudp, packet_addr) {
-        (true, _) => UdpMode::Xudp,
-        (_, true) => UdpMode::PacketAddr,
-        _ => UdpMode::Plain,
+fn udp_mode(opts: &VmessOpts) -> VmessUdpMode {
+    let parsed = parse_packet_encoding(&opts.packet_encoding);
+    if opts.xudp || parsed == Some(PacketEncoding::Xudp) {
+        VmessUdpMode::Xudp
+    } else if opts.packet_addr || parsed == Some(PacketEncoding::PacketAddr) {
+        VmessUdpMode::PacketAddr
+    } else {
+        VmessUdpMode::Plain
     }
 }
 
@@ -62,18 +52,12 @@ struct Vmess {
     info: OutboundInfo,
     link: Link,
     cfg: Arc<VmessCfg>,
-    mode: UdpMode,
+    mode: VmessUdpMode,
 }
 
 impl Vmess {
-    fn stream(&self, io: BoxStream, command: u8, dst: Address) -> io::Result<BoxedVmess> {
-        let request = Request::new(
-            self.cfg.security,
-            command,
-            self.cfg.global_padding,
-            self.cfg.authenticated_length,
-        );
-        VmessStream::new(io, self.cfg.clone(), request, dst)
+    fn stream(&self, io: BoxStream, target: RequestTarget) -> io::Result<BoxedVmess> {
+        VmessStream::new(io, self.cfg.clone(), target)
     }
 }
 
@@ -85,11 +69,9 @@ impl Outbound for Vmess {
 
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         let io = self.link.open(cx).await?;
-        Ok(Box::new(Kick::new(self.stream(
-            io,
-            CMD_TCP,
-            dst.clone(),
-        )?)))
+        Ok(Box::new(Kick::new(
+            self.stream(io, RequestTarget::Tcp(dst.clone()))?,
+        )))
     }
 
     async fn associate(
@@ -99,53 +81,58 @@ impl Outbound for Vmess {
     ) -> io::Result<Arc<dyn PacketSession>> {
         let io = self.link.open(cx).await?;
         match self.mode {
-            UdpMode::Xudp => {
-                let stream = self.stream(io, CMD_MUX, hint.clone())?;
+            VmessUdpMode::Xudp => {
+                let stream = self.stream(io, RequestTarget::Mux)?;
                 Ok(Arc::new(StreamSession::new(
                     Box::new(stream),
-                    XudpFrames::new(cx.source()),
-                    XudpFrames::new(None),
+                    XudpSender::new(cx.source()),
+                    XudpReceiver,
                     hint.clone(),
                     self.link.tasks(),
                 )))
             }
-            UdpMode::PacketAddr => {
+            VmessUdpMode::PacketAddr => {
                 let magic = Address::new(PACKET_ADDR_MAGIC, 443);
                 Ok(Arc::new(VmessPackets::new(
-                    self.stream(io, CMD_UDP, magic)?,
-                    hint.clone(),
-                    true,
+                    self.stream(io, RequestTarget::Udp(magic))?,
+                    VmessPacketMode::PacketAddr,
+                    self.link.tasks(),
                 )))
             }
-            UdpMode::Plain => Ok(Arc::new(VmessPackets::new(
-                self.stream(io, CMD_UDP, hint.clone())?,
-                hint.clone(),
-                false,
+            VmessUdpMode::Plain => Ok(Arc::new(VmessPackets::new(
+                self.stream(io, RequestTarget::Udp(hint.clone()))?,
+                VmessPacketMode::Fixed(hint.clone()),
+                self.link.tasks(),
             ))),
         }
     }
 
     fn multi_destination_udp(&self) -> bool {
-        self.mode != UdpMode::Plain
+        self.mode != VmessUdpMode::Plain
     }
+}
+
+/// Addressing mode for one-chunk-per-datagram VMess UDP sessions.
+pub(crate) enum VmessPacketMode {
+    Fixed(Address),
+    PacketAddr,
 }
 
 /// Datagrams that are one VMess chunk each.
 pub(crate) struct VmessPackets {
-    stream: Mutex<BoxedVmess>,
-    remote: Address,
-    packet_addr: bool,
-    inflight: AtomicUsize,
+    outbox: StreamOutbox<Writer>,
+    reader: Mutex<ReadHalf>,
+    mode: VmessPacketMode,
     closed: AtomicBool,
 }
 
 impl VmessPackets {
-    pub(crate) fn new(stream: BoxedVmess, remote: Address, packet_addr: bool) -> Self {
+    pub(crate) fn new(stream: BoxedVmess, mode: VmessPacketMode, tasks: &Tasks) -> Self {
+        let (reader, io_write, writer) = stream.into_packet_parts();
         VmessPackets {
-            stream: Mutex::new(stream),
-            remote,
-            packet_addr,
-            inflight: AtomicUsize::new(0),
+            outbox: StreamOutbox::new(io_write, writer, tasks),
+            reader: Mutex::new(reader),
+            mode,
             closed: AtomicBool::new(false),
         }
     }
@@ -158,64 +145,53 @@ impl PacketSession for VmessPackets {
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        let queued = self.inflight.load(Ordering::Relaxed);
-        if queued == 0 || queued != pkt.len() {
-            if self.packet_addr {
-                let len = PACKET_ADDR.len(dst);
-                PACKET_ADDR.write_into(dst, pkt.prepend(len))?;
-            } else if dst != &self.remote {
-                return Poll::Ready(Err(io::Error::other(
-                    "udp packet dropped due to mismatched remote address",
-                )));
-            }
-        }
-        if pkt.len() > CHUNK {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "datagram larger than a vmess chunk",
-            )));
-        }
-        let result = lock(&self.stream).poll_send(cx, pkt.as_slice());
-        match result {
-            Poll::Pending => {
-                self.inflight.store(pkt.len(), Ordering::Relaxed);
-                Poll::Pending
-            }
-            Poll::Ready(outcome) => {
-                self.inflight.store(0, Ordering::Relaxed);
-                match outcome {
-                    Ok(n) if n == pkt.len() => Poll::Ready(Ok(())),
-                    Ok(_) => Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                    Err(err) => Poll::Ready(Err(err)),
+        self.outbox.poll_enqueue(cx, |writer, frames| {
+            let addr_len = match &self.mode {
+                VmessPacketMode::PacketAddr => PACKET_ADDR.len(dst),
+                VmessPacketMode::Fixed(remote) if dst != remote => {
+                    return Err(io::Error::other(
+                        "udp packet dropped due to mismatched remote address",
+                    ));
                 }
+                VmessPacketMode::Fixed(_) => 0,
+            };
+            if pkt.len() + addr_len > CHUNK {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "datagram larger than a vmess chunk",
+                ));
             }
-        }
+            if addr_len > 0 {
+                PACKET_ADDR.write_into(dst, pkt.prepend(addr_len))?;
+            }
+            writer.seal_datagram(pkt.as_slice(), frames)
+        })
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, out: &mut PacketBuf) -> Poll<io::Result<Address>> {
         if self.closed.load(Ordering::Relaxed) {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        let mut stream = lock(&self.stream);
-        let range = match stream.poll_recv_chunk(cx) {
+        let mut reader = lock(&self.reader);
+        let data = match reader.poll_chunk(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
             Poll::Ready(Ok(None)) => return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into())),
-            Poll::Ready(Ok(Some(range))) => range,
+            Poll::Ready(Ok(Some(data))) => data,
         };
-        let data = stream.chunk(range);
-        if !self.packet_addr {
-            out.extend_from_slice(data);
-            return Poll::Ready(Ok(self.remote.clone()));
+        match &self.mode {
+            VmessPacketMode::Fixed(remote) => {
+                out.extend_from_slice(data);
+                Poll::Ready(Ok(remote.clone()))
+            }
+            VmessPacketMode::PacketAddr => {
+                let Some((addr, used)) = PACKET_ADDR.parse(data)? else {
+                    return Poll::Ready(Err(invalid_data("short packet-addr packet")));
+                };
+                out.extend_from_slice(data.get(used..).unwrap_or_default());
+                Poll::Ready(Ok(addr))
+            }
         }
-        let Some((addr, used)) = PACKET_ADDR.parse(data)? else {
-            return Poll::Ready(Err(invalid_data("short packet-addr packet")));
-        };
-        out.extend_from_slice(data.get(used..).unwrap_or_default());
-        Poll::Ready(Ok(addr))
     }
 
     fn headroom(&self) -> usize {
@@ -224,133 +200,7 @@ impl PacketSession for VmessPackets {
 
     fn close(&self) {
         self.closed.store(true, Ordering::Relaxed);
-    }
-}
-
-/// XUDP: v2ray mux frames carrying one datagram each, on a connection opened
-/// with the mux command.
-pub(crate) struct XudpFrames {
-    first: Cell<bool>,
-    global_id: [u8; 8],
-}
-
-impl XudpFrames {
-    pub(crate) fn new(source: Option<SocketAddr>) -> Self {
-        XudpFrames {
-            first: Cell::new(true),
-            global_id: source.map(global_id).unwrap_or_default(),
-        }
-    }
-}
-
-/// mihomo's `utils.GlobalID`: a per-process keyed hash of the client address, which an
-/// XUDP server uses to hand a reconnecting client its old session.
-fn global_id(source: SocketAddr) -> [u8; 8] {
-    static SEED: OnceLock<RandomState> = OnceLock::new();
-    if source.port() == 0 {
-        return [0; 8];
-    }
-    SEED.get_or_init(RandomState::new)
-        .hash_one(source)
-        .to_le_bytes()
-}
-
-impl Encoder for XudpFrames {
-    fn headroom(&self) -> usize {
-        2 + 5 + MAX_ADDR_LEN + 8 + 2
-    }
-
-    fn encode(&self, pkt: &mut PacketBuf, dst: &Address) -> io::Result<()> {
-        let data_len = u16::try_from(pkt.len()).map_err(|_| invalid_data("datagram too long"))?;
-        let addr_len = VMESS.len(dst);
-        let first = self.first.get();
-        let id_len = if first && self.global_id != [0; 8] {
-            self.global_id.len()
-        } else {
-            0
-        };
-        let meta =
-            u16::try_from(5 + addr_len + id_len).map_err(|_| invalid_data("address too long"))?;
-        let head = pkt.prepend(2 + 5 + addr_len + id_len + 2);
-        let (lead, rest) = head.split_at_mut(7);
-        lead.get_mut(..2)
-            .ok_or_else(|| invalid_data("buffer"))?
-            .copy_from_slice(&meta.to_be_bytes());
-        lead.get_mut(2..4)
-            .ok_or_else(|| invalid_data("buffer"))?
-            .fill(0);
-        let (status, option, network) = (
-            if first { STATUS_NEW } else { STATUS_KEEP },
-            1u8,
-            NETWORK_UDP,
-        );
-        lead.get_mut(4..7)
-            .ok_or_else(|| invalid_data("buffer"))?
-            .copy_from_slice(&[status, option, network]);
-        let (addr, tail) = rest.split_at_mut(addr_len);
-        VMESS.write_into(dst, addr)?;
-        let (id, len) = tail.split_at_mut(id_len);
-        id.copy_from_slice(self.global_id.get(..id_len).unwrap_or_default());
-        len.copy_from_slice(&data_len.to_be_bytes());
-        self.first.set(false);
-        Ok(())
-    }
-}
-
-impl Decoder for XudpFrames {
-    fn decode(&mut self, input: &mut [u8]) -> io::Result<Decoded> {
-        let Some(&[hi, lo]) = input.get(..2) else {
-            return Ok(Decoded::NeedMore);
-        };
-        let meta_len = usize::from(u16::from_be_bytes([hi, lo]));
-        let meta_end = 2 + meta_len;
-        let Some(meta) = input.get(2..meta_end) else {
-            return Ok(Decoded::NeedMore);
-        };
-        let (status, option) = match meta {
-            [_, _, status, option, ..] => (*status, *option),
-            _ => return Err(invalid_data("short xudp frame")),
-        };
-        if option & 2 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "remote closed",
-            ));
-        }
-        let addr = match status {
-            STATUS_NEW => return Err(invalid_data("unexpected frame new")),
-            STATUS_END => return Err(io::ErrorKind::UnexpectedEof.into()),
-            STATUS_KEEP if meta_len > 4 => {
-                let body = meta.get(5..).unwrap_or_default();
-                Some(
-                    VMESS
-                        .parse(body)?
-                        .ok_or_else(|| invalid_data("short xudp address"))?
-                        .0,
-                )
-            }
-            STATUS_KEEP | STATUS_KEEP_ALIVE => None,
-            _ => return Err(invalid_data("unexpected xudp frame")),
-        };
-        if option & 1 == 0 {
-            return Ok(Decoded::Skip(meta_end));
-        }
-        let Some(&[dhi, dlo]) = input.get(meta_end..meta_end + 2) else {
-            return Ok(Decoded::NeedMore);
-        };
-        let data_len = usize::from(u16::from_be_bytes([dhi, dlo]));
-        let start = meta_end + 2;
-        if input.len() < start + data_len {
-            return Ok(Decoded::NeedMore);
-        }
-        if status == STATUS_KEEP_ALIVE {
-            return Ok(Decoded::Skip(start + data_len));
-        }
-        Ok(Decoded::Packet {
-            addr,
-            payload: start..start + data_len,
-            consumed: start + data_len,
-        })
+        self.outbox.close();
     }
 }
 
@@ -377,8 +227,10 @@ pub(crate) fn build(
         &opts.uuid,
         opts.alter_id,
         security,
-        opts.global_padding,
-        opts.authenticated_length,
+        RequestOptions {
+            global_padding: opts.global_padding,
+            authenticated_length: opts.authenticated_length,
+        },
         ctx.clock.clone(),
     );
     Ok(Arc::new(Vmess {
@@ -391,7 +243,7 @@ pub(crate) fn build(
         ),
         link,
         cfg: Arc::new(cfg),
-        mode: udp_mode(opts.packet_addr, opts.xudp, &opts.packet_encoding),
+        mode: udp_mode(opts),
     }))
 }
 
@@ -401,27 +253,528 @@ mod tests {
 
     #[test]
     fn xudp_wins_over_packet_addr() {
-        assert!(udp_mode(true, true, "") == UdpMode::Xudp);
-        assert!(udp_mode(true, false, "") == UdpMode::PacketAddr);
-        assert!(udp_mode(false, false, "packetaddr") == UdpMode::PacketAddr);
-        assert!(udp_mode(true, false, "xudp") == UdpMode::Xudp);
-        assert!(udp_mode(false, false, "") == UdpMode::Plain);
+        let mode_for = |packet_addr, xudp, packet_encoding: &str| {
+            udp_mode(&VmessOpts {
+                packet_addr,
+                xudp,
+                packet_encoding: packet_encoding.into(),
+                ..VmessOpts::default()
+            })
+        };
+        for encoding in ["", "unknown"] {
+            assert_eq!(mode_for(false, false, encoding), VmessUdpMode::Plain);
+            assert_eq!(mode_for(true, false, encoding), VmessUdpMode::PacketAddr);
+            assert_eq!(mode_for(false, true, encoding), VmessUdpMode::Xudp);
+            assert_eq!(mode_for(true, true, encoding), VmessUdpMode::Xudp);
+        }
+        for encoding in ["packetaddr", "packet"] {
+            assert_eq!(mode_for(false, false, encoding), VmessUdpMode::PacketAddr);
+            assert_eq!(mode_for(true, false, encoding), VmessUdpMode::PacketAddr);
+            assert_eq!(mode_for(false, true, encoding), VmessUdpMode::Xudp);
+            assert_eq!(mode_for(true, true, encoding), VmessUdpMode::Xudp);
+        }
+        for packet_addr in [false, true] {
+            for xudp in [false, true] {
+                assert_eq!(mode_for(packet_addr, xudp, "xudp"), VmessUdpMode::Xudp);
+            }
+        }
     }
 
-    #[test]
-    fn xudp_frames_round_trip() {
-        let dst = Address::new("1.2.3.4", 53);
-        let enc = XudpFrames::new(Some("10.0.0.2:5353".parse().unwrap()));
-        let mut dec = XudpFrames::new(None);
-        let mut pkt = PacketBuf::with_headroom(enc.headroom());
-        pkt.extend_from_slice(b"hi");
-        enc.encode(&mut pkt, &dst).unwrap();
-        let mut wire = pkt.as_slice().to_vec();
-        wire[4] = STATUS_KEEP;
-        let Decoded::Packet { addr, payload, .. } = dec.decode(&mut wire).unwrap() else {
-            panic!("expected a packet");
+    struct WriteGateState {
+        open: bool,
+        fail: bool,
+        written: Vec<u8>,
+        waker: Option<std::task::Waker>,
+        exited: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    struct WriteGate(Arc<Mutex<WriteGateState>>);
+
+    impl Drop for WriteGate {
+        fn drop(&mut self) {
+            if let Some(tx) = lock(&self.0).exited.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    impl tokio::io::AsyncRead for WriteGate {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl tokio::io::AsyncWrite for WriteGate {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut state = lock(&self.0);
+            if state.fail {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "vmess-writer-reset-marker",
+                )));
+            }
+            if !state.open {
+                state.waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            state.written.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            let mut state = lock(&self.0);
+            if state.fail {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "vmess-writer-reset-marker",
+                )));
+            }
+            if !state.open {
+                state.waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct PendingRead;
+
+    impl tokio::io::AsyncRead for PendingRead {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl concord_common::Stream for WriteGate {
+        concord_common::stream_policy!(own: into_split;
+            default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
+
+        fn into_split(self: Box<Self>) -> (concord_common::BoxRead, concord_common::BoxWrite) {
+            (Box::new(PendingRead), self)
+        }
+    }
+
+    /// Parses VMess `Security::None` UDP chunks (`[u16 len][PacketAddr + payload]`) after `head_len`.
+    fn decode_vmess_packet_addr_chunks(wire: &[u8], head_len: usize) -> Vec<(Address, Vec<u8>)> {
+        let mut cursor = head_len;
+        let mut out = Vec::new();
+        while cursor + 2 <= wire.len() {
+            let len = usize::from(u16::from_be_bytes([wire[cursor], wire[cursor + 1]]));
+            cursor += 2;
+            if cursor + len > wire.len() {
+                break;
+            }
+            let chunk = &wire[cursor..cursor + len];
+            cursor += len;
+            let (addr, used) = PACKET_ADDR.parse(chunk).unwrap().unwrap();
+            out.push((addr, chunk[used..].to_vec()));
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn vmess_udp_packet_addr_outbox_handles_pending_retry_cancel_and_writer_error() {
+        use std::future::poll_fn;
+        use std::task::Waker;
+        use std::time::{Duration, SystemTime};
+
+        let (exited_tx, exited_rx) = tokio::sync::oneshot::channel();
+        let state = Arc::new(Mutex::new(WriteGateState {
+            open: true,
+            fail: false,
+            written: Vec::new(),
+            waker: None,
+            exited: Some(exited_tx),
+        }));
+        let cfg = Arc::new(VmessCfg::new(
+            "00000000-0000-0000-0000-000000000001",
+            0,
+            Security::None,
+            RequestOptions::default(),
+            Arc::new(SystemTime::now),
+        ));
+        let dst = Address::new("1.1.1.1", 53);
+        let stream = BoxedVmess::new(
+            Box::new(WriteGate(state.clone())),
+            cfg,
+            RequestTarget::Udp(dst.clone()),
+        )
+        .unwrap();
+        let tasks = crate::testing::test_tasks();
+        let session = VmessPackets::new(stream, VmessPacketMode::PacketAddr, &tasks);
+        let mut noop = Context::from_waker(Waker::noop());
+
+        // Send one small packet first so we know exact AEAD request header length on wire.
+        let mut init = PacketBuf::with_headroom(session.headroom());
+        init.extend_from_slice(b"init");
+        assert!(matches!(
+            session.poll_send(&mut noop, &mut init, &dst),
+            Poll::Ready(Ok(()))
+        ));
+        let first_chunk_wire_len = 2 + PACKET_ADDR.len(&dst) + 4;
+        let head_len = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let len = lock(&state).written.len();
+                if len >= first_chunk_wire_len {
+                    break len - first_chunk_wire_len;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("init packet did not drain");
+
+        let fill_until_pending = |tag: u8| {
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut count = 0usize;
+            loop {
+                let mut pkt = PacketBuf::with_headroom(session.headroom());
+                pkt.extend_from_slice(&[tag; 4096]);
+                match session.poll_send(&mut cx, &mut pkt, &dst) {
+                    Poll::Ready(Ok(())) => count += 1,
+                    Poll::Pending => break count,
+                    Poll::Ready(Err(err)) => panic!("unexpected error while filling: {err}"),
+                }
+            }
         };
-        assert_eq!(addr, Some(dst));
-        assert_eq!(&wire[payload], b"hi");
+
+        // (a) Pending retry of the same packet does not double-prepend PACKET_ADDR or duplicate it.
+        lock(&state).open = false;
+        let mut gate_a = PacketBuf::with_headroom(session.headroom());
+        gate_a.extend_from_slice(b"gate-A");
+        assert!(matches!(
+            session.poll_send(&mut noop, &mut gate_a, &dst),
+            Poll::Ready(Ok(()))
+        ));
+        tokio::task::yield_now().await;
+        let filler_a = fill_until_pending(b'F');
+
+        let mut pkt_a = PacketBuf::with_headroom(session.headroom());
+        pkt_a.extend_from_slice(b"packet-A");
+        let raw_len = pkt_a.len();
+        assert!(session.poll_send(&mut noop, &mut pkt_a, &dst).is_pending());
+        assert_eq!(
+            pkt_a.len(),
+            raw_len,
+            "Pending must not mutate or prepend PACKET_ADDR onto pkt"
+        );
+
+        {
+            let mut g = lock(&state);
+            g.open = true;
+            if let Some(w) = g.waker.take() {
+                w.wake();
+            }
+        }
+        poll_fn(|cx| session.poll_send(cx, &mut pkt_a, &dst))
+            .await
+            .unwrap();
+        let expected_after_a = 1 + 1 + filler_a + 1;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let packets = decode_vmess_packet_addr_chunks(&lock(&state).written, head_len);
+                if packets.len() >= expected_after_a {
+                    assert_eq!(packets.len(), expected_after_a);
+                    let (addr, body) = packets.last().unwrap();
+                    assert_eq!(addr, &dst);
+                    assert_eq!(body.as_slice(), b"packet-A");
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("packet-A did not drain");
+
+        // (b) A dropped while Pending; B only gets Ok after its own enqueue and arrives cleanly.
+        lock(&state).open = false;
+        let mut gate_b = PacketBuf::with_headroom(session.headroom());
+        gate_b.extend_from_slice(b"gate-B");
+        assert!(matches!(
+            session.poll_send(&mut noop, &mut gate_b, &dst),
+            Poll::Ready(Ok(()))
+        ));
+        tokio::task::yield_now().await;
+        let filler_b = fill_until_pending(b'G');
+
+        let mut dropped_a = PacketBuf::with_headroom(session.headroom());
+        dropped_a.extend_from_slice(b"dropped-A");
+        assert!(
+            session
+                .poll_send(&mut noop, &mut dropped_a, &dst)
+                .is_pending()
+        );
+        drop(dropped_a);
+
+        let dst_b = Address::new("8.8.8.8", 53);
+        let mut pkt_b = PacketBuf::with_headroom(session.headroom());
+        pkt_b.extend_from_slice(b"packet-B");
+        assert!(
+            session
+                .poll_send(&mut noop, &mut pkt_b, &dst_b)
+                .is_pending()
+        );
+
+        {
+            let mut g = lock(&state);
+            g.open = true;
+            if let Some(w) = g.waker.take() {
+                w.wake();
+            }
+        }
+        poll_fn(|cx| session.poll_send(cx, &mut pkt_b, &dst_b))
+            .await
+            .unwrap();
+        let expected_after_b = expected_after_a + 1 + filler_b + 1;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let packets = decode_vmess_packet_addr_chunks(&lock(&state).written, head_len);
+                if packets.len() >= expected_after_b {
+                    assert_eq!(packets.len(), expected_after_b);
+                    assert!(packets.iter().all(|(_, b)| b.as_slice() != b"dropped-A"));
+                    let (addr, body) = packets.last().unwrap();
+                    assert_eq!(addr, &dst_b);
+                    assert_eq!(body.as_slice(), b"packet-B");
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("packet-B did not drain");
+
+        // (c) Writer error is reported on the very first poll_send after the writer exits.
+        lock(&state).fail = true;
+        let mut trigger = PacketBuf::with_headroom(session.headroom());
+        trigger.extend_from_slice(b"trigger-err");
+        assert!(matches!(
+            session.poll_send(&mut noop, &mut trigger, &dst),
+            Poll::Ready(Ok(()))
+        ));
+        tokio::time::timeout(Duration::from_secs(2), exited_rx)
+            .await
+            .expect("writer task did not exit after error")
+            .expect("writer exit signal dropped");
+        let mut probe = PacketBuf::with_headroom(session.headroom());
+        probe.extend_from_slice(b"after-err");
+        let err = match session.poll_send(&mut noop, &mut probe, &dst) {
+            Poll::Ready(Err(err)) => err,
+            other => {
+                panic!("first send after writer error must return original error, got {other:?}")
+            }
+        };
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+        assert!(
+            err.to_string().contains("vmess-writer-reset-marker"),
+            "unexpected error message: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn vmess_fixed_empty_datagram_does_not_end_session() {
+        use std::future::poll_fn;
+        use std::time::{Duration, SystemTime};
+
+        use tokio::io::AsyncReadExt;
+
+        use super::crypto::{BodyDecoder, Chunk, legacy_response_decryptor};
+
+        let cases = [
+            ("none", RequestOptions::default()),
+            ("zero", RequestOptions::default()),
+            ("aes-128-cfb", RequestOptions::default()),
+            ("aes-128-gcm", RequestOptions::default()),
+            ("chacha20-poly1305", RequestOptions::default()),
+            (
+                "aes-128-gcm",
+                RequestOptions {
+                    global_padding: true,
+                    authenticated_length: true,
+                },
+            ),
+            (
+                "chacha20-poly1305",
+                RequestOptions {
+                    global_padding: true,
+                    authenticated_length: true,
+                },
+            ),
+        ];
+
+        for (cipher, options) in cases {
+            let security = Security::parse(cipher).expect("valid vmess cipher");
+            let (near, mut far) = tokio::io::duplex(64 * 1024);
+            let cfg = Arc::new(VmessCfg::new(
+                "00000000-0000-0000-0000-000000000001",
+                0,
+                security,
+                options,
+                Arc::new(SystemTime::now),
+            ));
+            let cmd_key = cfg.user;
+            let dst = Address::new("1.1.1.1", 53);
+            let stream =
+                BoxedVmess::new(Box::new(near), cfg, RequestTarget::Udp(dst.clone())).unwrap();
+            let request = stream.test_request();
+            let tasks = crate::testing::test_tasks();
+            let session = VmessPackets::new(stream, VmessPacketMode::Fixed(dst.clone()), &tasks);
+
+            // Empty Fixed datagram first: must emit the complete AEAD handshake header with zero
+            // body bytes before the second datagram is even submitted, then B must arrive intact.
+            let mut empty = PacketBuf::take();
+            poll_fn(|cx| session.poll_send(cx, &mut empty, &dst))
+                .await
+                .unwrap();
+            let mut first_buf = vec![0u8; 512];
+            let first_len = tokio::time::timeout(Duration::from_secs(2), far.read(&mut first_buf))
+                .await
+                .expect("empty fixed datagram must flush the handshake header")
+                .unwrap();
+            let first_wire = &first_buf[..first_len];
+            assert!(
+                !first_wire.is_empty(),
+                "handshake header must be emitted on the initial empty datagram for {cipher}"
+            );
+            assert!(
+                stream::tests::strip_aead_handshake(&cmd_key, first_wire).is_empty(),
+                "initial empty fixed datagram must emit only the handshake header for {cipher}"
+            );
+
+            let mut pkt_b = PacketBuf::from_slice(b"after-empty");
+            poll_fn(|cx| session.poll_send(cx, &mut pkt_b, &dst))
+                .await
+                .unwrap();
+            drop(session);
+
+            let mut body = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), far.read_to_end(&mut body))
+                .await
+                .expect("wire read timed out")
+                .unwrap();
+            if security == Security::Legacy {
+                legacy_response_decryptor(&request.key, &request.nonce)
+                    .unwrap()
+                    .decrypt(&mut body)
+                    .unwrap();
+            }
+            let mut decoder = BodyDecoder::new(&request, &request.key, &request.nonce).unwrap();
+            let mut cursor = 0;
+            let mut received = Vec::new();
+            while cursor < body.len() {
+                let len_bytes = decoder.length_bytes();
+                let mut len_field = body[cursor..cursor + len_bytes].to_vec();
+                cursor += len_bytes;
+                let frame = decoder.parse_length(&mut len_field).unwrap();
+                let mut sealed = body[cursor..cursor + frame.sealed].to_vec();
+                cursor += frame.sealed + frame.padding;
+                match decoder.open(&mut sealed).unwrap() {
+                    Chunk::End => break,
+                    Chunk::Data(range) => received.push(sealed[range].to_vec()),
+                }
+            }
+            assert_eq!(
+                received,
+                vec![b"after-empty".to_vec()],
+                "unexpected packets for cipher={cipher} options={options:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn vmess_native_udp_single_packet_completes_over_gun_with_backpressured_h2_window() {
+        use std::future::poll_fn;
+        use std::time::{Duration, SystemTime};
+
+        use crate::testing::{gun_window4_client, read_gun_message, send_gun_message};
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let reply_head = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let reply_body = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let head_slot = reply_head.clone();
+            let body_slot = reply_body.clone();
+
+            let gun = gun_window4_client(move |mut body, mut send| {
+                let head_slot = head_slot.clone();
+                let body_slot = body_slot.clone();
+                Box::pin(async move {
+                    let mut buf = Vec::new();
+                    let Some(wire) = read_gun_message(&mut body, &mut buf).await else {
+                        return;
+                    };
+                    assert!(wire.len() > 64);
+                    let mut resp = concord_common::sync::lock(&head_slot).clone();
+                    let chunk = concord_common::sync::lock(&body_slot).clone();
+                    resp.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+                    resp.extend_from_slice(&chunk);
+                    send_gun_message(&mut send, &resp);
+                    let _ = send.send_data(bytes::Bytes::new(), true);
+                })
+            })
+            .await;
+
+            let dst = Address::new("1.1.1.1", 53);
+            let tasks = crate::testing::test_tasks();
+            for packet_addr in [false, true] {
+                let cfg = Arc::new(VmessCfg::new(
+                    "00000000-0000-0000-0000-000000000001",
+                    0,
+                    Security::None,
+                    RequestOptions::default(),
+                    Arc::new(SystemTime::now),
+                ));
+                let raw = gun.dial().await.unwrap();
+                let stream = BoxedVmess::new(raw, cfg, RequestTarget::Udp(dst.clone())).unwrap();
+                *concord_common::sync::lock(&reply_head) = stream.test_response_head();
+                let mut answer = Vec::new();
+                if packet_addr {
+                    let len = PACKET_ADDR.len(&dst);
+                    answer.resize(len, 0);
+                    PACKET_ADDR.write_into(&dst, &mut answer).unwrap();
+                }
+                answer.extend_from_slice(b"dns-answer");
+                *concord_common::sync::lock(&reply_body) = answer;
+
+                let mode = if packet_addr {
+                    VmessPacketMode::PacketAddr
+                } else {
+                    VmessPacketMode::Fixed(dst.clone())
+                };
+                let session = VmessPackets::new(stream, mode, &tasks);
+                let mut pkt = PacketBuf::with_headroom(session.headroom());
+                pkt.extend_from_slice(b"dns-query");
+                poll_fn(|cx| session.poll_send(cx, &mut pkt, &dst))
+                    .await
+                    .unwrap();
+
+                let mut out = PacketBuf::take();
+                let from = poll_fn(|cx| session.poll_recv(cx, &mut out)).await.unwrap();
+                assert_eq!(from, dst, "packet_addr={packet_addr}");
+                assert_eq!(out.as_slice(), b"dns-answer", "packet_addr={packet_addr}");
+            }
+        })
+        .await
+        .expect("vmess native udp over gun timed out");
     }
 }

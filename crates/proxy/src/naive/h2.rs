@@ -92,16 +92,24 @@ impl Drop for Tunnel {
 }
 
 impl Session {
+    pub(super) async fn connect_tls(
+        link: &Link,
+        cx: &DialCx<'_>,
+    ) -> io::Result<concord_tls::TlsConn> {
+        let tls = link.open_tls_whole(cx).await?;
+        if tls.negotiated_alpn() != Some(b"h2") {
+            return Err(io::Error::other("naive server did not negotiate h2"));
+        }
+        Ok(tls)
+    }
+
     pub(super) async fn connect(
         link: &Link,
         windows: Windows,
         tasks: &Tasks,
         cx: &DialCx<'_>,
     ) -> io::Result<Arc<Session>> {
-        let tls = link.open_tls(cx).await?;
-        if tls.negotiated_alpn() != Some(b"h2") {
-            return Err(io::Error::other("naive server did not negotiate h2"));
-        }
+        let tls = Self::connect_tls(link, cx).await?;
         let (sender, activity) = checked_handshake(&builder(windows), Box::new(tls), tasks).await?;
         Ok(Arc::new(Session {
             sender,
@@ -189,7 +197,7 @@ impl Opened {
             H2Body::new(self.send, Incoming::Response(self.response))
                 .with_response_check(check)
                 .without_half_close()
-                .on_drop(move || drop(tunnel)),
+                .holding(tunnel),
         )
     }
 
@@ -204,7 +212,7 @@ impl Opened {
         Ok(Box::new(
             H2Body::new(self.send, Incoming::Body(body))
                 .without_half_close()
-                .on_drop(move || drop(tunnel)),
+                .holding(tunnel),
         ))
     }
 }

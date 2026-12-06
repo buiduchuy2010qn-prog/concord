@@ -39,7 +39,14 @@ fn client(port: u16, extra: Value) -> Result<Arc<dyn Outbound>, BuildError> {
     let ProxyKind::Ssh(opts) = &def.kind else {
         unreachable!()
     };
-    super::build(&def, opts, &BuildCtx::new(TrustStore::new(b"", Vec::new())))
+    super::build(
+        &def,
+        opts,
+        &BuildCtx::new(
+            TrustStore::new(b"", Vec::new()),
+            crate::testing::test_tasks(),
+        ),
+    )
 }
 
 fn tracked_client(port: u16, tracked: &crate::testing::Tracked) -> Arc<dyn Outbound> {
@@ -485,7 +492,7 @@ async fn serve_reporting() -> (u16, mpsc::UnboundedReceiver<Result<(), russh::Er
 }
 
 #[tokio::test]
-async fn a_session_a_reset_overtook_is_disconnected() {
+async fn a_session_a_reset_overtook_closes_without_disconnect() {
     let (port, mut ended) = serve_reporting().await;
     let target = echo_server().await;
     let outbound = client(port, json!({"server": "localhost", "password": "hunter2"})).unwrap();
@@ -505,7 +512,10 @@ async fn a_session_a_reset_overtook_is_disconnected() {
     held.release();
     assert!(crate::testing::settled(straddling).await.is_err());
     let overtaken = tokio::time::timeout(Duration::from_secs(5), ended.recv()).await;
-    assert!(overtaken.unwrap().unwrap().is_ok(), "no DISCONNECT arrived");
+    assert!(
+        overtaken.unwrap().unwrap().is_err(),
+        "an overtaken session closes its TCP connection directly without DISCONNECT"
+    );
     echo_through(&*outbound, target, 5).await.unwrap();
     drop(outbound);
     let dropped = tokio::time::timeout(Duration::from_secs(5), ended.recv()).await;
@@ -513,13 +523,6 @@ async fn a_session_a_reset_overtook_is_disconnected() {
         dropped.unwrap().unwrap().is_err(),
         "a session ended without DISCONNECT reads as one that sent it"
     );
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_disconnect_the_session_never_takes_ends_at_its_bound() {
-    let started = tokio::time::Instant::now();
-    super::bounded(std::future::pending()).await;
-    assert_eq!(started.elapsed(), super::DISCONNECT_TIMEOUT);
 }
 
 #[test]
@@ -547,16 +550,6 @@ async fn a_session_s_task_ends_when_its_outbound_is_dropped() {
 }
 
 #[tokio::test]
-async fn a_disconnect_still_pending_ends_at_a_stop() {
-    let tracked = crate::testing::Tracked::new();
-    tracked
-        .tasks
-        .spawn_detached(super::bounded(std::future::pending()));
-    tracked.stop();
-    assert!(tracked.ended_within(Duration::from_secs(1)).await);
-}
-
-#[tokio::test]
 async fn a_target_the_server_cannot_reach_is_a_target_refusal() {
     let key = russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[8; 32]);
     let port = serve_passwords(key.into(), Arc::default()).await;
@@ -579,4 +572,65 @@ async fn a_target_the_server_cannot_reach_is_a_target_refusal() {
         concord_common::CoreError::of(&err),
         Some(concord_common::CoreError::TargetRefused(_))
     ));
+}
+
+#[tokio::test]
+async fn flush_before_first_read_flushes_ssh_id_over_gun_with_backpressured_h2_window() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::FlushBeforeFirstRead;
+    use crate::testing::{gun_window4_client, read_gun_message, send_gun_message};
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let gun = gun_window4_client(|mut body, mut send| {
+            Box::pin(async move {
+                let mut buf = Vec::new();
+                let Some(id) = read_gun_message(&mut body, &mut buf).await else {
+                    return;
+                };
+                assert_eq!(id, b"SSH-2.0-concord\r\n");
+                send_gun_message(&mut send, b"SSH-2.0-peer\r\n");
+                let _ = send.send_data(bytes::Bytes::new(), true);
+            })
+        })
+        .await;
+
+        // Negative control: raw GunClient without FlushBeforeFirstRead stalls on write_all + read.
+        let mut raw = gun.dial().await.unwrap();
+        raw.write_all(b"SSH-2.0-concord\r\n").await.unwrap();
+        let mut peer = [0u8; 14];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), raw.read_exact(&mut peer))
+                .await
+                .is_err(),
+            "expected raw SSH id write without flush to stall under 4-byte H2 window"
+        );
+        drop(raw);
+
+        // Positive control: FlushBeforeFirstRead flushes the SSH id before reading peer's id.
+        let mut wrapped = FlushBeforeFirstRead::new(gun.dial().await.unwrap());
+        wrapped.write_all(b"SSH-2.0-concord\r\n").await.unwrap();
+        wrapped.read_exact(&mut peer).await.unwrap();
+        assert_eq!(&peer, b"SSH-2.0-peer\r\n");
+    })
+    .await
+    .expect("ssh id flush over gun timed out");
+}
+
+#[test]
+fn a_key_that_cannot_be_used_is_not_quoted() {
+    let key = "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n\
+               DEK-Info: hunter2,00000000000000000000000000000000\n\nAAAA\n\
+               -----END RSA PRIVATE KEY-----\n";
+    for (extra, reason) in [
+        (
+            json!({"private-key": key, "private-key-passphrase": "p"}),
+            "unsupported PEM encryption",
+        ),
+        (json!({"host-key": ["hunter2"]}), "parse host key"),
+    ] {
+        let err = client(22, extra).err().unwrap().to_string();
+        assert!(err.contains(reason), "{err}");
+        assert!(!err.contains("hunter2"), "{err}");
+    }
 }

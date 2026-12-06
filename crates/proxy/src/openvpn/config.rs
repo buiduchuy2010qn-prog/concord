@@ -134,10 +134,11 @@ fn remote_dns(opts: &OpenVpnOpts) -> Result<Vec<DnsServer>, BuildError> {
     let servers: Vec<DnsServer> = opts
         .dns
         .iter()
-        .filter_map(|text| {
+        .enumerate()
+        .filter_map(|(index, text)| {
             let parsed = dns_server(text);
             if parsed.is_none() {
-                tracing::warn!("openvpn dns server {text} is not supported, skipped");
+                tracing::warn!("openvpn dns[{index}] is not supported, skipped");
             }
             parsed
         })

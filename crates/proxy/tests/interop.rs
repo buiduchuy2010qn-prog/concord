@@ -167,6 +167,7 @@ fn env() -> DialEnv {
         sock_opts: SockOpts::default(),
         tcp_concurrent: false,
         ipv6: true,
+        mesh: None,
     }
 }
 
@@ -1417,7 +1418,10 @@ async fn every_outbound_talks_to_mihomo() {
     if let Some(list) = t1::ech_list() {
         env.resolver = ech_dns::start(list, &["ech.example.com", "localhost"]).await;
     }
-    let ctx = BuildCtx::new(TrustStore::new(b"", Vec::new()));
+    let ctx = BuildCtx::new(
+        TrustStore::new(b"", Vec::new()),
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    );
 
     let mut failures = Vec::new();
     for case in &cases {

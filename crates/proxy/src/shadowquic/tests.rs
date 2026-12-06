@@ -16,7 +16,7 @@ use concord_common::sync::lock;
 use concord_common::{Address, DialCx, Initiator, Outbound, PacketBuf, recv_packet, send_packet};
 use concord_config::proxy::ProxyKind;
 use concord_config::{Capabilities, ProxyParse, parse_proxy};
-use concord_quic::{BbrProfile, DatagramHub, ObfsSpec, SwitchFactory};
+use concord_quic::{BbrProfile, DatagramHub, ObfsSpec};
 use concord_test_support::udp_echo;
 use concord_tls::{TlsOptions, TrustStore};
 use serde_json::{Value, json};
@@ -28,10 +28,42 @@ use super::{Settings, ShadowQuic, Shared, controller};
 use crate::addr_codec::SOCKS;
 use crate::ctx::BuildCtx;
 use crate::node::Egress;
-use crate::quic::{Crypto, QuicLink};
-use crate::testing::{HeldLookup, quic_server, test_env};
+use crate::quic::{Crypto, LinkTransport, QuicLink};
+use crate::testing::{HeldLookup, quic_server, quic_server_tuned, test_env};
 
-type Routes = Arc<Mutex<HashMap<u16, (Arc<UdpSocket>, SocketAddr)>>>;
+struct RouteTable {
+    map: Mutex<HashMap<u16, (Arc<UdpSocket>, SocketAddr)>>,
+    changed: tokio::sync::watch::Sender<usize>,
+}
+
+impl Default for RouteTable {
+    fn default() -> Self {
+        let (changed, _) = tokio::sync::watch::channel(0);
+        RouteTable {
+            map: Mutex::new(HashMap::new()),
+            changed,
+        }
+    }
+}
+
+impl RouteTable {
+    fn insert(&self, id: u16, socket: Arc<UdpSocket>, to: SocketAddr) {
+        lock(&self.map).insert(id, (socket, to));
+        self.changed.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    async fn resolve(&self, id: u16) -> Option<(Arc<UdpSocket>, SocketAddr)> {
+        let mut rx = self.changed.subscribe();
+        loop {
+            if let Some(route) = lock(&self.map).get(&id).cloned() {
+                return Some(route);
+            }
+            rx.changed().await.ok()?;
+        }
+    }
+}
+
+type Routes = Arc<RouteTable>;
 
 #[derive(Default)]
 struct Seen {
@@ -43,6 +75,7 @@ struct Seen {
 #[derive(Clone, Copy, Default)]
 struct Quirks {
     reply_before_introduction: bool,
+    brutal_reply: Option<(u64, bool)>,
 }
 
 async fn serve(endpoint: quinn::Endpoint, seen: Arc<Seen>, quirks: Quirks) {
@@ -74,13 +107,10 @@ async fn relay_datagrams(conn: quinn::Connection, routes: Routes) {
         let Some((id, payload)) = split_datagram(&message) else {
             continue;
         };
-        for _ in 0..40 {
-            let route = lock(&routes).get(&id).cloned();
-            if let Some((socket, to)) = route {
-                socket.send_to(payload, to).await.unwrap();
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+        if let Ok(Some((socket, to))) =
+            tokio::time::timeout(Duration::from_secs(5), routes.resolve(id)).await
+        {
+            socket.send_to(payload, to).await.unwrap();
         }
     }
 }
@@ -96,8 +126,9 @@ async fn relay_streams(conn: quinn::Connection, routes: Routes) {
                 };
                 let mut payload = vec![0u8; usize::from(len)];
                 stream.read_exact(&mut payload).await.unwrap();
-                let route = lock(&routes).get(&id).cloned();
-                if let Some((socket, to)) = route {
+                if let Ok(Some((socket, to))) =
+                    tokio::time::timeout(Duration::from_secs(5), routes.resolve(id)).await
+                {
                     socket.send_to(&payload, to).await.unwrap();
                 }
             }
@@ -146,8 +177,9 @@ async fn command(
             let mut frame = [0u8; 12];
             recv.read_exact(&mut frame).await.unwrap();
             *lock(&seen.brutal_rx) = Some(u64::from_be_bytes(frame[4..12].try_into().unwrap()));
-            let mut reply = vec![1u8, 1, 0, 8];
-            reply.extend_from_slice(&0u64.to_be_bytes());
+            let (rx, auto) = quirks.brutal_reply.unwrap_or((0, true));
+            let mut reply = vec![1u8, u8::from(auto), 0, 8];
+            reply.extend_from_slice(&rx.to_be_bytes());
             send.write_all(&reply).await.unwrap();
             let _ = send.finish();
         }
@@ -219,12 +251,15 @@ async fn associate(
         let Address::Socket(to) = addr else {
             continue;
         };
-        lock(&routes).insert(id, (socket.clone(), to));
+        routes.insert(id, socket.clone(), to);
     }
     replies.abort();
 }
 
-fn client_link(port: u16) -> QuicLink {
+fn client_link(
+    port: u16,
+    initial: Arc<dyn quinn::congestion::ControllerFactory + Send + Sync>,
+) -> QuicLink {
     let options = TlsOptions {
         server_name: Some("localhost".to_string()),
         alpn: vec!["h3".to_string()],
@@ -233,27 +268,26 @@ fn client_link(port: u16) -> QuicLink {
     };
     let tls = concord_tls::quic_client_config(&options, TrustStore::new(b"", Vec::new()), &["h3"])
         .unwrap();
-    let controllers = SwitchFactory::new(controller(
-        "",
-        concord_quic::bbr_window(0),
-        BbrProfile::Standard,
-    ));
-    let mut link = QuicLink {
-        tasks: Default::default(),
+    QuicLink {
+        tasks: crate::testing::test_tasks(),
         egress: Egress::new("sq", &Default::default()),
         server: Address::new("127.0.0.1", port),
         server_name: Some("localhost".to_string()),
         crypto: Crypto::Rustls(tls),
-        transport: Default::default(),
+        transport: LinkTransport::Switchable {
+            transport: super::transport(&Default::default()),
+            initial,
+        },
         obfs: ObfsSpec::None,
         hop: None,
-        datagram_frame: None,
-    };
-    link.transport = super::transport(&Default::default(), controllers);
-    link
+    }
 }
 
-fn outbound(port: u16, settings: Settings) -> ShadowQuic {
+fn outbound_with_controller(
+    port: u16,
+    settings: Settings,
+    initial: Arc<dyn quinn::congestion::ControllerFactory + Send + Sync>,
+) -> ShadowQuic {
     ShadowQuic {
         info: crate::node::info(
             "sq",
@@ -262,16 +296,18 @@ fn outbound(port: u16, settings: Settings) -> ShadowQuic {
             port,
             true,
         ),
-        link: client_link(port),
+        link: client_link(port, initial),
         settings,
-        controllers: SwitchFactory::new(controller(
-            "",
-            concord_quic::bbr_window(0),
-            BbrProfile::Standard,
-        )),
         current: crate::session_slot::SessionSlot::default(),
-        connecting: tokio::sync::Mutex::new(()),
     }
+}
+
+fn outbound(port: u16, settings: Settings) -> ShadowQuic {
+    outbound_with_controller(
+        port,
+        settings,
+        controller("", concord_quic::bbr_window(0), BbrProfile::Standard),
+    )
 }
 
 fn plain() -> Settings {
@@ -504,6 +540,7 @@ async fn a_reply_ahead_of_its_introduction_is_held() {
         false,
         Quirks {
             reply_before_introduction: true,
+            ..Quirks::default()
         },
     )
     .await;
@@ -547,7 +584,15 @@ fn built(extra: Value) -> Result<(), crate::ctx::BuildError> {
     let ProxyKind::ShadowQuic(opts) = &def.kind else {
         unreachable!()
     };
-    super::build(&def, opts, &BuildCtx::new(TrustStore::new(b"", Vec::new()))).map(drop)
+    super::build(
+        &def,
+        opts,
+        &BuildCtx::new(
+            TrustStore::new(b"", Vec::new()),
+            crate::testing::test_tasks(),
+        ),
+    )
+    .map(drop)
 }
 
 #[test]
@@ -573,7 +618,15 @@ async fn a_server_that_cannot_prove_itself_is_refused() {
     let ProxyKind::ShadowQuic(opts) = &def.kind else {
         unreachable!()
     };
-    let node = super::build(&def, opts, &BuildCtx::new(TrustStore::new(b"", Vec::new()))).unwrap();
+    let node = super::build(
+        &def,
+        opts,
+        &BuildCtx::new(
+            TrustStore::new(b"", Vec::new()),
+            crate::testing::test_tasks(),
+        ),
+    )
+    .unwrap();
     let env = test_env();
     let cx = DialCx::new(&env, Initiator::Direct, None);
     let err = tokio::time::timeout(
@@ -588,4 +641,328 @@ async fn a_server_that_cannot_prove_itself_is_refused() {
         err.to_string().contains("jls authentication failed"),
         "{err}"
     );
+}
+
+#[tokio::test]
+async fn stream_open_failure_does_not_retry_on_a_new_connection() {
+    use std::future::Future;
+
+    let (endpoint, port) = quic_server_tuned(
+        b"h3",
+        |socket| socket,
+        |transport| {
+            transport.max_concurrent_bidi_streams(1u32.into());
+        },
+    );
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let (first_tx, first_rx) = tokio::sync::oneshot::channel::<quinn::Connection>();
+    let server = {
+        let endpoint = endpoint.clone();
+        let accepted = accepted.clone();
+        tokio::spawn(async move {
+            let mut first_tx = Some(first_tx);
+            while let Some(incoming) = endpoint.accept().await {
+                let count = accepted.fetch_add(1, Ordering::SeqCst) + 1;
+                let Ok(conn) = incoming.await else {
+                    continue;
+                };
+                if count == 1 {
+                    if let Some(tx) = first_tx.take() {
+                        let _ = tx.send(conn.clone());
+                    }
+                    let _ = conn.accept_bi().await;
+                } else {
+                    tokio::spawn(async move {
+                        while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                            let _ = recv.read_u8().await;
+                            let _ = SOCKS.read(&mut recv).await;
+                            let _ = send.write_all(b"ok").await;
+                            let _ = send.finish();
+                        }
+                    });
+                }
+            }
+        })
+    };
+
+    let node = outbound(port, plain());
+    let env = test_env();
+    let cx = DialCx::new(&env, Initiator::Direct, None);
+    let target = Address::new("127.0.0.1", 80);
+    let _held = node.connect(&cx, &target).await.unwrap();
+    let first_conn = tokio::time::timeout(Duration::from_secs(5), first_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+    let mut second = std::pin::pin!(node.connect(&cx, &target));
+    std::future::poll_fn(|poll_cx| {
+        assert!(second.as_mut().poll(poll_cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    first_conn.close(0u32.into(), b"closed while opening stream");
+    let err = tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::Other);
+    assert!(matches!(
+        err.get_ref()
+            .and_then(|inner| inner.downcast_ref::<quinn::ConnectionError>()),
+        Some(quinn::ConnectionError::ApplicationClosed(_))
+    ));
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "a failed open_bi must not silently dial a replacement connection"
+    );
+
+    let mut fresh = node.connect(&cx, &target).await.unwrap();
+    let mut reply = [0u8; 2];
+    fresh.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"ok");
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn brutal_negotiation_installs_shadowquic_pacer_and_auto_falls_back_to_bbr() {
+    let (port, _seen, _server) = running(Quirks {
+        brutal_reply: Some((500_000, false)),
+        ..Quirks::default()
+    })
+    .await;
+    let env = test_env();
+    let cx = DialCx::new(&env, Initiator::Direct, None);
+    let node = outbound(
+        port,
+        Settings {
+            up: 1_000_000,
+            down: 2_000_000,
+            ..plain()
+        },
+    );
+    let conn = node.offer(&cx).await.unwrap();
+    wait_task_finished(&conn.tasks[1]).await;
+    let metrics = conn.shared.quic.conn.congestion_state().metrics();
+    assert_eq!(metrics.pacing_rate, Some(500_000 * 8));
+    assert_eq!(metrics.min_pacing_delay, Some(Duration::from_millis(1)));
+    assert!(metrics.send_quantum.is_some());
+
+    struct SeedBrutalFactory;
+
+    impl quinn::congestion::ControllerFactory for SeedBrutalFactory {
+        fn build(
+            self: Arc<Self>,
+            now: std::time::Instant,
+            _current_mtu: u16,
+        ) -> Box<dyn quinn::congestion::Controller> {
+            Box::new(concord_quic::Brutal::shadowquic(
+                100_000,
+                Duration::ZERO,
+                now,
+            ))
+        }
+    }
+
+    let (auto_port, auto_seen, _auto_server) = running(Quirks {
+        brutal_reply: Some((0, true)),
+        ..Quirks::default()
+    })
+    .await;
+    let auto_node = outbound_with_controller(
+        auto_port,
+        Settings {
+            up: 1_000_000,
+            down: 2_000_000,
+            ..plain()
+        },
+        Arc::new(SeedBrutalFactory),
+    );
+    let auto_conn = auto_node.offer(&cx).await.unwrap();
+    wait_task_finished(&auto_conn.tasks[1]).await;
+    let fallback = auto_conn.shared.quic.conn.congestion_state().metrics();
+    assert_eq!(*lock(&auto_seen.brutal_rx), Some(2_000_000));
+    assert!(fallback.send_quantum.is_none());
+    assert!(fallback.pacing_rate.is_some());
+}
+
+async fn wait_task_finished(task: &tokio::task::JoinHandle<()>) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("background negotiate task did not finish");
+}
+
+#[tokio::test]
+async fn dual_stack_happy_eyeballs_applies_brutal_to_winning_connection() {
+    use std::net::Ipv4Addr;
+
+    let (v4_ep, v6_ep, port, env) = crate::testing::dual_stack_quic_servers(b"h3");
+    let v6_started = Arc::new(tokio::sync::Notify::new());
+
+    let v4_task = {
+        let ep = v4_ep.clone();
+        let v6_started = v6_started.clone();
+        tokio::spawn(async move {
+            let incoming = ep.accept().await.unwrap();
+            v6_started.notified().await;
+            let conn = incoming.await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            assert_eq!(recv.read_u8().await.unwrap(), 0xff);
+            let mut rest = [0u8; 20];
+            recv.read_exact(&mut rest).await.unwrap();
+            let mut reply = vec![1u8, 0, 0, 8];
+            reply.extend_from_slice(&10_000u64.to_be_bytes());
+            send.write_all(&reply).await.unwrap();
+            let _ = send.finish();
+            conn.closed().await;
+        })
+    };
+
+    let v6_task = {
+        let ep = v6_ep.clone();
+        let v6_started = v6_started.clone();
+        tokio::spawn(async move {
+            let _held = ep.accept().await.unwrap();
+            v6_started.notify_one();
+            std::future::pending::<()>().await;
+        })
+    };
+
+    let mut node = outbound(
+        port,
+        Settings {
+            up: 1_000_000,
+            down: 1_000_000,
+            ..plain()
+        },
+    );
+    node.link.server = Address::new("sq.test", port);
+    let cx = DialCx::new(&env, Initiator::Direct, None);
+    let conn = tokio::time::timeout(Duration::from_secs(5), node.offer(&cx))
+        .await
+        .expect("dual-stack shadowquic offer timed out")
+        .unwrap();
+    assert_eq!(
+        conn.shared.quic.conn.remote_address(),
+        SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port)
+    );
+    wait_task_finished(&conn.tasks[1]).await;
+    let cwnd = conn.shared.quic.conn.stats().path.cwnd;
+    assert!(
+        cwnd < 20_000,
+        "winning IPv4 shadowquic connection kept initial cwnd ({cwnd}) instead of Brutal"
+    );
+    let metrics = conn.shared.quic.conn.congestion_state().metrics();
+    assert_eq!(metrics.pacing_rate, Some(10_000 * 8));
+    assert!(metrics.send_quantum.is_some());
+
+    drop(conn);
+    v4_ep.close(0u32.into(), b"");
+    v6_ep.close(0u32.into(), b"");
+    v4_task.abort();
+    v6_task.abort();
+}
+
+#[tokio::test]
+async fn delayed_negotiate_on_replaced_connection_does_not_overwrite_newer_connection() {
+    let (endpoint, port) = quic_server(b"h3", |socket| socket);
+    let first_entered = Arc::new(tokio::sync::Notify::new());
+    let release_first = Arc::new(tokio::sync::Notify::new());
+
+    let server_task = {
+        let endpoint = endpoint.clone();
+        let first_entered = first_entered.clone();
+        let release_first = release_first.clone();
+        tokio::spawn(async move {
+            let mut conn_num = 0usize;
+            while let Some(incoming) = endpoint.accept().await {
+                conn_num += 1;
+                let first_entered = first_entered.clone();
+                let release_first = release_first.clone();
+                tokio::spawn(async move {
+                    let Ok(conn) = incoming.await else {
+                        return;
+                    };
+                    let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+                        return;
+                    };
+                    assert_eq!(recv.read_u8().await.unwrap(), 0xff);
+                    let mut rest = [0u8; 20];
+                    recv.read_exact(&mut rest).await.unwrap();
+                    let reply = if conn_num == 1 {
+                        first_entered.notify_one();
+                        release_first.notified().await;
+                        let mut bytes = vec![1u8, 0, 0, 8];
+                        bytes.extend_from_slice(&10_000u64.to_be_bytes());
+                        bytes
+                    } else {
+                        let mut bytes = vec![1u8, 1, 0, 8];
+                        bytes.extend_from_slice(&0u64.to_be_bytes());
+                        bytes
+                    };
+                    let _ = send.write_all(&reply).await;
+                    let _ = send.finish();
+                    conn.closed().await;
+                });
+            }
+        })
+    };
+
+    let node = outbound(
+        port,
+        Settings {
+            up: 1_000_000,
+            down: 1_000_000,
+            ..plain()
+        },
+    );
+    let env = test_env();
+    let cx = DialCx::new(&env, Initiator::Direct, None);
+
+    let first = node.offer(&cx).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), first_entered.notified())
+        .await
+        .expect("first connection never started bandwidth negotiation");
+
+    // Replace the cached session while the first connection (and its negotiate task) is still alive.
+    node.forget(&first);
+    let second = node.offer(&cx).await.unwrap();
+    wait_task_finished(&second.tasks[1]).await;
+    assert!(
+        second.shared.quic.conn.stats().path.cwnd >= 40_960,
+        "second connection should be on BBR"
+    );
+
+    release_first.notify_one();
+    wait_task_finished(&first.tasks[1]).await;
+
+    let first_cwnd = first.shared.quic.conn.stats().path.cwnd;
+    let second_cwnd = second.shared.quic.conn.stats().path.cwnd;
+    assert!(
+        first_cwnd < 20_000,
+        "first connection did not receive its own Brutal controller (cwnd={first_cwnd})"
+    );
+    assert!(
+        second_cwnd >= 40_960,
+        "first connection's delayed negotiate overwrote second connection's BBR (cwnd={second_cwnd})"
+    );
+    let first_metrics = first.shared.quic.conn.congestion_state().metrics();
+    assert_eq!(first_metrics.pacing_rate, Some(10_000 * 8));
+    assert!(first_metrics.send_quantum.is_some());
+    let second_metrics = second.shared.quic.conn.congestion_state().metrics();
+    assert!(second_metrics.send_quantum.is_none());
+    assert!(second_metrics.pacing_rate.is_some());
+
+    drop(first);
+    drop(second);
+    endpoint.close(0u32.into(), b"");
+    server_task.abort();
 }

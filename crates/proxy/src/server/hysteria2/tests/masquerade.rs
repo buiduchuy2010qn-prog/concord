@@ -5,13 +5,13 @@ use super::*;
 fn masqueraded(
     masquerade: concord_config::listener::Masquerade,
     home: &Arc<HomeDir>,
-) -> Arc<Hysteria2> {
+) -> UdpEndpointService {
     let mut config = config(&[("alice", "secret")]);
     config.masquerade = Some(masquerade);
-    Arc::new(Hysteria2::new(&config, tls_setup(), home).unwrap())
+    quic::endpoint(new_server(&config, home))
 }
 
-fn proxied(target: &str) -> Arc<Hysteria2> {
+fn proxied(target: &str) -> UdpEndpointService {
     let target = concord_config::listener::Masquerade::Proxy(target.parse().unwrap());
     masqueraded(target, &home())
 }
@@ -178,19 +178,86 @@ async fn a_masquerade_proxy_goes_through_the_tunnel_with_the_clients_host() {
 }
 
 #[tokio::test]
-async fn a_masquerade_proxy_that_reaches_nothing_answers_502() {
-    let running = Running::start(proxied("http://127.0.0.1:9/"));
+async fn slow_masquerade_post_and_silent_upstream_return_502_at_handshake_timeout() {
+    use concord_common::serve::HANDSHAKE_TIMEOUT;
+
+    // A loopback TCP listener that accepts connections and stays completely silent (neither
+    // reading the POST body nor sending a response head).
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the silent upstream is a loopback test server"
+    )]
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent_addr = listener.local_addr().unwrap();
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let held_accept = held.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            lock(&held_accept).push(stream);
+        }
+    });
+
+    let running = Running::start(proxied(&format!("http://{silent_addr}/")));
+    running.flows.forward();
     let conn = running.connect(b"h3").await;
     let mut requests = h3(&conn).await;
-    let (status, _, body) = fetch(
-        &mut requests,
-        http::Method::GET,
-        "https://masq.test/",
-        &[],
-        b"",
-    )
-    .await;
-    assert_eq!((status, body.len()), (502, 0));
+
+    // Case 1: unauthenticated slow POST (never finishes body) -> 502 at 15 s, then /auth works.
+    tokio::time::pause();
+    let post = http::Request::builder()
+        .method(http::Method::POST)
+        .uri("https://masq.test/upload")
+        .header("content-length", "10")
+        .body(())
+        .unwrap();
+    let mut exchange = requests.send_request(post).await.unwrap();
+    tokio::time::resume();
+    let _ = running.flows.wait_for(1).await;
+
+    tokio::time::pause();
+    tokio::time::advance(HANDSHAKE_TIMEOUT - Duration::from_millis(100)).await;
+    tokio::task::yield_now().await;
+    tokio::time::resume();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), exchange.recv_response())
+            .await
+            .is_err(),
+        "slow POST must not fail before HANDSHAKE_TIMEOUT"
+    );
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(200)).await;
+    tokio::task::yield_now().await;
+    tokio::time::resume();
+    let response = tokio::time::timeout(Duration::from_secs(5), exchange.recv_response())
+        .await
+        .expect("slow POST masquerade did not return 502 after HANDSHAKE_TIMEOUT")
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 502);
+
+    // Subsequent /auth on the same connection must still succeed.
+    assert_eq!(authenticate(&mut requests, "secret").await, AUTH_OK);
+
+    // Case 2: silent upstream on GET -> 502 at 15 s.
+    let get = http::Request::builder()
+        .method(http::Method::GET)
+        .uri("https://masq.test/silent")
+        .body(())
+        .unwrap();
+    let mut exchange = requests.send_request(get).await.unwrap();
+    exchange.finish().await.unwrap();
+    let _ = running.flows.wait_for(2).await;
+
+    tokio::time::pause();
+    tokio::time::advance(HANDSHAKE_TIMEOUT + Duration::from_millis(100)).await;
+    tokio::task::yield_now().await;
+    tokio::time::resume();
+    let response = tokio::time::timeout(Duration::from_secs(5), exchange.recv_response())
+        .await
+        .expect("silent upstream masquerade did not return 502 after HANDSHAKE_TIMEOUT")
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 502);
+    drop(held);
 }
 
 /// Before a connection authenticates its requests are answered one at a time, so a
@@ -422,13 +489,14 @@ async fn masquerade_answers_and_the_authentication_carry_quic_go_s_date_and_leng
             .unwrap()
             .to_owned()
     };
-    for (running, length_wanted) in [
-        (Running::start(server(&[("alice", "secret")])), "19"),
-        (Running::start(proxied("http://127.0.0.1:9/")), "0"),
+    // The second proxies to a port nothing listens on.
+    for (running, status_wanted, length_wanted) in [
+        (Running::start(server(&[("alice", "secret")])), 404, "19"),
+        (Running::start(proxied("http://127.0.0.1:9/")), 502, "0"),
     ] {
         let conn = running.connect(b"h3").await;
         let mut requests = h3(&conn).await;
-        let (_, headers, _) = fetch(
+        let (status, headers, body) = fetch(
             &mut requests,
             http::Method::GET,
             "https://masq.test/",
@@ -436,7 +504,9 @@ async fn masquerade_answers_and_the_authentication_carry_quic_go_s_date_and_leng
             b"",
         )
         .await;
+        assert_eq!(status, status_wanted);
         assert_eq!(length(&headers), length_wanted);
+        assert_eq!(body.len().to_string(), length_wanted);
     }
 
     let running = Running::start(server(&[("alice", "secret")]));

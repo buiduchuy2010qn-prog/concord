@@ -6,6 +6,7 @@
 )]
 
 mod direct;
+mod idle;
 mod teardown;
 
 use std::future::Future;
@@ -17,7 +18,10 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use concord_common::{Address, DialCx, Initiator, Outbound, PacketBuf, recv_packet, send_packet};
+use concord_common::{
+    Address, DialCx, DialEnv, HostResolver, Initiator, IpVersion, LookupIps, Outbound, PacketBuf,
+    recv_packet, send_packet,
+};
 use concord_config::proxy::ProxyKind;
 use concord_config::{Capabilities, ProxyParse, parse_proxy};
 use gotatun::device::{Device, DeviceBuilder, Peer};
@@ -31,7 +35,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::WireGuard;
 use crate::stack::{Stack, StackConfig, StackRecv, StackSend};
-use crate::testing::{HeldLookup, LoopbackHop, test_env, test_env_with};
+use crate::testing::{HeldLookup, IpOnly, LoopbackHop, Nodes, joined_env, test_env, test_env_with};
 
 const SERVER_TUNNEL_IP: Ipv4Addr = Ipv4Addr::new(10, 7, 0, 1);
 const CLIENT_TUNNEL_IP: Ipv4Addr = Ipv4Addr::new(10, 7, 0, 2);
@@ -83,8 +87,9 @@ async fn server(client_public: PublicKey) -> Server {
         &StackConfig {
             addrs: vec![SERVER_TUNNEL_IP.into()],
             mtu: 1408,
+            gso: false,
         },
-        &Default::default(),
+        &crate::testing::test_tasks(),
     );
     wired.stack.serve_tcp_echo(7);
     wired.stack.serve_udp(7001, |data| Some(data.to_vec()));
@@ -113,7 +118,7 @@ fn client(port: u16, public: &PublicKey, extra: Value) -> Arc<WireGuard> {
 }
 
 fn client_at(host: &str, port: u16, public: &PublicKey, extra: Value) -> Arc<WireGuard> {
-    client_with(host, port, public, extra, Default::default())
+    client_with(host, port, public, extra, crate::testing::test_tasks())
 }
 
 fn client_with(
@@ -160,8 +165,11 @@ fn pattern(len: usize) -> Vec<u8> {
 }
 
 async fn echo(outbound: &dyn Outbound, target: Address, size: usize) {
-    let env = test_env();
-    let cx = DialCx::new(&env, Initiator::Direct, None);
+    echo_in(&test_env(), outbound, target, size).await;
+}
+
+async fn echo_in(env: &DialEnv, outbound: &dyn Outbound, target: Address, size: usize) {
+    let cx = DialCx::new(env, Initiator::Direct, None);
     let stream = tokio::time::timeout(Duration::from_secs(10), outbound.connect(&cx, &target))
         .await
         .expect("connect timed out")
@@ -378,18 +386,6 @@ async fn a_tunnel_made_across_a_reset_is_not_kept() {
     );
     assert!(outcome.is_err());
     echo(&*outbound, target, 16).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn an_idle_tunnel_is_dropped_and_comes_back_on_demand() {
-    let (_server, outbound) = setup(json!({})).await;
-    let target = Address::new(&SERVER_TUNNEL_IP.to_string(), 7);
-    echo(&*outbound, target.clone(), 16).await;
-    assert!(outbound.shared.current().is_some());
-    tokio::time::sleep(Duration::from_secs(200)).await;
-    assert!(outbound.shared.current().is_none());
-    echo(&*outbound, target, 16).await;
-    assert!(outbound.shared.current().is_some());
 }
 
 struct GoServer(std::process::Child);
@@ -761,4 +757,129 @@ async fn a_stop_ends_a_tunnel_s_tasks_once_the_outbound_is_gone() {
     tracked.stop();
     drop(outbound);
     assert!(tracked.ended_within(Duration::from_secs(5)).await);
+}
+
+/// Resolves `wg.test` to wherever it was last moved.
+struct Moved(std::sync::Mutex<IpAddr>);
+
+#[async_trait::async_trait]
+impl HostResolver for Moved {
+    async fn lookup(
+        &self,
+        host: &str,
+        version: IpVersion,
+        initiator: Initiator,
+    ) -> std::io::Result<LookupIps> {
+        if host != "wg.test" {
+            return IpOnly.lookup(host, version, initiator).await;
+        }
+        let at = *self.0.lock().unwrap();
+        let (v4, v6) = match at.is_ipv4() {
+            true => (vec![at], Vec::new()),
+            false => (Vec::new(), vec![at]),
+        };
+        Ok(LookupIps { v4, v6 })
+    }
+}
+
+#[tokio::test]
+async fn a_refreshed_address_of_a_family_the_tunnel_has_no_socket_for_is_not_taken() {
+    let server = server(PublicKey::from(&secret(2))).await;
+    let refresh = json!({"refresh-server-ip-interval": 1});
+    let outbound = client_at("wg.test", server.port, &server.public, refresh);
+    let at = Arc::new(Moved(std::sync::Mutex::new(Ipv4Addr::LOCALHOST.into())));
+    let env = DialEnv {
+        resolver: at.clone(),
+        ..test_env()
+    };
+    let target = || Address::Socket((SERVER_TUNNEL_IP, 7).into());
+    echo_in(&env, &*outbound, target(), 64).await;
+
+    *at.0.lock().unwrap() = std::net::Ipv6Addr::LOCALHOST.into();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    echo_in(&env, &*outbound, target(), 64).await;
+    echo_in(&env, &*outbound, target(), 64).await;
+}
+
+#[tokio::test]
+async fn a_refreshed_address_that_needs_another_carrier_is_not_taken() {
+    let server = server(PublicKey::from(&secret(2))).await;
+    let refresh = json!({"refresh-server-ip-interval": 1});
+    let outbound = client_at("wg.test", server.port, &server.public, refresh);
+    let nodes = Arc::new(Nodes::default());
+    let at = Arc::new(Moved(std::sync::Mutex::new(Ipv4Addr::LOCALHOST.into())));
+    let env = DialEnv {
+        resolver: at.clone(),
+        ..joined_env(nodes.clone())
+    };
+    let target = || Address::Socket((SERVER_TUNNEL_IP, 7).into());
+    echo_in(&env, &*outbound, target(), 64).await;
+
+    *at.0.lock().unwrap() = Ipv4Addr::new(100, 64, 0, 2).into();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    echo_in(&env, &*outbound, target(), 64).await;
+    echo_in(&env, &*outbound, target(), 64).await;
+    assert!(nodes.dialed.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_warmed_wireguard_tunnel_on_tailscale_refuses_barred_flows() {
+    use std::sync::atomic::Ordering;
+
+    use concord_common::CoreError;
+    use concord_common::mesh::TAILSCALE;
+
+    use crate::testing::TailscaleHop;
+
+    let server = server(PublicKey::from(&secret(2))).await;
+    let outbound = client(
+        server.port,
+        &server.public,
+        json!({"dialer-proxy": TAILSCALE, "persistent-keepalive": 0}),
+    );
+    let hop = Arc::new(TailscaleHop::default());
+    let env = test_env_with(hop.clone());
+    let tcp_target = Address::Socket((SERVER_TUNNEL_IP, 7).into());
+    let udp_target = Address::Socket((SERVER_TUNNEL_IP, 7001).into());
+
+    echo_in(&env, &*outbound, tcp_target.clone(), 64).await;
+    assert_eq!(hop.dials.load(Ordering::SeqCst), 1);
+    assert!(hop.datagrams.load(Ordering::SeqCst) > 0);
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let dials_before = hop.dials.load(Ordering::SeqCst);
+    let packets_before = hop.datagrams.load(Ordering::SeqCst);
+
+    let barred = DialCx::new(&env, Initiator::Proxy, None).barring(TAILSCALE);
+    let tcp_err = outbound.connect(&barred, &tcp_target).await.err().unwrap();
+    assert!(
+        matches!(CoreError::of(&tcp_err), Some(CoreError::BarredNode(n)) if n == TAILSCALE),
+        "{tcp_err}"
+    );
+    let udp_err = outbound
+        .associate(&barred, &udp_target)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(CoreError::of(&udp_err), Some(CoreError::BarredNode(n)) if n == TAILSCALE),
+        "{udp_err}"
+    );
+    assert_eq!(hop.dials.load(Ordering::SeqCst), dials_before);
+    assert_eq!(hop.datagrams.load(Ordering::SeqCst), packets_before);
+
+    let direct_outbound = client(
+        server.port,
+        &server.public,
+        json!({"persistent-keepalive": 0}),
+    );
+    let direct_env = test_env();
+    echo_in(&direct_env, &*direct_outbound, tcp_target.clone(), 32).await;
+    let direct_barred = DialCx::new(&direct_env, Initiator::Proxy, None).barring(TAILSCALE);
+    assert!(
+        direct_outbound
+            .connect(&direct_barred, &tcp_target)
+            .await
+            .is_ok()
+    );
 }

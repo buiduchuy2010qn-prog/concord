@@ -36,7 +36,6 @@ struct Shared {
     ip: SessionSlot<Tunnel>,
     l4: SessionSlot<h3::Client>,
     dns: crate::wireguard::dns::RemoteDns,
-    init: tokio::sync::Mutex<()>,
 }
 
 struct Masque {
@@ -64,16 +63,26 @@ impl Shared {
     }
 
     async fn tunnel(&self, cx: &DialCx<'_>) -> io::Result<Arc<Tunnel>> {
-        let connect = || bounded(self.timeout(cx), Tunnel::connect(&self.config, cx));
+        let limit = self.timeout(cx);
         self.ip
-            .offer(&self.init, Tunnel::usable, connect, |tunnel| tunnel.close())
+            .offer(
+                cx,
+                Tunnel::usable,
+                async |cx| bounded(limit, Tunnel::connect(&self.config, cx)).await,
+                |tunnel| tunnel.close(),
+            )
             .await
     }
 
     async fn l4(&self, cx: &DialCx<'_>) -> io::Result<Arc<h3::Client>> {
-        let connect = || bounded(self.timeout(cx), h3::Client::connect(&self.config, cx));
+        let limit = self.timeout(cx);
         self.l4
-            .offer(&self.init, h3::Client::usable, connect, |_| {})
+            .offer(
+                cx,
+                h3::Client::usable,
+                async |cx| bounded(limit, h3::Client::connect(&self.config, cx)).await,
+                |_| {},
+            )
             .await
     }
 }
@@ -195,7 +204,6 @@ pub(crate) fn build(
             config,
             ip: SessionSlot::default(),
             l4: SessionSlot::default(),
-            init: tokio::sync::Mutex::new(()),
         }),
     }))
 }

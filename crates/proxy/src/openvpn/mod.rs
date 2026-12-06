@@ -40,7 +40,6 @@ pub(crate) struct Shared {
     egress: Egress,
     config: Arc<Config>,
     slot: SessionSlot<Tunnel>,
-    init: tokio::sync::Mutex<()>,
     tasks: Tasks,
 }
 
@@ -70,16 +69,28 @@ impl Shared {
     }
 
     async fn tunnel(&self, cx: &DialCx<'_>) -> io::Result<Arc<Tunnel>> {
-        let connect = || {
-            bounded(
-                self.timeout(cx),
-                Tunnel::connect(&self.config, cx, &self.egress, &self.tasks),
-            )
-        };
+        let limit = self.timeout(cx);
         self.slot
-            .offer(&self.init, Tunnel::usable, connect, |tunnel| tunnel.close())
+            .offer(
+                cx,
+                Tunnel::usable,
+                async |cx| {
+                    bounded(
+                        limit,
+                        Tunnel::connect(&self.config, cx, &self.egress, &self.tasks),
+                    )
+                    .await
+                },
+                |tunnel| tunnel.close(),
+            )
             .await
-            .map_err(|err| io::Error::new(err.kind(), format!("make OpenVPN handshake: {err}")))
+            .map_err(|err| {
+                if concord_common::CoreError::of(&err).is_some() {
+                    err
+                } else {
+                    io::Error::new(err.kind(), format!("make OpenVPN handshake: {err}"))
+                }
+            })
     }
 }
 
@@ -203,7 +214,6 @@ pub(crate) fn build(
             egress: Egress::new(&def.name, &def.common),
             config: Arc::new(config),
             slot: SessionSlot::default(),
-            init: tokio::sync::Mutex::new(()),
             tasks: ctx.tasks.clone(),
         }),
     }))

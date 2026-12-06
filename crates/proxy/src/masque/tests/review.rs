@@ -11,7 +11,7 @@ fn config(server: &fixture::Server, network: &str) -> Config {
     Config::new(
         opts,
         Egress::new(&def.name, &def.common),
-        &BuildCtx::new(TrustStore::new(b"", vec![])),
+        &BuildCtx::new(TrustStore::new(b"", vec![]), crate::testing::test_tasks()),
     )
     .unwrap()
 }
@@ -87,9 +87,10 @@ async fn masque_initial_path_mtu_drops_large_udp_without_shrinking_the_ip_stack(
     let server = fixture::h3_server(false, 200).await;
     let mut config = config(&server, "h3");
     // Hold Quinn at its initial 1242-byte path; a 1200-byte UDP payload plus IP headers cannot fit.
-    Arc::get_mut(&mut config.link.transport)
-        .unwrap()
-        .mtu_discovery_config(None);
+    let crate::quic::LinkTransport::Fixed(ref mut transport) = config.link.transport else {
+        panic!("masque link uses a fixed transport");
+    };
+    Arc::get_mut(transport).unwrap().mtu_discovery_config(None);
     let env = test_env();
     let cx = DialCx::new(&env, Initiator::Direct, None);
     let tunnel = Tunnel::connect(&config, &cx).await.unwrap();
@@ -136,7 +137,11 @@ async fn masque_cancelled_pending_write_does_not_credit_the_new_short_buffer() {
     let (mut read, mut write) = stream.into_split();
     let old = vec![b'A'; 8192];
     poll_fn(|cx| {
-        assert!(Pin::new(&mut write).poll_write(cx, &old).is_pending());
+        assert!(matches!(
+            Pin::new(&mut write).poll_write(cx, &old),
+            std::task::Poll::Ready(Ok(8192))
+        ));
+        assert!(Pin::new(&mut write).poll_write(cx, b"B").is_pending());
         std::task::Poll::Ready(())
     })
     .await;
@@ -249,7 +254,11 @@ async fn masque_l4_dropping_a_pending_writer_finishes_its_data_frame() {
     let (mut read, mut write) = stream.into_split();
     let mut data = vec![b'A'; 8192];
     poll_fn(|cx| {
-        assert!(Pin::new(&mut write).poll_write(cx, &data).is_pending());
+        assert!(matches!(
+            Pin::new(&mut write).poll_write(cx, &data),
+            std::task::Poll::Ready(Ok(8192))
+        ));
+        assert!(Pin::new(&mut write).poll_flush(cx).is_pending());
         std::task::Poll::Ready(())
     })
     .await;
@@ -367,7 +376,11 @@ async fn masque_l4_failed_pending_write_never_acknowledges_a_retry() {
     let (_read, mut write) = stream.into_split();
     let data = vec![b'A'; 8192];
     poll_fn(|cx| {
-        assert!(Pin::new(&mut write).poll_write(cx, &data).is_pending());
+        assert!(matches!(
+            Pin::new(&mut write).poll_write(cx, &data),
+            std::task::Poll::Ready(Ok(8192))
+        ));
+        assert!(Pin::new(&mut write).poll_flush(cx).is_pending());
         std::task::Poll::Ready(())
     })
     .await;

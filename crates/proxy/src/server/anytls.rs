@@ -8,18 +8,17 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 
 use super::front::Conn;
-use super::mux::{Mux, MuxServe};
+use super::mux::Mux;
 use super::{ServerError, bounded, flows, unread, user};
 use crate::addr_codec::SOCKS;
 use crate::anytls::{AnyTlsStream, ServerPadding};
+use concord_transport::server::AuthHandle;
 
 /// mihomo's anytls listener (`listener/anytls/server.go`): a password hash it does not know
 /// closes the connection.
 pub(super) struct AnyTls {
     users: HashMap<[u8; 32], Option<Arc<str>>>,
     padding: ServerPadding,
-    /// anytls has no `mux-option`: its sing-mux sessions neither pad nor run Brutal.
-    mux: Arc<MuxServe>,
 }
 
 impl AnyTls {
@@ -31,11 +30,7 @@ impl AnyTls {
             .iter()
             .map(|(name, password)| (Sha256::digest(password).into(), user(name)))
             .collect();
-        Ok(AnyTls {
-            users,
-            padding,
-            mux: Arc::default(),
-        })
+        Ok(AnyTls { users, padding })
     }
 
     /// The user the password hash names, once the padding after it is read.
@@ -52,13 +47,14 @@ impl AnyTls {
 }
 
 impl Conn for AnyTls {
-    fn mux(&self) -> &Arc<MuxServe> {
-        &self.mux
+    fn mux(&self) -> Mux {
+        Mux::UotOnly
     }
 
     fn handle(
         self: Arc<Self>,
         stream: BoxStream,
+        auth: AuthHandle,
         peer: Peer,
         cx: Arc<InboundCx>,
         mux: Mux,
@@ -68,6 +64,7 @@ impl Conn for AnyTls {
             let Some(user) = bounded(self.authenticate(&mut buffered)).await else {
                 return;
             };
+            auth.mark_authenticated();
             let inbound = cx.inbound(InboundKind::AnyTls, peer.local, user);
             let tasks = cx.tasks.clone();
             self.padding.serve(unread(buffered), &tasks, move |stream| {
@@ -87,12 +84,15 @@ async fn relay(
     cx: Arc<InboundCx>,
     mux: Mux,
 ) {
-    let Ok(dst) = SOCKS.read(&mut stream).await else {
+    let Some(dst) = bounded(async {
+        let dst = SOCKS.read(&mut stream).await.ok()?;
+        stream.handshake_success().await.ok()?;
+        Some(dst)
+    })
+    .await
+    else {
         return;
     };
-    if stream.handshake_success().await.is_err() {
-        return;
-    }
     flows::tcp(Box::new(stream), dst, inbound, peer, &cx, &mux);
 }
 
@@ -101,15 +101,28 @@ mod tests {
     use indexmap::IndexMap;
 
     use super::*;
+    use crate::server::quic_testing::{Flows, inbound_cx_on};
+    use crate::testing::Tracked;
 
     fn server() -> AnyTls {
         AnyTls::new(&AnyTlsServer {
             users: IndexMap::from([("alice".to_string(), "pw".to_string())]),
             padding_scheme: String::new(),
-            tls: None,
-            shadow_tls: None,
+            security: concord_config::listener::TcpSecurity::Plain,
         })
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_carried_session_is_settled_only_for_a_known_hash() {
+        for (password, clean) in [("pw", true), ("nobody", false)] {
+            let mut wire = Sha256::digest(password).to_vec();
+            wire.extend_from_slice(&0u16.to_be_bytes());
+            // A SYN before the settings ends the session.
+            wire.extend_from_slice(&[1, 0, 0, 0, 1, 0, 0]);
+            let got = super::super::front::carried_testing::session(server(), wire).await;
+            assert_eq!(got, (clean, 0), "{password}");
+        }
     }
 
     #[tokio::test]
@@ -139,9 +152,71 @@ mod tests {
         let built = AnyTls::new(&AnyTlsServer {
             users: IndexMap::new(),
             padding_scheme: "0=1-2".into(),
-            tls: None,
-            shadow_tls: None,
+            security: concord_config::listener::TcpSecurity::Plain,
         });
         assert!(matches!(built, Err(ServerError::Invalid(_))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_stream_closes_after_handshake_timeout() {
+        use std::time::Duration;
+
+        use concord_common::serve::HANDSHAKE_TIMEOUT;
+        use tokio::io::AsyncWriteExt;
+
+        let flows = Arc::new(Flows::default());
+        let tracked = Tracked::new();
+        let cx = inbound_cx_on(flows.clone(), tracked.tasks.clone());
+        let peer = Peer {
+            src: "127.0.0.1:41000".parse().unwrap(),
+            local: "127.0.0.1:8443".parse().unwrap(),
+        };
+        let (mut client, srv) = tokio::io::duplex(4096);
+        let handle =
+            Arc::new(server()).handle(Box::new(srv), AuthHandle::noop(), peer, cx, Mux::UotOnly);
+        tokio::spawn(handle);
+
+        let mut wire = Sha256::digest("pw").to_vec();
+        wire.extend_from_slice(&0u16.to_be_bytes());
+        // CMD_SETTINGS (4), sid=0, "v=2"
+        wire.extend_from_slice(&[4, 0, 0, 0, 0, 0, 3, b'v', b'=', b'2']);
+        // CMD_SYN (1), sid=1, len=0 (silent: no SOCKS destination follows)
+        wire.extend_from_slice(&[1, 0, 0, 0, 1, 0, 0]);
+        client.write_all(&wire).await.unwrap();
+
+        // Drain initial UPDATE_PADDING + SERVER_SETTINGS before advancing time, verifying
+        // the stream stays open right before HANDSHAKE_TIMEOUT and emits CMD_FIN right after.
+        let mut hdr = [0u8; 7];
+        for _ in 0..2 {
+            tokio::time::timeout(Duration::from_secs(1), client.read_exact(&mut hdr))
+                .await
+                .expect("missing server settings frame")
+                .unwrap();
+            let len = usize::from(u16::from_be_bytes([hdr[5], hdr[6]]));
+            let mut body = vec![0u8; len];
+            client.read_exact(&mut body).await.unwrap();
+        }
+        tokio::time::advance(HANDSHAKE_TIMEOUT - Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), client.read_exact(&mut hdr))
+                .await
+                .is_err(),
+            "silent stream must not close before HANDSHAKE_TIMEOUT"
+        );
+
+        tokio::time::advance(Duration::from_millis(200)).await;
+        tokio::time::timeout(Duration::from_secs(1), client.read_exact(&mut hdr))
+            .await
+            .expect("silent stream must emit CMD_FIN after HANDSHAKE_TIMEOUT")
+            .unwrap();
+        assert_eq!(hdr[0], 3);
+        assert_eq!(u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]), 1);
+        assert!(
+            flows.opened().is_empty(),
+            "silent stream must not open a tcp flow"
+        );
+        tracked.stop();
+        drop(client);
     }
 }

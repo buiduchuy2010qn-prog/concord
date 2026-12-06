@@ -9,7 +9,7 @@ use ipnetwork::IpNetwork;
 
 use crate::ctx::{BuildCtx, BuildError};
 use crate::node::Egress;
-use crate::quic::{Crypto, QuicLink};
+use crate::quic::{Crypto, LinkTransport, QuicLink};
 use crate::wireguard::config::{DnsServer, dns_server};
 
 const INITIAL_PACKET_SIZE: u16 = 1242;
@@ -82,10 +82,9 @@ impl Config {
                 server: concord_common::Address::new(&opts.server, opts.port),
                 server_name: Some(sni.clone()),
                 crypto: Crypto::Rustls(tls.clone()),
-                transport: Arc::new(transport),
+                transport: LinkTransport::Fixed(Arc::new(transport)),
                 obfs: ObfsSpec::None,
                 hop: None,
-                datagram_frame: Some(16_383),
                 tasks: ctx.tasks.clone(),
             },
             tls,
@@ -169,8 +168,8 @@ fn transport(opts: &MasqueOpts) -> quinn::TransportConfig {
     transport.congestion_controller_factory(Arc::new(cubic));
     transport
         .initial_mtu(INITIAL_PACKET_SIZE)
-        .keep_alive_interval(Some(KEEP_ALIVE))
-        .datagram_receive_buffer_size(Some(concord_quic::datagram_buffer(DATAGRAM_FRAME)));
+        .keep_alive_interval(Some(KEEP_ALIVE));
+    concord_quic::configure_datagrams(&mut transport, DATAGRAM_FRAME);
     let cwnd = concord_quic::or_default(opts.cwnd, concord_quic::DEFAULT_CWND);
     match opts.congestion_controller.as_str() {
         "new_reno" => {

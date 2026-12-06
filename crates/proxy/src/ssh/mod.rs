@@ -3,10 +3,10 @@ mod rsa_key;
 mod tests;
 
 use std::borrow::Cow;
-use std::future::Future;
 use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::task::{Context, Poll, ready};
 
 use async_trait::async_trait;
 use base64::Engine;
@@ -24,7 +24,8 @@ use russh::keys::{
     decode_secret_key,
 };
 use russh::{Preferred, SshId};
-use tokio::sync::{Mutex, oneshot};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::oneshot;
 
 use self::rsa_key::{RsaSigner, Sign};
 use crate::ctx::{BuildCtx, BuildError};
@@ -78,44 +79,97 @@ struct Ssh {
     host_keys: Vec<Vec<u8>>,
     config: Arc<client::Config>,
     session: SessionSlot<Handle<HostKeys>>,
-    connecting: Mutex<()>,
     tasks: Tasks,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IdFlush {
+    BeforeWrite,
+    NeedsFlush,
+    Done,
+}
+
+/// Flushes the client SSH identification before `russh` switches to reading the peer's
+/// identification, so a buffered transport beneath `connect_stream` never holds the tail.
+struct FlushBeforeFirstRead<S> {
+    inner: S,
+    state: IdFlush,
+}
+
+impl<S> FlushBeforeFirstRead<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            state: IdFlush::BeforeWrite,
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> FlushBeforeFirstRead<S> {
+    fn poll_flush_inner(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+        if self.state == IdFlush::NeedsFlush {
+            self.state = IdFlush::Done;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for FlushBeforeFirstRead<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.state == IdFlush::NeedsFlush {
+            ready!(this.poll_flush_inner(cx))?;
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for FlushBeforeFirstRead<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let n = ready!(Pin::new(&mut this.inner).poll_write(cx, buf))?;
+        if n > 0 && this.state == IdFlush::BeforeWrite {
+            this.state = IdFlush::NeedsFlush;
+        }
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_mut().poll_flush_inner(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
 }
 
 fn auth_error(err: russh::Error) -> io::Error {
     io::Error::other(format!("ssh: {err}"))
 }
 
-/// mihomo dials a node, SSH's session included, under the tunnel's DefaultTCPTimeout; a
-/// DISCONNECT that cannot be queued in that time is dropped with the session.
-const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-
-async fn bounded(teardown: impl Future<Output = ()>) {
-    let _ = tokio::time::timeout(DISCONNECT_TIMEOUT, teardown).await;
-}
-
 impl Ssh {
-    fn disconnect_later(&self, handle: Arc<Handle<HostKeys>>) {
-        self.tasks.spawn_detached(bounded(async move {
-            let _ = handle
-                .disconnect(russh::Disconnect::ByApplication, "", "")
-                .await;
-        }));
-    }
-
     async fn handle(&self, cx: &DialCx<'_>) -> io::Result<Arc<Handle<HostKeys>>> {
         self.session
             .offer(
-                &self.connecting,
+                cx,
                 |handle| !handle.is_closed(),
-                || self.establish(cx),
-                |handle| self.disconnect_later(handle),
+                async |cx| self.establish(cx).await,
+                drop,
             )
             .await
     }
 
     async fn establish(&self, cx: &DialCx<'_>) -> io::Result<Arc<Handle<HostKeys>>> {
-        let raw = self.link.open(cx).await?;
+        let raw = FlushBeforeFirstRead::new(self.link.open(cx).await?);
         let (ended, session_ended) = oneshot::channel();
         self.tasks.spawn_to_end(async move {
             let _ = session_ended.await;
@@ -271,9 +325,9 @@ fn load_key(opts: &SshOpts, ctx: &BuildCtx) -> Result<Key, BuildError> {
     let text = if opts.private_key.contains("PRIVATE KEY") {
         opts.private_key.clone()
     } else {
-        std::fs::read_to_string(ctx.resolve_file(&opts.private_key)?).map_err(|err| {
-            BuildError::invalid(format!("ssh private-key {}: {err}", opts.private_key))
-        })?
+        let bytes = ctx.read_file("ssh private-key", &opts.private_key)?;
+        String::from_utf8(bytes)
+            .map_err(|err| BuildError::invalid(format!("ssh private-key: {err}")))?
     };
     let passphrase =
         (!opts.private_key_passphrase.is_empty()).then_some(opts.private_key_passphrase.as_str());
@@ -281,7 +335,13 @@ fn load_key(opts: &SshOpts, ctx: &BuildCtx) -> Result<Key, BuildError> {
     if let Some(rsa) = rsa_key::from_pem(&text, passphrase).map_err(invalid)? {
         return Ok(Key::Rsa(Box::new(rsa)));
     }
-    let key = decode_secret_key(&text, passphrase).map_err(|err| invalid(err.to_string()))?;
+    let key = decode_secret_key(&text, passphrase).map_err(|err| {
+        let reason = match err {
+            russh::keys::Error::KeyIsEncrypted => "the key is passphrase protected",
+            _ => "cannot decode the key",
+        };
+        invalid(reason.to_string())
+    })?;
     if let KeypairData::Rsa(pair) = key.key_data() {
         return RsaSigner::from_openssh(pair)
             .map(|signer| Key::Rsa(Box::new(signer)))
@@ -294,15 +354,14 @@ fn host_keys(opts: &SshOpts) -> Result<Vec<Vec<u8>>, BuildError> {
     opts.host_key
         .iter()
         .map(|text| {
-            let key = PublicKey::from_openssh(text.trim())
-                .map_err(|err| BuildError::invalid(format!("parse host key: {err}")))?;
+            let invalid = || BuildError::invalid("parse host key: not an OpenSSH public key");
+            let key = PublicKey::from_openssh(text.trim()).map_err(|_| invalid())?;
             if key.algorithm().is_rsa() {
                 return Err(BuildError::unsupported(
                     "ssh RSA host keys are not implemented yet",
                 ));
             }
-            key.to_bytes()
-                .map_err(|err| BuildError::invalid(format!("parse host key: {err}")))
+            key.to_bytes().map_err(|_| invalid())
         })
         .collect()
 }
@@ -418,7 +477,56 @@ pub(crate) fn build(
         host_keys: host_keys(opts)?,
         config: Arc::new(config),
         session: SessionSlot::default(),
-        connecting: Mutex::new(()),
         tasks: ctx.tasks.clone(),
     }))
+}
+
+#[cfg(all(test, unix))]
+mod elevated_tests {
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    use concord_platform::HomeDir;
+
+    use super::*;
+
+    #[test]
+    fn elevated_ssh_private_key_refuses_hard_links_and_symlink_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let key =
+            russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+                .unwrap();
+        let pem = key
+            .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+            .unwrap();
+
+        std::fs::write(dir.path().join("id_ed25519"), pem.as_bytes()).unwrap();
+        std::fs::write(dir.path().join("origin_key"), pem.as_bytes()).unwrap();
+        std::fs::hard_link(dir.path().join("origin_key"), dir.path().join("hard_key")).unwrap();
+        std::fs::write(outside.path().join("ext_key"), pem.as_bytes()).unwrap();
+        symlink(outside.path(), dir.path().join("linkdir")).unwrap();
+
+        let meta = std::fs::metadata(dir.path()).unwrap();
+        let home = Arc::new(HomeDir::with_owner(dir.path(), meta.uid(), meta.gid()));
+        let ctx = BuildCtx::new(
+            concord_tls::TrustStore::new(b"", Vec::new()),
+            crate::testing::test_tasks(),
+        )
+        .with_home(home);
+
+        let opts_for = |path: &str| SshOpts {
+            private_key: path.into(),
+            ..SshOpts::default()
+        };
+
+        assert!(load_key(&opts_for("id_ed25519"), &ctx).is_ok());
+        assert!(
+            load_key(&opts_for("hard_key"), &ctx).is_err(),
+            "hard-linked SSH private key must be rejected when elevated"
+        );
+        assert!(
+            load_key(&opts_for("linkdir/ext_key"), &ctx).is_err(),
+            "symlink-parent SSH private key must be rejected"
+        );
+    }
 }

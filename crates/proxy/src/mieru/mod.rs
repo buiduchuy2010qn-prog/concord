@@ -1,14 +1,15 @@
-mod cipher;
+pub(crate) mod cipher;
 mod congestion;
-mod frame;
-mod meta;
-mod packet;
-mod padding;
-mod pattern;
-mod session;
-mod stream;
-mod udp;
-mod underlay;
+pub(crate) mod frame;
+pub(crate) mod meta;
+pub(crate) mod packet;
+pub(crate) mod padding;
+pub(crate) mod pattern;
+pub(crate) mod session;
+pub(crate) mod sessions;
+pub(crate) mod stream;
+pub(crate) mod udp;
+pub(crate) mod underlay;
 
 #[cfg(test)]
 mod packet_tests;
@@ -22,23 +23,24 @@ use async_trait::async_trait;
 use concord_common::{
     Address, BoxStream, DialCx, Outbound, OutboundInfo, OutboundKind, PacketSession, Tasks,
 };
+use concord_config::protocol::mieru_credentials;
 use concord_config::proxy::{MieruOpts, ProxyDef};
 use rand::RngExt;
 
 use self::packet::{Carrier, PacketUnderlay};
 use self::pattern::Pattern;
 use self::stream::MieruStream;
-use self::underlay::{Underlay, Wire};
+use self::underlay::{Queues, Underlay, Wire};
 use crate::addr_codec::SOCKS;
-use crate::ctx::{BuildCtx, BuildError, Clock};
+use crate::ctx::{BuildCtx, BuildError};
 use crate::dgram::StreamSession;
 use crate::node::{Egress, info_for, resolve_server};
 use crate::session_slot::{Resets, Ticket, overtaken};
 use crate::util::lock;
 
-const CONNECT: u8 = 1;
-const UDP_ASSOCIATE: u8 = 3;
-const MTU: usize = 1400;
+pub(crate) const CONNECT: u8 = 1;
+pub(crate) const UDP_ASSOCIATE: u8 = 3;
+pub(crate) const MTU: usize = 1400;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Handshake {
@@ -65,11 +67,11 @@ impl Drop for Pool {
 impl Pool {
     fn pick(&self, factor: usize) -> Option<Arc<dyn Wire>> {
         let mut underlays = lock(&self.underlays);
-        underlays.live.retain(|underlay| !underlay.is_closed());
+        underlays.live.retain(|wire| !wire.is_closed());
         let active: Vec<_> = underlays
             .live
             .iter()
-            .filter(|underlay| underlay.usable())
+            .filter(|wire| wire.usable())
             .cloned()
             .collect();
         if factor == 0 {
@@ -77,10 +79,10 @@ impl Pool {
         }
         let reuse = active.len() * factor;
         let pick = rand::rng().random_range(0..=reuse);
-        if pick < reuse {
-            return active.get(pick / factor).cloned();
-        }
-        None
+        (pick < reuse)
+            .then(|| active.get(pick / factor))
+            .flatten()
+            .cloned()
     }
 
     fn ticket(&self) -> Ticket {
@@ -89,12 +91,12 @@ impl Pool {
 
     /// Takes in an underlay dialled under `ticket`. On false a reset ran since, and the caller
     /// closes the underlay.
-    fn add(&self, underlay: Arc<dyn Wire>, ticket: Ticket) -> bool {
+    fn add(&self, wire: Arc<dyn Wire>, ticket: Ticket) -> bool {
         let mut underlays = lock(&self.underlays);
         if !underlays.resets.none_since(ticket) {
             return false;
         }
-        underlays.live.push(underlay);
+        underlays.live.push(wire);
         true
     }
 
@@ -104,8 +106,8 @@ impl Pool {
             underlays.resets.bump();
             std::mem::take(&mut underlays.live)
         };
-        for underlay in closing {
-            underlay.close();
+        for wire in closing {
+            wire.close();
         }
     }
 }
@@ -121,7 +123,6 @@ struct Mieru {
     factor: usize,
     handshake: Handshake,
     pattern: Arc<Pattern>,
-    clock: Clock,
     pool: Pool,
     tasks: Tasks,
 }
@@ -133,27 +134,20 @@ fn request(command: u8, dst: &Address) -> io::Result<Vec<u8>> {
 }
 
 impl Mieru {
-    async fn dial(&self, cx: &DialCx<'_>) -> io::Result<Arc<dyn Wire>> {
+    async fn dial(&self, cx: &DialCx<'_>, pooled: bool) -> io::Result<Arc<dyn Wire>> {
         let (low, high) = self.ports;
         let port = if low == high {
             low
         } else {
             rand::rng().random_range(low..=high)
         };
-        let ticket = self.pool.ticket();
-        let secs = (self.clock)()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(0));
-        let key = cipher::derive_key(&self.hashed, secs);
+        let ticket = pooled.then(|| self.pool.ticket());
+        let key = cipher::derive_key(&self.hashed, meta::unix_now());
         let target = Address::new(&self.server, port);
         let underlay: Arc<dyn Wire> = if self.datagram {
             let server = resolve_server(cx, &target, self.egress.version()).await?;
-            let carrier = match self.egress.via() {
-                Some(via) => {
-                    let inner = cx.enter(self.egress.name())?;
-                    let hint = Address::from(server);
-                    Carrier::Session(cx.env.nodes.associate_via(via, &inner, &hint).await?)
-                }
+            let carrier = match self.egress.carrier(cx, server).await? {
+                Some(session) => Carrier::Session(session),
                 None => Carrier::Socket(
                     cx.env
                         .sockets
@@ -181,21 +175,21 @@ impl Mieru {
                 &self.tasks,
             )
         };
-        if !self.pool.add(underlay.clone(), ticket) {
+        if let Some(ticket) = ticket
+            && !self.pool.add(underlay.clone(), ticket)
+        {
             underlay.close();
             return Err(overtaken());
         }
         Ok(underlay)
     }
 
-    fn open_on(
-        underlay: &Arc<dyn Wire>,
-    ) -> io::Result<(u32, tokio::sync::mpsc::Receiver<underlay::Event>)> {
+    fn open_on(underlay: &Arc<dyn Wire>) -> io::Result<(u32, Queues)> {
         let mut last = io::Error::from(io::ErrorKind::AlreadyExists);
         for _ in 0..8 {
             let id = rand::rng().random_range(1..=u32::MAX);
             match underlay.open_session(id) {
-                Ok(events) => return Ok((id, events)),
+                Ok(queues) => return Ok((id, queues)),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => last = err,
                 Err(err) => return Err(err),
             }
@@ -210,27 +204,31 @@ impl Mieru {
         dst: &Address,
     ) -> io::Result<MieruStream> {
         let head = request(command, dst)?;
-        let fragment = match self.pattern.low_entropy {
-            Some(low) => padding::max_fragment(low.mode),
-            None => meta::MAX_PDU,
-        };
-        let reused = self.pool.pick(self.factor);
+        let fragment = padding::fragment_size(self.pattern.low_entropy);
+        let pooled = cx.barred().is_none();
+        let reused = pooled.then(|| self.pool.pick(self.factor)).flatten();
         let attached = match reused {
-            Some(underlay) => Self::open_on(&underlay).map(|(id, events)| (underlay, id, events)),
+            Some(underlay) => Self::open_on(&underlay).map(|(id, queues)| (underlay, id, queues)),
             None => Err(io::ErrorKind::NotFound.into()),
         };
-        let (underlay, id, events) = match attached {
+        let (underlay, id, queues) = match attached {
             Ok(found) => found,
             Err(_) => {
-                let fresh = self.dial(cx).await?;
-                let (id, events) = Self::open_on(&fresh)?;
-                (fresh, id, events)
+                let fresh = self.dial(cx, pooled).await?;
+                match Self::open_on(&fresh) {
+                    Ok((id, queues)) => (fresh, id, queues),
+                    Err(err) => {
+                        if !pooled {
+                            fresh.close();
+                        }
+                        return Err(err);
+                    }
+                }
             }
         };
-        let mut stream = MieruStream::new(id, underlay, events, fragment);
-        match self.handshake {
-            Handshake::Standard => stream.handshake(head).await?,
-            Handshake::NoWait => stream.set_head(head),
+        let mut stream = MieruStream::new(id, underlay, !pooled, queues, fragment, head);
+        if matches!(self.handshake, Handshake::Standard) {
+            stream.handshake().await?;
         }
         Ok(stream)
     }
@@ -265,9 +263,6 @@ impl Outbound for Mieru {
         self.pool.close_all();
     }
 }
-
-/// mieru's `MaxUserNameLen`, which also bounds the password.
-const MAX_CREDENTIAL: usize = 64;
 
 fn port_range(text: &str) -> Result<(u16, u16), BuildError> {
     let invalid = || BuildError::invalid("mieru: invalid port-range format");
@@ -326,18 +321,7 @@ fn construct(def: &ProxyDef, opts: &MieruOpts, ctx: &BuildCtx) -> Result<Mieru, 
     if opts.transport != "TCP" && opts.transport != "UDP" {
         return Err(invalid("transport must be TCP or UDP"));
     }
-    if opts.username.is_empty() {
-        return Err(invalid("username is empty"));
-    }
-    if opts.password.is_empty() {
-        return Err(invalid("password is empty"));
-    }
-    if opts.username.len() > MAX_CREDENTIAL {
-        return Err(invalid("user name exceeds 64 bytes"));
-    }
-    if opts.password.len() > MAX_CREDENTIAL {
-        return Err(invalid("user password exceeds 64 bytes"));
-    }
+    mieru_credentials(&opts.username, &opts.password).map_err(invalid)?;
     let factor = match opts.multiplexing.as_str() {
         "" | "MULTIPLEXING_DEFAULT" | "MULTIPLEXING_LOW" => 1,
         "MULTIPLEXING_OFF" => 0,
@@ -374,7 +358,6 @@ fn construct(def: &ProxyDef, opts: &MieruOpts, ctx: &BuildCtx) -> Result<Mieru, 
         factor,
         handshake,
         pattern: Arc::new(pattern),
-        clock: ctx.clock.clone(),
         pool: Pool {
             underlays: Mutex::new(Underlays::default()),
         },

@@ -1,12 +1,14 @@
 use std::io;
 
+use super::meta::MAX_PDU;
+use super::pattern::LowEntropy;
 use rand::seq::SliceRandom;
 use rand::{Rng, RngExt};
 use sha2::{Digest, Sha256};
 
-use super::meta::invalid;
+use super::meta::{LowEntropyMeta, TAG_LEN, invalid};
 
-pub(super) const CHUNK: usize = 8;
+pub(crate) const CHUNK: usize = 8;
 const RECOMMENDED_ASCII: usize = 24;
 const TARGET_PROBABILITY: f64 = 0.325;
 
@@ -30,11 +32,11 @@ fn random_bytes(len: usize) -> Vec<u8> {
     out
 }
 
-pub(super) fn middle_padding(max: usize) -> Vec<u8> {
+pub(crate) fn middle_padding(max: usize) -> Vec<u8> {
     random_bytes(skewed(max))
 }
 
-pub(super) fn session_padding(max: usize, overhead: usize, user: &str) -> Vec<u8> {
+pub(crate) fn session_padding(max: usize, overhead: usize, user: &str) -> Vec<u8> {
     let strategy = Sha256::digest(user.as_bytes())
         .first()
         .copied()
@@ -78,12 +80,12 @@ pub(super) fn session_padding(max: usize, overhead: usize, user: &str) -> Vec<u8
     out
 }
 
-pub(super) struct Params {
-    pub(super) source_bytes: usize,
-    pub(super) mask_ones: u32,
+pub(crate) struct Params {
+    pub(crate) source_bytes: usize,
+    pub(crate) mask_ones: u32,
 }
 
-pub(super) fn params(mode: u8) -> io::Result<Params> {
+pub(crate) fn params(mode: u8) -> io::Result<Params> {
     let (source_bytes, mask_ones) = match mode {
         1 => (4, 16),
         2 => (5, 20),
@@ -101,7 +103,7 @@ pub(super) fn valid_rotation(rotation: u8) -> bool {
     rotation <= 15 || rotation.is_multiple_of(16)
 }
 
-pub(super) fn encoded_len(extracted: usize, mode: u8) -> io::Result<usize> {
+pub(crate) fn encoded_len(extracted: usize, mode: u8) -> io::Result<usize> {
     let params = params(mode)?;
     if extracted == 0 {
         return Err(invalid("empty low entropy payload"));
@@ -113,7 +115,12 @@ pub(super) fn encoded_len(extracted: usize, mode: u8) -> io::Result<usize> {
     Ok(chunks * CHUNK)
 }
 
-pub(super) fn max_fragment(mode: u8) -> usize {
+/// The payload one data segment carries.
+pub(crate) fn fragment_size(low: Option<LowEntropy>) -> usize {
+    low.map_or(MAX_PDU, |low| max_fragment(low.mode))
+}
+
+pub(crate) fn max_fragment(mode: u8) -> usize {
     match params(mode) {
         Ok(params) => {
             (usize::from(u16::MAX) / CHUNK * params.source_bytes).min(super::meta::MAX_PDU)
@@ -215,7 +222,24 @@ pub(super) fn encode_low(
     Ok(out)
 }
 
-pub(super) fn decode_low(
+/// The sealed payload a low entropy segment's wire bytes carry: its body decoded, its tag
+/// as sent.
+pub(crate) fn restore_sealed(wire: &[u8], low: LowEntropyMeta) -> io::Result<Vec<u8>> {
+    let (body, tag) = wire
+        .split_last_chunk::<TAG_LEN>()
+        .ok_or_else(|| invalid("low entropy payload length"))?;
+    let mut sealed = decode_low(
+        body,
+        usize::from(low.extracted_len),
+        low.mode,
+        low.mask,
+        low.rotation,
+    )?;
+    sealed.extend_from_slice(tag);
+    Ok(sealed)
+}
+
+pub(crate) fn decode_low(
     encoded: &[u8],
     extracted: usize,
     mode: u8,

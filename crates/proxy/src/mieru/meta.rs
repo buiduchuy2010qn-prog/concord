@@ -1,45 +1,78 @@
 use std::io;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
-pub(super) const META_LEN: usize = 32;
-pub(super) const TAG_LEN: usize = 16;
-pub(super) const NONCE_LEN: usize = 24;
-pub(super) const MAX_OPEN_PAYLOAD: usize = 1024;
-pub(super) const MAX_PDU: usize = 32 * 1024;
+use crate::util::unix_secs;
 
-pub(super) const OPEN_REQUEST: u8 = 2;
-pub(super) const OPEN_RESPONSE: u8 = 3;
-pub(super) const CLOSE_REQUEST: u8 = 4;
-pub(super) const CLOSE_RESPONSE: u8 = 5;
-pub(super) const DATA_C2S: u8 = 6;
-pub(super) const DATA_S2C: u8 = 7;
-pub(super) const ACK_C2S: u8 = 8;
-pub(super) const ACK_S2C: u8 = 9;
-pub(super) const DATA_C2S_LOW: u8 = 10;
-pub(super) const DATA_S2C_LOW: u8 = 11;
+pub(crate) const META_LEN: usize = 32;
+pub(crate) const TAG_LEN: usize = 16;
+pub(crate) const NONCE_LEN: usize = 24;
+pub(crate) const MAX_OPEN_PAYLOAD: usize = 1024;
+pub(crate) const MAX_PDU: usize = 32 * 1024;
 
-pub(super) fn is_session(kind: u8) -> bool {
+pub(crate) const OPEN_REQUEST: u8 = 2;
+pub(crate) const OPEN_RESPONSE: u8 = 3;
+pub(crate) const CLOSE_REQUEST: u8 = 4;
+pub(crate) const CLOSE_RESPONSE: u8 = 5;
+pub(crate) const DATA_C2S: u8 = 6;
+pub(crate) const DATA_S2C: u8 = 7;
+pub(crate) const ACK_C2S: u8 = 8;
+pub(crate) const ACK_S2C: u8 = 9;
+pub(crate) const DATA_C2S_LOW: u8 = 10;
+pub(crate) const DATA_S2C_LOW: u8 = 11;
+
+pub(crate) struct Kinds {
+    pub(crate) open_out: u8,
+    pub(crate) open_in: u8,
+    pub(crate) data_out: u8,
+    pub(crate) data_in: u8,
+    pub(crate) data_in_low: u8,
+    pub(crate) ack_out: u8,
+    pub(crate) ack_in: u8,
+}
+
+pub(crate) const CLIENT: Kinds = Kinds {
+    open_out: OPEN_REQUEST,
+    open_in: OPEN_RESPONSE,
+    data_out: DATA_C2S,
+    data_in: DATA_S2C,
+    data_in_low: DATA_S2C_LOW,
+    ack_out: ACK_C2S,
+    ack_in: ACK_S2C,
+};
+
+#[cfg(feature = "server")]
+pub(crate) const SERVER: Kinds = Kinds {
+    open_out: OPEN_RESPONSE,
+    open_in: OPEN_REQUEST,
+    data_out: DATA_S2C,
+    data_in: DATA_C2S,
+    data_in_low: DATA_C2S_LOW,
+    ack_out: ACK_S2C,
+    ack_in: ACK_C2S,
+};
+
+pub(crate) fn is_session(kind: u8) -> bool {
     (OPEN_REQUEST..=CLOSE_RESPONSE).contains(&kind)
 }
 
-pub(super) fn is_data_or_ack(kind: u8) -> bool {
+pub(crate) fn is_data_or_ack(kind: u8) -> bool {
     (DATA_C2S..=DATA_S2C_LOW).contains(&kind)
 }
 
-pub(super) fn is_low_entropy(kind: u8) -> bool {
+pub(crate) fn is_low_entropy(kind: u8) -> bool {
     kind == DATA_C2S_LOW || kind == DATA_S2C_LOW
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct LowEntropyMeta {
-    pub(super) mode: u8,
-    pub(super) mask: u32,
-    pub(super) extracted_len: u16,
-    pub(super) rotation: u8,
+pub(crate) struct LowEntropyMeta {
+    pub(crate) mode: u8,
+    pub(crate) mask: u32,
+    pub(crate) extracted_len: u16,
+    pub(crate) rotation: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Meta {
+pub(crate) enum Meta {
     Session {
         kind: u8,
         id: u32,
@@ -62,11 +95,14 @@ pub(super) enum Meta {
     },
 }
 
+/// The protocol's one clock, for key epochs and metadata stamps alike: the system's, as
+/// `enfein/mieru` reads `time.Now` for both.
+pub(crate) fn unix_now() -> i64 {
+    i64::try_from(unix_secs(SystemTime::now())).unwrap_or(0)
+}
+
 fn minutes() -> u32 {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs());
-    u32::try_from(secs / 60).unwrap_or(u32::MAX)
+    u32::try_from(unix_now() / 60).unwrap_or(u32::MAX)
 }
 
 fn put(out: &mut [u8; META_LEN], at: usize, bytes: &[u8]) {
@@ -84,7 +120,7 @@ fn take<const N: usize>(from: &[u8], at: usize) -> [u8; N] {
 }
 
 impl Meta {
-    pub(super) fn encode(&self) -> [u8; META_LEN] {
+    pub(crate) fn encode(&self) -> [u8; META_LEN] {
         let mut out = [0u8; META_LEN];
         put(&mut out, 2, &minutes().to_be_bytes());
         match *self {
@@ -134,13 +170,17 @@ impl Meta {
         out
     }
 
-    pub(super) fn decode(raw: &[u8]) -> io::Result<Meta> {
+    pub(crate) fn decode(raw: &[u8]) -> io::Result<Meta> {
         let kind = raw
             .first()
             .copied()
             .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
         if raw.len() != META_LEN {
             return Err(invalid("metadata length"));
+        }
+        // `pkg/protocol/metadata.go` takes a stamp one minute either side of its own.
+        if minutes().abs_diff(u32::from_be_bytes(take(raw, 2))) > 1 {
+            return Err(invalid("timestamp out of range"));
         }
         if is_session(kind) {
             let payload_len = u16::from_be_bytes(take(raw, 15));
@@ -184,6 +224,56 @@ impl Meta {
     }
 }
 
-pub(super) fn invalid(message: &str) -> io::Error {
+/// Whether the opening segment goes out empty, its data following in data segments.
+pub(crate) fn separate_open(low_entropy: bool, len: usize) -> bool {
+    low_entropy || len > MAX_OPEN_PAYLOAD
+}
+
+pub(crate) fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("mieru: {message}"))
+}
+
+#[cfg(test)]
+mod stamp_tests {
+    use super::*;
+
+    #[test]
+    fn a_segment_stamped_more_than_a_minute_off_is_refused() {
+        let session = Meta::Session {
+            kind: OPEN_REQUEST,
+            id: 1,
+            seq: 0,
+            status: 0,
+            payload_len: 0,
+            suffix_len: 0,
+        };
+        let data = Meta::Data {
+            kind: DATA_C2S,
+            id: 1,
+            seq: 0,
+            unack: 0,
+            window: 0,
+            fragment: 0,
+            prefix_len: 0,
+            payload_len: 0,
+            suffix_len: 0,
+            low: LowEntropyMeta::default(),
+        };
+        for meta in [session, data] {
+            for (offset, accepted) in [(-2, false), (-1, true), (0, true), (1, true), (2, false)] {
+                // A sample the clock's minute turned under is taken again.
+                let decoded = loop {
+                    let mut raw = meta.encode();
+                    let now = minutes();
+                    let stamp = now.checked_add_signed(offset).unwrap();
+                    put(&mut raw, 2, &stamp.to_be_bytes());
+                    let decoded = Meta::decode(&raw).is_ok();
+                    if minutes() == now {
+                        break decoded;
+                    }
+                };
+                assert_eq!(decoded, accepted, "{meta:?} {offset}");
+            }
+        }
+    }
 }

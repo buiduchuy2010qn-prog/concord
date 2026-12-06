@@ -20,15 +20,19 @@ struct Resolving {
 }
 
 /// What a tunnel over the userspace stack lends each UDP session it carries.
-pub(crate) trait SessionTunnel: Send + Sync + 'static {
+pub trait SessionTunnel: Send + Sync + 'static {
     fn resolve(&self, host: String) -> impl Future<Output = io::Result<IpAddr>> + Send + 'static;
 
     fn usable(&self) -> bool;
+
+    fn admits_target(&self, _target: SocketAddr) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// UDP through the tunnel. A destination given by name is resolved once per name,
 /// the way Go resolves it before it hands the packet to the tunnel.
-pub(crate) struct StackSession<T> {
+pub struct StackSession<T> {
     port: UdpPort,
     tunnel: T,
     names: Mutex<HashMap<String, IpAddr>>,
@@ -37,7 +41,7 @@ pub(crate) struct StackSession<T> {
 }
 
 impl<T: SessionTunnel> StackSession<T> {
-    pub(crate) fn new(port: UdpPort, tunnel: T) -> Self {
+    pub fn new(port: UdpPort, tunnel: T) -> Self {
         StackSession {
             port,
             tunnel,
@@ -47,10 +51,14 @@ impl<T: SessionTunnel> StackSession<T> {
         }
     }
 
-    pub(crate) async fn seed(&self, host: &str) -> io::Result<()> {
+    pub async fn seed(&self, host: &str) -> io::Result<()> {
         let ip = self.tunnel.resolve(host.to_string()).await?;
         lock(&self.names).insert(host.to_string(), ip);
         Ok(())
+    }
+
+    pub fn seed_resolved(&self, host: &str, ip: IpAddr) {
+        lock(&self.names).insert(host.to_string(), ip);
     }
 
     fn poll_target(&self, cx: &mut Context<'_>, dst: &Address) -> Poll<io::Result<SocketAddr>> {
@@ -94,6 +102,7 @@ impl<T: SessionTunnel> PacketSession for StackSession<T> {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         let target = ready!(self.poll_target(cx, dst))?;
+        self.tunnel.admits_target(target)?;
         self.port.poll_send_to(cx, pkt.as_slice(), target)
     }
 
@@ -173,8 +182,9 @@ mod tests {
             &StackConfig {
                 addrs: vec![ADDR.into()],
                 mtu: 1400,
+                gso: false,
             },
-            &Default::default(),
+            &crate::testing::test_tasks(),
         );
         wired.stack.serve_udp(ECHO, |data| Some(data.to_vec()));
         let (mut send, mut recv) = (wired.send, wired.recv);
@@ -313,8 +323,9 @@ mod tests {
             &StackConfig {
                 addrs: vec![ADDR.into()],
                 mtu: 1400,
+                gso: false,
             },
-            &Default::default(),
+            &crate::testing::test_tasks(),
         );
         let probe = Arc::new(Probe::default());
         let session = Arc::new(session(&wired.stack, &probe));

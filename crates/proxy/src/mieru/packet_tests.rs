@@ -12,19 +12,20 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_common::{Address, DialCx, Initiator, NodeDialer};
+use concord_common::{Address, DialCx, Initiator, NodeDialer, Stream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
 
 use super::cipher::{PacketCipher, derive_key, hash_password};
 use super::congestion::{Cubic, Rtt};
 use super::frame::{self, DataFrame};
 use super::meta::{self, Meta};
-use super::packet::{Carrier, Inbound, PacketUnderlay, parse};
+use super::packet::{Carrier, EVENT_QUEUE, Inbound, PacketUnderlay, parse};
 use super::pattern::{Fragment, LowEntropy, NonceKind, NoncePattern, Pattern};
 use super::session::MAX_BACK_OFF;
 use super::stream::MieruStream;
-use super::underlay::Wire;
+use super::underlay::{Link, Out, Queues, Wire};
 use crate::testing::{LoopbackHop, test_env};
 
 const USER: &str = "mieru-user";
@@ -130,10 +131,47 @@ impl Peer {
         frame::write_data(&mut self.cipher.sealer(), &frame, &mut out).unwrap();
         out
     }
+
+    async fn ack(&self, id: u32, unack: u32, window: u16) {
+        let mut out = Vec::new();
+        let frame = DataFrame {
+            kind: meta::ACK_S2C,
+            id,
+            seq: 1,
+            unack,
+            window,
+            fragment: 0,
+            prefix: &[],
+            suffix: &[],
+            payload: &[],
+            low: None,
+        };
+        frame::write_data(&mut self.cipher.sealer(), &frame, &mut out).unwrap();
+        self.send(&out).await;
+    }
 }
 
 async fn client(peer: &Peer, pattern: Arc<Pattern>, id: u32) -> (Arc<PacketUnderlay>, MieruStream) {
+    let (underlay, _, stream) = linked(peer, pattern, id).await;
+    (underlay, stream)
+}
+
+async fn linked(
+    peer: &Peer,
+    pattern: Arc<Pattern>,
+    id: u32,
+) -> (Arc<PacketUnderlay>, mpsc::Sender<Out>, MieruStream) {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client_on(socket, peer, pattern, id)
+}
+
+/// Also a copy of the session's queue, which closes once the session is over.
+fn client_on(
+    socket: UdpSocket,
+    peer: &Peer,
+    pattern: Arc<Pattern>,
+    id: u32,
+) -> (Arc<PacketUnderlay>, mpsc::Sender<Out>, MieruStream) {
     let underlay = PacketUnderlay::start(
         socket,
         peer.addr(),
@@ -142,11 +180,380 @@ async fn client(peer: &Peer, pattern: Arc<Pattern>, id: u32) -> (Arc<PacketUnder
         pattern,
         1400,
         1,
-        &Default::default(),
+        &crate::testing::test_tasks(),
     );
-    let events = underlay.open_session(id).unwrap();
-    let stream = MieruStream::new(id, underlay.clone(), events, meta::MAX_PDU);
-    (underlay, stream)
+    let (out, events) = underlay.open_session(id).unwrap();
+    let stream = MieruStream::new(
+        id,
+        underlay.clone(),
+        false,
+        (out.clone(), events),
+        meta::MAX_PDU,
+        vec![5, 1, 0, 1, 1, 2, 3, 4, 0, 80],
+    );
+    (underlay, out, stream)
+}
+
+#[tokio::test]
+async fn a_late_first_read_keeps_its_original_datagram_queue() {
+    let pattern = plain_pattern();
+    let mut peer = Peer::new(&pattern).await;
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    peer.client = Some(socket.local_addr().unwrap());
+    let id = 19;
+    let (underlay, old_sender, mut old) = client_on(socket, &peer, pattern, id);
+    let close = peer.session(meta::CLOSE_REQUEST, id, 0, &[]);
+    peer.send(&close).await;
+    tokio::time::timeout(Duration::from_secs(5), old_sender.closed())
+        .await
+        .unwrap();
+    let _replacement = underlay.open_session(id).unwrap();
+
+    let mut buf = [0; 1];
+    let err = tokio::time::timeout(Duration::from_secs(5), old.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+}
+
+#[tokio::test]
+async fn dropping_a_stream_leaves_the_session_that_took_its_id() {
+    let pattern = plain_pattern();
+    let mut peer = Peer::new(&pattern).await;
+    let id = 31;
+    let (underlay, mut old) = client(&peer, pattern, id).await;
+    old.write_all(b"up").await.unwrap();
+    open(&mut peer, id).await;
+    let close = peer.session(meta::CLOSE_REQUEST, id, 1, &[]);
+    peer.send(&close).await;
+    while !matches!(
+        peer.recv().await.meta,
+        Meta::Session {
+            kind: meta::CLOSE_RESPONSE,
+            ..
+        }
+    ) {}
+
+    let reopened = async {
+        loop {
+            if let Ok(queues) = underlay.open_session(id) {
+                return queues;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    let queues = tokio::time::timeout(Duration::from_secs(5), reopened)
+        .await
+        .expect("the old session leaves the table");
+    let mut next = MieruStream::new(
+        id,
+        underlay.clone(),
+        false,
+        queues,
+        meta::MAX_PDU,
+        vec![5, 1, 0, 1, 1, 2, 3, 4, 0, 80],
+    );
+    next.write_all(b"new").await.unwrap();
+    open(&mut peer, id).await;
+    drop(old);
+    next.write_all(b"still").await.unwrap();
+    loop {
+        let segment = peer.recv().await;
+        assert!(
+            !matches!(
+                segment.meta,
+                Meta::Session {
+                    kind: meta::CLOSE_REQUEST,
+                    ..
+                }
+            ),
+            "the old stream closed the new session"
+        );
+        if segment.payload.ends_with(b"still") {
+            break;
+        }
+    }
+    underlay.close();
+}
+
+#[tokio::test]
+async fn dropping_a_stream_closes_its_datagram_session() {
+    let pattern = plain_pattern();
+    let mut peer = Peer::new(&pattern).await;
+    let (underlay, mut stream) = client(&peer, pattern, 32).await;
+    stream.write_all(b"up").await.unwrap();
+    open(&mut peer, 32).await;
+    // Everything from the peer is read, so only the stream's queue can end the session.
+    let data = peer.data(meta::DATA_S2C, 32, 1, 1, b"d");
+    peer.send(&data).await;
+    assert_eq!(stream.read_u8().await.unwrap(), b'd');
+
+    drop(stream);
+    let told = async {
+        while !matches!(
+            peer.recv().await.meta,
+            Meta::Session {
+                kind: meta::CLOSE_REQUEST,
+                ..
+            }
+        ) {}
+    };
+    tokio::time::timeout(Duration::from_secs(5), told)
+        .await
+        .expect("the peer is told");
+    underlay.close();
+}
+
+#[tokio::test]
+async fn dropping_the_write_half_leaves_the_session_to_the_read_half() {
+    for write_first in [true, false] {
+        let pattern = plain_pattern();
+        let mut peer = Peer::new(&pattern).await;
+        let (underlay, mut stream) = client(&peer, pattern, 33).await;
+        if write_first {
+            stream.write_all(b"up").await.unwrap();
+        }
+        let (mut read, write) = Stream::into_split(Box::new(stream));
+        drop(write);
+        let got = tokio::spawn(async move { read.read_u8().await });
+        open(&mut peer, 33).await;
+        while let Some(segment) = peer.recv_within(Duration::from_millis(500)).await {
+            assert!(
+                !matches!(
+                    segment.meta,
+                    Meta::Session {
+                        kind: meta::CLOSE_REQUEST,
+                        ..
+                    }
+                ),
+                "closed under the read half, written first: {write_first}"
+            );
+        }
+
+        let data = peer.data(meta::DATA_S2C, 33, 1, 1, b"d");
+        peer.send(&data).await;
+        assert_eq!(got.await.unwrap().unwrap(), b'd');
+        underlay.close();
+    }
+}
+
+#[tokio::test]
+async fn a_shutdown_before_the_request_lets_the_session_go() {
+    for read_leaves in [false, true] {
+        let pattern = plain_pattern();
+        let mut peer = Peer::new(&pattern).await;
+        let (underlay, stream) = client(&peer, pattern, 39).await;
+        let (read, mut write) = Stream::into_split(Box::new(stream));
+        let _kept = (!read_leaves).then_some(read);
+
+        write.shutdown().await.unwrap();
+
+        let freed = async {
+            while underlay.open_session(39).is_err() {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(2), freed)
+            .await
+            .unwrap_or_else(|_| panic!("the session stays, read gone: {read_leaves}"));
+        assert!(peer.recv_within(Duration::from_millis(300)).await.is_none());
+        underlay.close();
+    }
+}
+
+#[tokio::test]
+async fn dropping_the_read_half_leaves_the_session_to_the_write_half() {
+    let pattern = plain_pattern();
+    let mut peer = Peer::new(&pattern).await;
+    let (underlay, mut stream) = client(&peer, pattern, 38).await;
+    stream.write_all(b"up").await.unwrap();
+    open(&mut peer, 38).await;
+    let (read, mut write) = Stream::into_split(Box::new(stream));
+    drop(read);
+    let data = peer.data(meta::DATA_S2C, 38, 1, 1, b"unread");
+    peer.send(&data).await;
+
+    write.write_all(b"more").await.unwrap();
+    let mut arrived = false;
+    while let Some(segment) = peer.recv_within(Duration::from_millis(1500)).await {
+        match segment.meta {
+            Meta::Data {
+                kind: meta::DATA_C2S,
+                seq,
+                ..
+            } => {
+                arrived |= segment.payload == b"more";
+                peer.ack(38, seq + 1, 4096).await;
+            }
+            Meta::Session {
+                kind: meta::CLOSE_REQUEST,
+                ..
+            } => panic!("closed under the write half"),
+            _ => {}
+        }
+    }
+    assert!(arrived);
+    underlay.close();
+}
+
+#[tokio::test]
+async fn a_stream_dropped_before_its_session_ran_still_sends_what_it_wrote() {
+    let pattern = plain_pattern();
+    let mut peer = Peer::new(&pattern).await;
+    let (underlay, mut stream) = client(&peer, pattern, 34).await;
+    stream.write_all(b"up").await.unwrap();
+    drop(stream);
+
+    let opened = open(&mut peer, 34).await;
+    assert!(opened.payload.ends_with(b"up"));
+    underlay.close();
+}
+
+#[tokio::test]
+async fn a_dropped_stream_sends_what_it_accepted_before_closing() {
+    let pattern = plain_pattern();
+    let mut peer = Peer::new(&pattern).await;
+    let (underlay, mut stream) = client(&peer, pattern, 35).await;
+    stream.write_all(b"up").await.unwrap();
+    open(&mut peer, 35).await;
+    // More than the unread stream's queue holds, so the session still has data to hand over.
+    let unread = EVENT_QUEUE as u32 + 16;
+    let mut acked = 1;
+    for seq in 1..=unread {
+        let data = peer.data(meta::DATA_S2C, 35, seq, 1, b"d");
+        peer.send(&data).await;
+        while (seq.is_multiple_of(32) || seq == unread) && acked <= seq {
+            if let Meta::Data { unack, .. } = peer.recv().await.meta {
+                acked = acked.max(unack);
+            }
+        }
+    }
+
+    // Accepted without the session running in between.
+    let written = b"abcdefghijklmnop";
+    for byte in written.chunks(1) {
+        stream.write_all(byte).await.unwrap();
+    }
+    drop(stream);
+    let mut sent = std::collections::BTreeMap::new();
+    loop {
+        let segment = peer.recv().await;
+        match segment.meta {
+            Meta::Data {
+                kind: meta::DATA_C2S,
+                seq,
+                ..
+            } => {
+                sent.insert(seq, segment.payload);
+            }
+            Meta::Session {
+                kind: meta::CLOSE_REQUEST,
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(sent.into_values().flatten().collect::<Vec<_>>(), written);
+    underlay.close();
+}
+
+/// An open session whose peer takes nothing more, written until its stream has no place
+/// left, with what was accepted.
+async fn stalled(id: u32) -> (Arc<PacketUnderlay>, Peer, MieruStream, Vec<u8>) {
+    let pattern = plain_pattern();
+    let mut peer = Peer::new(&pattern).await;
+    let (underlay, mut stream) = client(&peer, pattern, id).await;
+    stream.write_all(b"up").await.unwrap();
+    open(&mut peer, id).await;
+    peer.ack(id, 1, 0).await;
+    while peer.recv_within(Duration::from_millis(100)).await.is_some() {}
+    let mut written = Vec::new();
+    for byte in (0..=250u8).cycle() {
+        let write = stream.write_all(std::slice::from_ref(&byte));
+        match tokio::time::timeout(Duration::from_millis(200), write).await {
+            Ok(sent) => sent.unwrap(),
+            Err(_) => break,
+        }
+        written.push(byte);
+    }
+    (underlay, peer, stream, written)
+}
+
+#[tokio::test]
+async fn a_session_whose_stream_let_go_closes_although_the_peer_takes_nothing() {
+    for shut_down in [false, true] {
+        let id = 36;
+        let (underlay, mut peer, mut stream, _) = stalled(id).await;
+        let _kept = if shut_down {
+            tokio::time::timeout(Duration::from_secs(1), stream.shutdown())
+                .await
+                .expect("a shutdown waits for no place")
+                .unwrap();
+            Some(stream)
+        } else {
+            drop(stream);
+            None
+        };
+
+        let closed = async {
+            loop {
+                peer.ack(id, 1, 0).await;
+                let Some(segment) = peer.recv_within(Duration::from_millis(300)).await else {
+                    continue;
+                };
+                if matches!(
+                    segment.meta,
+                    Meta::Session {
+                        kind: meta::CLOSE_REQUEST,
+                        ..
+                    }
+                ) {
+                    break;
+                }
+            }
+            while underlay.open_session(id).is_err() {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), closed)
+            .await
+            .unwrap_or_else(|_| panic!("the session stays, shut down: {shut_down}"));
+        underlay.close();
+    }
+}
+
+#[tokio::test]
+async fn what_a_let_go_stream_wrote_arrives_if_the_peer_takes_it_in_time() {
+    let id = 37;
+    let (underlay, mut peer, stream, written) = stalled(id).await;
+    drop(stream);
+    peer.ack(id, 1, 4096).await;
+    let mut sent = std::collections::BTreeMap::new();
+    let mut next = 1;
+    loop {
+        let segment = peer.recv().await;
+        match segment.meta {
+            Meta::Data {
+                kind: meta::DATA_C2S,
+                seq,
+                ..
+            } => {
+                sent.insert(seq, segment.payload);
+                while sent.contains_key(&next) {
+                    next += 1;
+                }
+                peer.ack(id, next, 4096).await;
+            }
+            Meta::Session {
+                kind: meta::CLOSE_REQUEST,
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(sent.into_values().flatten().collect::<Vec<_>>(), written);
+    underlay.close();
 }
 
 fn plain_pattern() -> Arc<Pattern> {
@@ -166,13 +573,14 @@ async fn datagrams_fit_the_mtu_and_parse_back() {
         pattern.clone(),
         1400,
         1,
-        &Default::default(),
+        &crate::testing::test_tasks(),
     );
-    assert_eq!(underlay.fragment_size(), 1400 - 88);
+    assert_eq!(underlay.datagrams.fragment_size(true), 1400 - 88);
     for size in [1usize, 17, 500, 1311, 1312] {
         let payload = bytes(size);
         let datagram = underlay
-            .data_datagram(meta::DATA_C2S, 7, 9, (3, 4096), 2, &payload)
+            .datagrams
+            .data(meta::DATA_C2S, 7, 9, (3, 4096), 2, &payload, true)
             .unwrap();
         assert!(datagram.len() <= 1400, "{size}");
         let parsed = parse(&peer.cipher, &datagram).unwrap();
@@ -191,11 +599,13 @@ async fn datagrams_fit_the_mtu_and_parse_back() {
         ));
     }
     let full = underlay
-        .data_datagram(meta::DATA_C2S, 1, 1, (0, 1), 0, &bytes(1312))
+        .datagrams
+        .data(meta::DATA_C2S, 1, 1, (0, 1), 0, &bytes(1312), true)
         .unwrap();
     assert_eq!(full.len(), 1400);
     let ack = underlay
-        .data_datagram(meta::ACK_C2S, 1, 4, (5, 4000), 0, &[])
+        .datagrams
+        .data(meta::ACK_C2S, 1, 4, (5, 4000), 0, &[], true)
         .unwrap();
     let parsed = parse(&peer.cipher, &ack).unwrap();
     assert!(parsed.payload.is_empty());
@@ -209,7 +619,8 @@ async fn datagrams_fit_the_mtu_and_parse_back() {
         }
     ));
     let open = underlay
-        .session_datagram(meta::OPEN_REQUEST, 7, 0, &bytes(1024))
+        .datagrams
+        .session(meta::OPEN_REQUEST, 7, 0, &bytes(1024))
         .unwrap();
     assert!(open.len() <= 1400);
     assert_eq!(parse(&peer.cipher, &open).unwrap().payload, bytes(1024));
@@ -233,13 +644,14 @@ async fn low_entropy_datagrams_carry_whole_chunks() {
         pattern.clone(),
         1400,
         1,
-        &Default::default(),
+        &crate::testing::test_tasks(),
     );
-    let size = underlay.fragment_size();
+    let size = underlay.datagrams.fragment_size(true);
     assert_eq!(size, (1400 - 88) / 8 * 5);
     let payload = bytes(size);
     let datagram = underlay
-        .data_datagram(meta::DATA_C2S, 3, 1, (0, 4096), 0, &payload)
+        .datagrams
+        .data(meta::DATA_C2S, 3, 1, (0, 4096), 0, &payload, true)
         .unwrap();
     assert!(datagram.len() <= 1400);
     let parsed = parse(&peer.cipher, &datagram).unwrap();
@@ -270,12 +682,13 @@ async fn nonces(every: bool) -> Vec<Vec<u8>> {
         pattern,
         1400,
         1,
-        &Default::default(),
+        &crate::testing::test_tasks(),
     );
     let nonces = (0..24)
         .map(|seq| {
             underlay
-                .data_datagram(meta::DATA_C2S, 1, seq, (0, 1), 0, b"x")
+                .datagrams
+                .data(meta::DATA_C2S, 1, seq, (0, 1), 0, b"x", true)
                 .unwrap()[..8]
                 .to_vec()
         })
@@ -328,15 +741,19 @@ async fn a_dialer_proxy_session_carries_the_datagrams() {
         pattern,
         1400,
         1,
-        &Default::default(),
+        &crate::testing::test_tasks(),
     );
     let events = underlay.open_session(5).unwrap();
-    let mut stream = MieruStream::new(5, underlay.clone(), events, meta::MAX_PDU);
+    let mut stream = MieruStream::new(
+        5,
+        underlay.clone(),
+        false,
+        events,
+        meta::MAX_PDU,
+        vec![5, 1, 0, 1, 1, 2, 3, 4, 0, 80],
+    );
     let client = tokio::spawn(async move {
-        stream
-            .handshake(vec![5, 1, 0, 1, 1, 2, 3, 4, 0, 80])
-            .await
-            .unwrap();
+        stream.handshake().await.unwrap();
         let mut got = [0u8; 4];
         stream.read_exact(&mut got).await.unwrap();
         got
@@ -358,10 +775,7 @@ async fn a_lossy_upload_arrives_whole_and_in_order() {
     let writer = {
         let data = data.clone();
         tokio::spawn(async move {
-            stream
-                .handshake(vec![5, 1, 0, 1, 1, 2, 3, 4, 0, 80])
-                .await
-                .unwrap();
+            stream.handshake().await.unwrap();
             stream.write_all(&data).await.unwrap();
             stream.flush().await.unwrap();
             stream
@@ -414,10 +828,7 @@ async fn a_lossy_reordered_download_is_delivered_in_order() {
     let (underlay, mut stream) = client(&peer, pattern, 22).await;
     let data = bytes(200_000);
     let reader = tokio::spawn(async move {
-        stream
-            .handshake(vec![5, 1, 0, 1, 1, 2, 3, 4, 0, 80])
-            .await
-            .unwrap();
+        stream.handshake().await.unwrap();
         let mut got = vec![0u8; 200_000];
         stream.read_exact(&mut got).await.unwrap();
         got
@@ -453,10 +864,7 @@ async fn closing_waits_for_the_data_and_the_peer_close_ends_the_read() {
     let mut peer = Peer::new(&pattern).await;
     let (underlay, mut stream) = client(&peer, pattern, 23).await;
     let task = tokio::spawn(async move {
-        stream
-            .handshake(vec![5, 1, 0, 1, 1, 2, 3, 4, 0, 80])
-            .await
-            .unwrap();
+        stream.handshake().await.unwrap();
         stream.write_all(&bytes(5000)).await.unwrap();
         stream.shutdown().await.unwrap();
         let mut rest = Vec::new();
@@ -505,10 +913,7 @@ async fn the_peer_closing_delivers_what_came_before_and_is_answered() {
     let mut peer = Peer::new(&pattern).await;
     let (underlay, mut stream) = client(&peer, pattern, 24).await;
     let task = tokio::spawn(async move {
-        stream
-            .handshake(vec![5, 1, 0, 1, 1, 2, 3, 4, 0, 80])
-            .await
-            .unwrap();
+        stream.handshake().await.unwrap();
         let mut rest = Vec::new();
         stream.read_to_end(&mut rest).await.unwrap();
         rest
@@ -535,12 +940,184 @@ async fn the_peer_closing_delivers_what_came_before_and_is_answered() {
     underlay.close();
 }
 
+/// An open session whose peer has sent, and had acknowledged, more than the unread
+/// stream's queue holds.
+async fn unread(id: u32) -> (Arc<PacketUnderlay>, Peer, MieruStream, usize) {
+    let pattern = plain_pattern();
+    let mut peer = Peer::new(&pattern).await;
+    let (underlay, mut stream) = client(&peer, pattern, id).await;
+    stream.write_all(b"up").await.unwrap();
+    open(&mut peer, id).await;
+    let unread = EVENT_QUEUE as u32 + 16;
+    let mut acked = 1;
+    for seq in 1..=unread {
+        let data = peer.data(meta::DATA_S2C, id, seq, 1, b"d");
+        peer.send(&data).await;
+        while (seq.is_multiple_of(32) || seq == unread) && acked <= seq {
+            if let Meta::Data { unack, .. } = peer.recv().await.meta {
+                acked = acked.max(unack);
+            }
+        }
+    }
+    (underlay, peer, stream, unread as usize)
+}
+
+async fn close_from_peer(peer: &mut Peer, id: u32, sent: usize) {
+    let close = peer.session(meta::CLOSE_REQUEST, id, sent as u32 + 1, &[]);
+    peer.send(&close).await;
+    while !matches!(
+        peer.recv().await.meta,
+        Meta::Session {
+            kind: meta::CLOSE_RESPONSE,
+            ..
+        }
+    ) {}
+}
+
+/// A session whose peer closed after sending more than the unread stream's queue holds.
+async fn closed_by_peer_unread(id: u32) -> (Arc<PacketUnderlay>, MieruStream, usize) {
+    let (underlay, mut peer, stream, sent) = unread(id).await;
+    close_from_peer(&mut peer, id, sent).await;
+    (underlay, stream, sent)
+}
+
+async fn reopened(underlay: &PacketUnderlay, id: u32) -> Queues {
+    let reopened = async {
+        loop {
+            if let Ok(queues) = underlay.open_session(id) {
+                return queues;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), reopened)
+        .await
+        .expect("the old session leaves the table")
+}
+
+/// Shuts the stream down and waits for the peer to be told.
+async fn closed_from_here(peer: &mut Peer, stream: &mut MieruStream) {
+    stream.shutdown().await.unwrap();
+    let told = async {
+        while !matches!(
+            peer.recv().await.meta,
+            Meta::Session {
+                kind: meta::CLOSE_REQUEST,
+                ..
+            }
+        ) {}
+    };
+    tokio::time::timeout(Duration::from_secs(5), told)
+        .await
+        .expect("the peer is told");
+}
+
+#[tokio::test]
+async fn a_local_close_frees_the_id_and_keeps_what_was_received() {
+    // With nothing left to send the close is immediate, else it waits its drain out.
+    for unsent in [false, true] {
+        let id = 40;
+        let (underlay, mut peer, mut stream, sent) = unread(id).await;
+        if unsent {
+            stream.write_all(b"never acknowledged").await.unwrap();
+        }
+        closed_from_here(&mut peer, &mut stream).await;
+
+        let queues = reopened(&underlay, id).await;
+        let mut next = MieruStream::new(
+            id,
+            underlay.clone(),
+            false,
+            queues,
+            meta::MAX_PDU,
+            vec![5, 1, 0, 1, 1, 2, 3, 4, 0, 80],
+        );
+        next.write_all(b"new").await.unwrap();
+        let mut got = Vec::new();
+        stream.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, vec![b'd'; sent], "unsent: {unsent}");
+        drop(stream);
+        while !matches!(
+            peer.recv().await.meta,
+            Meta::Session {
+                kind: meta::OPEN_REQUEST,
+                id: 40,
+                ..
+            }
+        ) {}
+        // The id routes to the new session, not to what is left of the old one.
+        let reply = peer.session(meta::OPEN_RESPONSE, id, 0, &REPLY);
+        peer.send(&reply).await;
+        let data = peer.data(meta::DATA_S2C, id, 1, 1, b"n");
+        peer.send(&data).await;
+        let mut one = [0; 1];
+        tokio::time::timeout(Duration::from_secs(5), next.read_exact(&mut one))
+            .await
+            .expect("the new session is routed")
+            .unwrap();
+        assert_eq!(one, *b"n");
+        underlay.close();
+    }
+}
+
+#[tokio::test]
+async fn closing_the_underlay_after_the_session_leaves_its_data_readable() {
+    for by_peer in [false, true] {
+        let id = 41;
+        let (underlay, mut peer, mut stream, sent) = unread(id).await;
+        if by_peer {
+            close_from_peer(&mut peer, id, sent).await;
+        } else {
+            closed_from_here(&mut peer, &mut stream).await;
+        }
+        drop(reopened(&underlay, id).await);
+
+        // What its idle expiry does once the table is empty.
+        underlay.close();
+        let mut got = Vec::new();
+        stream.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, vec![b'd'; sent], "closed by the peer: {by_peer}");
+    }
+}
+
+#[tokio::test]
+async fn a_write_after_the_peer_closed_fails_while_its_data_is_undelivered() {
+    let (underlay, mut stream, _) = closed_by_peer_unread(27).await;
+    let err = stream.write_all(b"late").await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    underlay.close();
+}
+
+#[tokio::test]
+async fn a_shutdown_after_the_peer_closed_succeeds_and_the_data_is_still_read() {
+    let (underlay, mut stream, sent) = closed_by_peer_unread(28).await;
+    stream.shutdown().await.unwrap();
+    let mut got = Vec::new();
+    stream.read_to_end(&mut got).await.unwrap();
+    assert_eq!(got, vec![b'd'; sent]);
+    underlay.close();
+}
+
+#[tokio::test]
+async fn a_shutdown_of_a_lost_session_succeeds_and_the_read_still_reports_the_loss() {
+    let pattern = plain_pattern();
+    let mut peer = Peer::new(&pattern).await;
+    let (underlay, sender, mut stream) = linked(&peer, pattern, 29).await;
+    stream.write_all(b"up").await.unwrap();
+    open(&mut peer, 29).await;
+    underlay.close();
+    sender.closed().await;
+
+    stream.shutdown().await.unwrap();
+    let err = stream.read_to_end(&mut Vec::new()).await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+}
+
 #[tokio::test]
 async fn data_for_an_unknown_session_is_answered_with_a_close() {
     let pattern = plain_pattern();
     let mut peer = Peer::new(&pattern).await;
     let (underlay, mut stream) = client(&peer, pattern, 25).await;
-    stream.set_head(vec![5, 1, 0, 1, 1, 2, 3, 4, 0, 80]);
     stream.write_all(b"hi").await.unwrap();
     peer.recv().await;
     let stray = peer.data(meta::DATA_S2C, 999, 5, 17, b"stray");
@@ -566,8 +1143,7 @@ async fn split_halves_move_data_both_ways_and_shutdown_leaves_the_read_half() {
     use concord_common::Stream;
     let pattern = plain_pattern();
     let mut peer = Peer::new(&pattern).await;
-    let (underlay, mut stream) = client(&peer, pattern, 26).await;
-    stream.set_head(vec![5, 1, 0, 1, 1, 2, 3, 4, 0, 80]);
+    let (underlay, stream) = client(&peer, pattern, 26).await;
     let (mut read, mut write) = Box::new(stream).into_split();
     let reader = tokio::spawn(async move {
         let mut got = Vec::new();
