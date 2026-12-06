@@ -12,7 +12,7 @@ use crate::TlsOptions;
 use crate::boring_backend::BoringConnector;
 use crate::fingerprints::{ClientFingerprint, GREASE};
 use crate::policy::CertPolicy;
-use crate::reality::{HelloParams, build_client_hello};
+use crate::reality::{HelloAlpn, HelloParams, build_client_hello};
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Parsed {
@@ -176,11 +176,10 @@ pub fn reality_hello(fp: ClientFingerprint, mlkem: bool) -> Vec<u8> {
     let spec = fp.spec().unwrap();
     let ek = vec![0x42u8; 1184];
     build_client_hello(
-        spec,
+        crate::fingerprints::Tls13Fingerprint::new(spec).unwrap(),
         &HelloParams {
-            jls: false,
             server_name: Some("example.com"),
-            alpn: None,
+            alpn: HelloAlpn::Standard(&[]),
             random: &[7u8; 32],
             x25519_public: &[9u8; 32],
             mlkem_encapsulation_key: mlkem.then_some(ek.as_slice()),

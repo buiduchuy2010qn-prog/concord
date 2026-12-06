@@ -2,18 +2,21 @@ use std::io;
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 
-use super::super::handshake::{
-    HS_CERTIFICATE, HS_CERTIFICATE_VERIFY, HS_ENCRYPTED_EXTENSIONS, HS_FINISHED, SCHEME_ED25519,
-    certificate_verify_message,
-};
-use super::super::hello::put_len16;
-use super::super::schedule::{
+use super::schedule::{
     HandshakeSecrets, Hash, RecordKey, Suite, application_secrets, finished_verify_data,
     handshake_secrets,
 };
-use super::super::wire::put_u24;
-use super::cert::RealityCert;
+use super::wire::{
+    HS_CERTIFICATE, HS_CERTIFICATE_VERIFY, HS_ENCRYPTED_EXTENSIONS, HS_FINISHED,
+    certificate_verify_message, put_len16, put_u24,
+};
 use crate::error::invalid_data;
+
+/// Signs the TLS 1.3 `CertificateVerify` payload with its wire `SignatureScheme`.
+pub(crate) trait ServerSigner {
+    fn scheme(&self) -> u16;
+    fn sign(&self, message: &[u8]) -> io::Result<Vec<u8>>;
+}
 
 /// Go's `sendServerParameters`, `sendServerCertificate`, `sendServerFinished`
 /// (`reality.go:286-294`) and `readClientFinished` (`reality.go:552`).
@@ -59,13 +62,17 @@ impl ServerFlight {
         RecordKey::new(self.suite, &self.secrets.client)
     }
 
+    pub(crate) fn handshake_secrets(&self) -> (&[u8], &[u8]) {
+        (&self.secrets.client, &self.secrets.server)
+    }
+
     /// EncryptedExtensions, Certificate, CertificateVerify and Finished, in the order they
     /// go out.
-    pub(crate) fn messages(
+    pub(crate) fn messages<S: ServerSigner>(
         mut self,
         extensions: &[u8],
         der: &[u8],
-        cert: &RealityCert,
+        signer: &S,
     ) -> io::Result<([Vec<u8>; 4], AwaitingFinished)> {
         let mut body = Vec::with_capacity(extensions.len() + 2);
         put_len16(&mut body, extensions.len())?;
@@ -79,10 +86,10 @@ impl ServerFlight {
         put_u24(&mut body, entries.len());
         body.extend_from_slice(&entries);
         let certificate = self.message(HS_CERTIFICATE, &body);
-        let signature = cert.sign(&certificate_verify_message(
+        let signature = signer.sign(&certificate_verify_message(
             &self.hash.digest(&self.transcript),
-        ));
-        let mut body = SCHEME_ED25519.to_be_bytes().to_vec();
+        ))?;
+        let mut body = signer.scheme().to_be_bytes().to_vec();
         put_len16(&mut body, signature.len())?;
         body.extend_from_slice(&signature);
         let verify = self.message(HS_CERTIFICATE_VERIFY, &body);
@@ -104,6 +111,24 @@ impl ServerFlight {
 }
 
 impl AwaitingFinished {
+    /// The key Go writes with once its Finished is out (`handshake_server_tls13.go:941-942`).
+    pub(crate) fn server_application_key(&self) -> io::Result<RecordKey> {
+        let secrets = self.application_secrets();
+        RecordKey::new(self.0.suite, &secrets.server)
+    }
+
+    /// 1-RTT traffic secrets derived immediately after the server's Finished (RFC 9001 §4.1.3).
+    pub(crate) fn application_secrets(&self) -> TrafficSecrets {
+        let ServerFlight {
+            hash,
+            secrets,
+            transcript,
+            ..
+        } = &self.0;
+        let (client, server) = application_secrets(*hash, &secrets.master, transcript);
+        TrafficSecrets { client, server }
+    }
+
     pub(crate) fn client_finished(self, message: &[u8]) -> io::Result<TrafficSecrets> {
         let ServerFlight {
             hash,
@@ -116,7 +141,7 @@ impl AwaitingFinished {
         put_u24(&mut wanted, expected.len());
         wanted.extend_from_slice(&expected);
         verify_slices_are_equal(&wanted, message)
-            .map_err(|_| invalid_data("REALITY: client Finished does not verify"))?;
+            .map_err(|_| invalid_data("TLS 1.3: client Finished does not verify"))?;
         let (client, server) = application_secrets(hash, &secrets.master, &transcript);
         Ok(TrafficSecrets { client, server })
     }

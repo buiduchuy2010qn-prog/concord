@@ -4,11 +4,121 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::DecodePaddingMode;
+use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
+use boring::error::ErrorStack;
+use boring::hpke::HpkeKey;
+use boring::ssl::SslEchKeys;
 use concord_common::sync::lock;
 use rustls::PeerIncompatible;
 use rustls::internal::msgs::codec::Codec;
 
 use crate::TlsError;
+use crate::tls13::wire::EXT_ECH;
+
+const KEM_X25519_HKDF_SHA256: u16 = 0x0020;
+const ECH_CONFIG_HEADER_LEN: usize = 7;
+const GO_PEM_BASE64: GeneralPurpose = GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    GeneralPurposeConfig::new()
+        .with_decode_allow_trailing_bits(true)
+        .with_decode_padding_mode(DecodePaddingMode::RequireCanonical),
+);
+
+#[derive(Debug, thiserror::Error)]
+pub enum EchKeyError {
+    #[error("invalid ECH keys pem")]
+    InvalidPem,
+    #[error("parse ECH keys: {0}")]
+    Malformed(&'static str),
+    #[error(
+        "unsupported ECH HPKE KEM 0x{0:04x}: only DHKEM(X25519, HKDF-SHA256) (0x0020) is supported"
+    )]
+    UnsupportedKem(u16),
+    #[error("boringssl ech key: {0}")]
+    Boring(#[from] ErrorStack),
+}
+
+pub(crate) struct RawEchKey {
+    pub(crate) private_key: Vec<u8>,
+    pub(crate) config: Vec<u8>,
+    pub(crate) kem_id: u16,
+}
+
+fn read_u16_prefixed<'a>(input: &mut &'a [u8], err: &'static str) -> Result<&'a [u8], EchKeyError> {
+    let (head, rest) = input
+        .split_first_chunk::<2>()
+        .ok_or(EchKeyError::Malformed(err))?;
+    let len = usize::from(u16::from_be_bytes(*head));
+    let (body, tail) = rest
+        .split_at_checked(len)
+        .ok_or(EchKeyError::Malformed(err))?;
+    *input = tail;
+    Ok(body)
+}
+
+fn parse_config_kem(config: &[u8]) -> Result<u16, EchKeyError> {
+    let Some((header, _)) = config.split_first_chunk::<ECH_CONFIG_HEADER_LEN>() else {
+        return Err(EchKeyError::Malformed("error parsing config"));
+    };
+    let [v0, v1, l0, l1, _, k0, k1] = *header;
+    let version = u16::from_be_bytes([v0, v1]);
+    let body_len = usize::from(u16::from_be_bytes([l0, l1]));
+    if version != EXT_ECH || body_len + 4 != config.len() {
+        return Err(EchKeyError::Malformed("error parsing config"));
+    }
+    Ok(u16::from_be_bytes([k0, k1]))
+}
+
+/// The `ECH KEYS` block, which must be the first block and the last thing in `pem_bytes`.
+/// No ECH key generator writes the headers Go's `pem.Decode` also takes.
+fn decode_pem(pem_bytes: &[u8]) -> Option<Vec<u8>> {
+    let text = String::from_utf8_lossy(pem_bytes);
+    let (_, block) = text.split_once("-----BEGIN ")?;
+    let (body, tail) = block
+        .strip_prefix("ECH KEYS-----")?
+        .split_once("-----END ECH KEYS-----")?;
+    if !matches!(tail.trim_start_matches([' ', '\t', '\r']), "" | "\n") {
+        return None;
+    }
+    let body: String = body.split_ascii_whitespace().collect();
+    GO_PEM_BASE64.decode(body).ok()
+}
+
+pub(crate) fn parse_ech_keys_pem(pem_bytes: &[u8]) -> Result<Vec<RawEchKey>, EchKeyError> {
+    let raw = decode_pem(pem_bytes).ok_or(EchKeyError::InvalidPem)?;
+    let mut cursor = raw.as_slice();
+    let mut keys = Vec::new();
+    while !cursor.is_empty() {
+        let private_key = read_u16_prefixed(&mut cursor, "error parsing private key")?;
+        let config = read_u16_prefixed(&mut cursor, "error parsing config")?;
+        let kem_id = parse_config_kem(config)?;
+        keys.push(RawEchKey {
+            private_key: private_key.to_vec(),
+            config: config.to_vec(),
+            kem_id,
+        });
+    }
+    if keys.is_empty() {
+        return Err(EchKeyError::Malformed("empty ECH keys"));
+    }
+    Ok(keys)
+}
+
+pub(crate) fn build_ssl_ech_keys(pem_bytes: &[u8]) -> Result<SslEchKeys, EchKeyError> {
+    let entries = parse_ech_keys_pem(pem_bytes)?;
+    let mut builder = SslEchKeys::builder()?;
+    for entry in entries {
+        if entry.kem_id != KEM_X25519_HKDF_SHA256 {
+            return Err(EchKeyError::UnsupportedKem(entry.kem_id));
+        }
+        // vendor/boring 5.4.0 names its EVP_hpke_x25519_hkdf_sha256 wrapper `dhkem_p256_sha256`.
+        let key = HpkeKey::dhkem_p256_sha256(&entry.private_key)?;
+        builder.add_key(true, &entry.config, key)?;
+    }
+    Ok(builder.build())
+}
 
 /// Where the `ECHConfigList` of a server comes from when the node does not carry one.
 #[async_trait]

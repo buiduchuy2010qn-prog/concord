@@ -17,6 +17,7 @@ mod record;
 mod record_io;
 mod rustls_backend;
 pub mod server;
+mod tls13;
 mod trust;
 
 #[cfg(test)]
@@ -25,6 +26,8 @@ mod tests;
 use std::io;
 use std::sync::Arc;
 
+pub use ciphers::aes_gcm_hardware;
+pub use client_auth::{has_certificate_pem, has_private_key_pem};
 pub use conn::TlsConn;
 pub use connector::{Backend, DecoyHandshake, TlsConnector};
 pub use ech::EchLookup;
@@ -33,9 +36,10 @@ pub use fingerprints::{ClientFingerprint, FingerprintSpec};
 pub use jls::JlsAuth;
 pub use options::{REALITY_SHORT_ID_LEN, RealityOptions, TlsOptions};
 pub use policy::CertPolicy;
-pub use reality::{RealityStream, SessionIdSealer};
+pub use reality::SessionIdSealer;
 pub use record::{TlsRead, TlsWrite};
 pub use record_io::RecordIo;
+pub use tls13::stream::Tls13Stream;
 pub use trust::{SystemRoots, TrustStore, parse_certificates};
 
 pub use rustls::ClientConfig;

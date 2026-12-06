@@ -10,8 +10,12 @@ use aws_lc_rs::rand::fill;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::fingerprints::{GROUP_X25519, GROUP_X25519_MLKEM768};
-use crate::reality::server::{ClientHello, RealityAuth, RealityCert, ServerFlight, server_share};
+use crate::reality::server::testing::reality_cert;
+use crate::reality::server::{ClientHello, RealityAuth, RealityCert, mirror_client_hello};
 use crate::reality::{CT_APPLICATION_DATA, CT_HANDSHAKE, RecordKey, Suite, put_u24};
+
+use crate::tls13::flight::ServerFlight;
+use crate::tls13::share::server_share;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
@@ -67,13 +71,6 @@ impl MockReality {
     }
 }
 
-fn reality_cert() -> RealityCert {
-    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
-    let params = rcgen::CertificateParams::new(vec!["reality.test".into()]).unwrap();
-    let der = params.self_signed(&key).unwrap().der().to_vec();
-    RealityCert::new(der, &key.serialize_der()).unwrap()
-}
-
 async fn read_record<S: AsyncRead + Unpin>(io: &mut S) -> io::Result<([u8; 5], Vec<u8>)> {
     let mut header = [0u8; 5];
     io.read_exact(&mut header).await?;
@@ -102,8 +99,11 @@ fn bad(text: &str) -> io::Error {
 
 impl MockReality {
     pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(&self, mut io: S) -> io::Result<()> {
-        let (_, hello) = read_record(&mut io).await?;
-        let parsed = ClientHello::parse(&hello)?;
+        let hello = mirror_client_hello(&mut io, &mut tokio::io::sink())
+            .await?
+            .ok_or_else(|| bad("not a ClientHello"))?
+            .message;
+        let parsed = ClientHello::parse(&hello).ok_or_else(|| bad("unparsable ClientHello"))?;
 
         if self.fault == Fault::Garbage {
             io.write_all(&[0x99; 600]).await?;
@@ -117,16 +117,22 @@ impl MockReality {
 
         let auth_key = if self.jls {
             use aes_gcm::aead::{Aead, KeyInit, array::typenum::U32};
-            use sha2::{Digest, Sha256};
+            use aws_lc_rs::digest::{SHA256, digest};
             let mut zeroed = hello.clone();
             zeroed[6..38].fill(0);
-            let key = Sha256::digest([b"secret".as_slice(), &zeroed].concat());
-            let nonce = Sha256::digest([b"name".as_slice(), &zeroed].concat());
-            let cipher = aes_gcm::AesGcm::<aes_gcm::aes::Aes256, U32>::new(&key);
-            if cipher.decrypt(&nonce, &hello[6..38]).is_err() {
+            let key: [u8; 32] = digest(&SHA256, &[b"secret".as_slice(), &zeroed].concat())
+                .as_ref()
+                .try_into()
+                .unwrap();
+            let nonce: [u8; 32] = digest(&SHA256, &[b"name".as_slice(), &zeroed].concat())
+                .as_ref()
+                .try_into()
+                .unwrap();
+            let cipher = aes_gcm::AesGcm::<aes_gcm::aes::Aes256, U32>::new(&key.into());
+            if cipher.decrypt(&nonce.into(), &hello[6..38]).is_err() {
                 return Err(bad("jls client random does not authenticate"));
             }
-            vec![0; 32]
+            [0; 32]
         } else {
             let auth = RealityAuth::new(
                 &self.private_key,
@@ -142,7 +148,6 @@ impl MockReality {
             };
             auth.authenticate(&parsed, unix_now)
                 .ok_or_else(|| bad("unknown client"))?
-                .auth_key
         };
 
         let group = if self.hybrid && parsed.share(GROUP_X25519_MLKEM768).is_some() {
@@ -150,7 +155,7 @@ impl MockReality {
         } else {
             GROUP_X25519
         };
-        let (share, shared) = server_share(group, &parsed)?;
+        let (share, shared) = server_share(group, parsed.share(group).unwrap())?;
 
         let mut random = [0u8; 32];
         fill(&mut random).unwrap();
@@ -186,12 +191,18 @@ impl MockReality {
         let mut server_hello = message(2, &sh);
         if self.jls && self.fault != Fault::HelloRetry {
             use aes_gcm::aead::{Aead, KeyInit, array::typenum::U32};
-            use sha2::{Digest, Sha256};
+            use aws_lc_rs::digest::{SHA256, digest};
             server_hello[6..38].fill(0);
-            let key = Sha256::digest([b"secret".as_slice(), &server_hello].concat());
-            let nonce = Sha256::digest([b"name".as_slice(), &server_hello].concat());
-            let cipher = aes_gcm::AesGcm::<aes_gcm::aes::Aes256, U32>::new(&key);
-            let random = cipher.encrypt(&nonce, [7; 16].as_slice()).unwrap();
+            let key: [u8; 32] = digest(&SHA256, &[b"secret".as_slice(), &server_hello].concat())
+                .as_ref()
+                .try_into()
+                .unwrap();
+            let nonce: [u8; 32] = digest(&SHA256, &[b"name".as_slice(), &server_hello].concat())
+                .as_ref()
+                .try_into()
+                .unwrap();
+            let cipher = aes_gcm::AesGcm::<aes_gcm::aes::Aes256, U32>::new(&key.into());
+            let random = cipher.encrypt(&nonce.into(), [7; 16].as_slice()).unwrap();
             server_hello[6..38].copy_from_slice(&random);
         }
         for chunk in server_hello.chunks(if self.fragmented {

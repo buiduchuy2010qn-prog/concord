@@ -1,26 +1,15 @@
+pub(crate) mod auth;
 mod cert;
-mod handshake;
-mod hello;
-pub(crate) mod schedule;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        unused_imports,
-        reason = "the REALITY listener takes it in a later commit"
-    )
-)]
+pub(crate) mod handshake;
+pub(crate) mod hello;
 pub(crate) mod server;
 mod spider;
-mod stream;
-mod wire;
 
-pub(crate) use handshake::RealityClient;
+#[cfg(test)]
+pub(crate) use crate::tls13::schedule::{CT_APPLICATION_DATA, CT_HANDSHAKE, RecordKey, Suite};
+#[cfg(test)]
+pub(crate) use crate::tls13::wire::put_u24;
 pub use handshake::SessionIdSealer;
+pub(crate) use handshake::{DecoyClient, HybridShare, RealityClient};
 #[cfg(test)]
-pub(crate) use hello::{HelloParams, build_client_hello};
-#[cfg(test)]
-pub(crate) use schedule::{CT_APPLICATION_DATA, CT_HANDSHAKE, RecordKey, Suite};
-pub use stream::RealityStream;
-#[cfg(test)]
-pub(crate) use wire::put_u24;
+pub(crate) use hello::{HelloAlpn, HelloParams, build_client_hello};

@@ -12,6 +12,9 @@ pub(crate) const TLS_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
 pub(crate) const TAG_LEN: usize = 16;
 pub(crate) const RECORD_OVERHEAD: usize = 5 + 1 + TAG_LEN;
 
+/// RFC 8446 §5.1; Go's `maxPlaintext` (`common.go:65`).
+pub(crate) const MAX_PLAINTEXT: usize = 16384;
+pub(crate) const CT_CHANGE_CIPHER_SPEC: u8 = 20;
 pub(crate) const CT_ALERT: u8 = 21;
 pub(crate) const CT_HANDSHAKE: u8 = 22;
 pub(crate) const CT_APPLICATION_DATA: u8 = 23;
@@ -54,7 +57,7 @@ impl Hash {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Suite {
+pub enum Suite {
     Aes128Gcm,
     Aes256Gcm,
     ChaCha20Poly1305,
@@ -70,6 +73,14 @@ impl Suite {
         }
     }
 
+    pub(crate) fn id(self) -> u16 {
+        match self {
+            Suite::Aes128Gcm => TLS_AES_128_GCM_SHA256,
+            Suite::Aes256Gcm => TLS_AES_256_GCM_SHA384,
+            Suite::ChaCha20Poly1305 => TLS_CHACHA20_POLY1305_SHA256,
+        }
+    }
+
     pub(crate) fn hash(self) -> Hash {
         match self {
             Suite::Aes256Gcm => Hash::Sha384,
@@ -77,7 +88,7 @@ impl Suite {
         }
     }
 
-    pub(crate) fn key_len(self) -> usize {
+    pub fn key_len(self) -> usize {
         match self {
             Suite::Aes128Gcm => 16,
             _ => 32,
@@ -109,12 +120,15 @@ pub(crate) fn prk_from_secret(hash: Hash, secret: &[u8]) -> hkdf::Prk {
     hkdf::Prk::new_less_safe(hash.hkdf(), secret)
 }
 
+pub(crate) fn expand_into(prk: &hkdf::Prk, info: &[u8], out: &mut [u8]) {
+    if let Ok(okm) = prk.expand(&[info], Len(out.len())) {
+        let _ = okm.fill(out);
+    }
+}
+
 pub(crate) fn expand(prk: &hkdf::Prk, info: &[u8], len: usize) -> Vec<u8> {
     let mut out = vec![0u8; len];
-    let info = [info];
-    if let Ok(okm) = prk.expand(&info, Len(len)) {
-        let _ = okm.fill(&mut out);
-    }
+    expand_into(prk, info, &mut out);
     out
 }
 
@@ -203,6 +217,10 @@ impl RecordKey {
         })
     }
 
+    pub(crate) fn next_sequence(&self) -> u64 {
+        self.seq
+    }
+
     fn next_nonce(&mut self) -> Nonce {
         let mut nonce = self.iv;
         for (dst, src) in nonce.iter_mut().skip(4).zip(self.seq.to_be_bytes()) {
@@ -218,13 +236,39 @@ impl RecordKey {
         inner_type: u8,
         plaintext: &[u8],
     ) -> Result<(), std::io::Error> {
-        let record_len = plaintext.len() + 1 + TAG_LEN;
+        self.seal_padded_into(out, inner_type, plaintext, 0)
+    }
+
+    /// A record `wire_len` long, zeros after the inner type as `conn.go:540-578` pads one.
+    pub(crate) fn seal_to(
+        &mut self,
+        inner_type: u8,
+        plaintext: &[u8],
+        wire_len: usize,
+    ) -> Result<Vec<u8>, std::io::Error> {
+        let padding = wire_len
+            .checked_sub(RECORD_OVERHEAD + plaintext.len())
+            .ok_or_else(|| invalid_data("REALITY: record longer than dest's"))?;
+        let mut out = Vec::with_capacity(wire_len);
+        self.seal_padded_into(&mut out, inner_type, plaintext, padding)?;
+        Ok(out)
+    }
+
+    fn seal_padded_into(
+        &mut self,
+        out: &mut Vec<u8>,
+        inner_type: u8,
+        plaintext: &[u8],
+        padding: usize,
+    ) -> Result<(), std::io::Error> {
+        let record_len = plaintext.len() + 1 + padding + TAG_LEN;
         let len16 = u16::try_from(record_len).map_err(|_| invalid_data("record too large"))?;
         let start = out.len();
         out.extend_from_slice(&[CT_APPLICATION_DATA, 3, 3]);
         out.extend_from_slice(&len16.to_be_bytes());
         out.extend_from_slice(plaintext);
         out.push(inner_type);
+        out.resize(out.len() + padding, 0);
         let [hi, lo] = len16.to_be_bytes();
         let aad: [u8; 5] = [CT_APPLICATION_DATA, 3, 3, hi, lo];
         let nonce = self.next_nonce();
@@ -259,20 +303,23 @@ impl RecordKey {
         if payload.len() < TAG_LEN + 1 {
             return Err(invalid_data("tls ciphertext too short"));
         }
+        self.open_padded(header, payload)?
+            .ok_or_else(|| invalid_data("tls inner plaintext missing type"))
+    }
+
+    /// As [`Self::open_in_place`], with `None` for a plaintext that is all padding.
+    pub(crate) fn open_padded(
+        &mut self,
+        header: &[u8; 5],
+        payload: &mut [u8],
+    ) -> Result<Option<(u8, usize)>, std::io::Error> {
         let nonce = self.next_nonce();
         let plain = self
             .key
             .open_in_place(nonce, Aad::from(header), payload)
             .map_err(|_| invalid_data("tls record decrypt"))?;
-        let pos = plain
-            .iter()
-            .rposition(|byte| *byte != 0)
-            .ok_or_else(|| invalid_data("tls inner plaintext missing type"))?;
-        let kind = plain
-            .get(pos)
-            .copied()
-            .ok_or_else(|| invalid_data("tls inner plaintext missing type"))?;
-        Ok((kind, pos))
+        let pos = plain.iter().rposition(|byte| *byte != 0);
+        Ok(pos.and_then(|pos| Some((*plain.get(pos)?, pos))))
     }
 }
 
@@ -342,5 +389,42 @@ mod tests {
         let mut body = wire[5..].to_vec();
         body[0] ^= 1;
         assert!(opener.open_in_place(&header, &mut body).is_err());
+    }
+
+    #[test]
+    fn a_padded_record_is_as_long_as_asked_and_opens_to_its_type() {
+        let secret = [7u8; 32];
+        let mut sealer = RecordKey::new(Suite::Aes128Gcm, &secret).unwrap();
+        let mut opener = RecordKey::new(Suite::Aes128Gcm, &secret).unwrap();
+        let record = sealer.seal_to(CT_HANDSHAKE, b"hello", 300).unwrap();
+        assert_eq!(record.len(), 300);
+        assert_eq!(record.get(3..5), Some(&[1, 39][..]));
+        let header: [u8; 5] = record[..5].try_into().unwrap();
+        let mut body = record[5..].to_vec();
+        let (kind, len) = opener.open_in_place(&header, &mut body).unwrap();
+        assert_eq!((kind, &body[..len]), (CT_HANDSHAKE, &b"hello"[..]));
+        assert_eq!(
+            sealer.seal_to(CT_HANDSHAKE, b"hello", 27).unwrap().len(),
+            27
+        );
+        assert!(sealer.seal_to(CT_HANDSHAKE, b"hello", 26).is_err());
+    }
+
+    #[test]
+    fn expand_into_matches_expand_and_leaves_buffer_untouched_past_the_hkdf_limit() {
+        let prk = extract(Hash::Sha256, b"salt", b"secret");
+        let mut stack_out = [0u8; 32];
+        expand_into(&prk, b"REALITY", &mut stack_out);
+        assert_eq!(
+            stack_out.as_slice(),
+            expand(&prk, b"REALITY", 32).as_slice()
+        );
+
+        // RFC 5869 §2.3 caps HKDF-SHA256 output at 255 * 32 = 8160 bytes;
+        // requesting 8161 bytes triggers an actual AWS-LC expand failure, and
+        // expand_into must keep the baseline behavior of leaving `out` intact.
+        let mut oversized = vec![0xa5u8; 255 * 32 + 1];
+        expand_into(&prk, b"REALITY", &mut oversized);
+        assert!(oversized.iter().all(|&b| b == 0xa5));
     }
 }

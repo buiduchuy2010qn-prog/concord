@@ -56,7 +56,7 @@ pub struct TlsOptions {
     pub name_cert_verify: Option<String>,
     /// SHA-256 certificate pin, hex with optional colons.
     pub fingerprint: Option<String>,
-    /// Client certificate and key: PEM text or file paths.
+    /// Client certificate and key: inline PEM text.
     pub certificate: Option<String>,
     pub private_key: Option<String>,
     pub client_fingerprint: Option<ClientFingerprint>,
@@ -67,7 +67,7 @@ pub struct TlsOptions {
     /// Asked at each handshake when `ech_config_list` is `None`.
     pub ech_lookup: Option<Arc<dyn EchLookup>>,
     /// Where a failed REALITY handshake browses the cover site.
-    pub tasks: concord_common::Tasks,
+    pub tasks: Option<concord_common::Tasks>,
 }
 
 #[cfg(test)]
