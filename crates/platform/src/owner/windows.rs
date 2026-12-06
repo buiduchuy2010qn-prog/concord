@@ -17,29 +17,40 @@ const SYSTEM_IDLE_PID: u32 = 0;
 const SYSTEM_PID: u32 = 4;
 const MAX_LONG_PATH: usize = 32_768;
 
+/// # Safety
+/// `out` must either be null (for a size probe) or point to a writable buffer of at least `*size` bytes.
+unsafe fn call_table(
+    network: Network,
+    family: u32,
+    out: *mut core::ffi::c_void,
+    size: &mut u32,
+) -> u32 {
+    // SAFETY: caller upholds the `out`/`*size` contract required by `GetExtended{Tcp,Udp}Table`.
+    unsafe {
+        match network {
+            Network::Tcp => {
+                GetExtendedTcpTable(out, size, 0, family, TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
+            }
+            Network::Udp => GetExtendedUdpTable(out, size, 0, family, UDP_TABLE_OWNER_PID, 0),
+        }
+    }
+}
+
 fn read_table(network: Network, v6: bool) -> Option<Vec<u8>> {
     let family = u32::from(if v6 { AF_INET6 } else { AF_INET });
-    let mut size = 8u32;
-    for _ in 0..8 {
-        let mut buf = vec![0u8; size as usize];
-        // SAFETY: `buf` is writable for `size` bytes, which the call enlarges on failure.
-        let rc = unsafe {
-            let out = buf.as_mut_ptr().cast();
-            match network {
-                Network::Tcp => GetExtendedTcpTable(
-                    out,
-                    &mut size,
-                    0,
-                    family,
-                    TCP_TABLE_OWNER_PID_CONNECTIONS,
-                    0,
-                ),
-                Network::Udp => {
-                    GetExtendedUdpTable(out, &mut size, 0, family, UDP_TABLE_OWNER_PID, 0)
-                }
-            }
-        };
-        match rc {
+    let mut size = 0u32;
+    // SAFETY: null `out` probes only the required byte length.
+    if unsafe { call_table(network, family, std::ptr::null_mut(), &mut size) }
+        != ERROR_INSUFFICIENT_BUFFER
+    {
+        return None;
+    }
+    let mut prev = 0u32;
+    while let Some(next) = super::next_table_size(prev, size) {
+        prev = next;
+        let mut buf = vec![0u8; next as usize];
+        // SAFETY: `buf` has length `next == size` and is writable for `*size` bytes.
+        match unsafe { call_table(network, family, buf.as_mut_ptr().cast(), &mut size) } {
             NO_ERROR => return Some(buf),
             ERROR_INSUFFICIENT_BUFFER => continue,
             _ => return None,

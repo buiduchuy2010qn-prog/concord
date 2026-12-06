@@ -16,6 +16,8 @@ const NLMSG_DONE: u16 = 3;
 const NLM_F_REQUEST_DUMP: u16 = 0x1 | 0x300;
 const HEADER: usize = 16;
 const DIAG_MSG: usize = 72;
+const DIAG_TIMEOUT: Duration = Duration::from_millis(100);
+const DIAG_BUF: usize = 64 * 1024;
 
 fn request(family: u8, protocol: u8, port: u16) -> Vec<u8> {
     let mut message = Vec::with_capacity(HEADER + 56);
@@ -53,18 +55,24 @@ fn parse_diag(data: &[u8]) -> Option<Diag> {
     })
 }
 
-fn dump(protocol: u8, family: u8, port: u16) -> Option<Vec<Diag>> {
+fn open_diag_socket() -> Option<Socket> {
     let socket = Socket::new(
         Domain::from(libc::AF_NETLINK),
         Type::RAW,
         Some(Protocol::from(NETLINK_SOCK_DIAG)),
     )
     .ok()?;
-    socket.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    socket.set_write_timeout(Some(DIAG_TIMEOUT)).ok()?;
+    socket.set_read_timeout(Some(DIAG_TIMEOUT)).ok()?;
+    Some(socket)
+}
+
+fn dump(protocol: u8, family: u8, port: u16) -> Option<Vec<Diag>> {
+    let socket = open_diag_socket()?;
     (&socket).write_all(&request(family, protocol, port)).ok()?;
 
     let mut found = Vec::new();
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; DIAG_BUF];
     loop {
         let read = (&socket).read(&mut buf).ok()?;
         let mut rest = buf.get(..read)?;
@@ -151,7 +159,15 @@ fn socket_holder(inode: u64, uid: u32) -> Option<String> {
 }
 
 pub fn find(network: Network, src: SocketAddr) -> Option<ProcessInfo> {
-    let (uid, inode) = match sock_diag(network, src) {
+    find_with(network, src, sock_diag)
+}
+
+fn find_with(
+    network: Network,
+    src: SocketAddr,
+    diag: impl FnOnce(Network, SocketAddr) -> Option<Diag>,
+) -> Option<ProcessInfo> {
+    let (uid, inode) = match diag(network, src) {
         Some(diag) => (diag.uid, u64::from(diag.inode)),
         None => {
             let entry = procnet::lookup(network, src, Match::Exact)?;
@@ -246,5 +262,24 @@ mod tests {
     #[test]
     fn an_unresolvable_holder_leaves_no_owner() {
         assert_eq!(socket_holder(u64::MAX, u32::MAX), None);
+    }
+
+    #[test]
+    fn diag_socket_sets_read_and_write_timeouts() {
+        let socket = open_diag_socket().unwrap();
+        assert_eq!(socket.read_timeout().unwrap(), Some(DIAG_TIMEOUT));
+        assert_eq!(socket.write_timeout().unwrap(), Some(DIAG_TIMEOUT));
+    }
+
+    #[test]
+    fn procnet_fallback_resolves_owner_when_sock_diag_returns_none() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let info = find_with(Network::Tcp, listener.local_addr().unwrap(), |_, _| None).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(Path::new(&info.path).file_name(), exe.file_name());
+        assert_eq!(
+            info.uid,
+            Some(std::fs::metadata("/proc/self").unwrap().uid())
+        );
     }
 }

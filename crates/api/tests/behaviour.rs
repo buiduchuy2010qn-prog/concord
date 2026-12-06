@@ -293,6 +293,102 @@ async fn options_take_effect_before_the_profile_is_read() {
     rig.finish().await;
 }
 
+#[tokio::test]
+async fn padded_host_defaults_share_one_history_and_live_updates_wait_for_apply_to_rebind_groups() {
+    let rig = Rig::new().await;
+    let first = "http://127.0.0.1:1/first";
+    let second = "http://127.0.0.1:1/second";
+    rig.write_config("proxies: [{name: n, type: direct}]\nproxy-groups: [{name: G, type: url-test, proxies: [n]}]\n");
+    rig.apply_with(ConfigApplyParams {
+        options: Options {
+            test_url: format!("  {first}\t"),
+            ..Options::default()
+        },
+        ..ConfigApplyParams::default()
+    })
+    .await
+    .unwrap();
+
+    let delay = |url: Option<&str>| {
+        rig.control.delay_test(DelayTestParams {
+            proxy: "DIRECT".into(),
+            url: url.map(str::to_string),
+            timeout: Some(1000),
+            expected: None,
+        })
+    };
+    let patch = |test_url: String| {
+        rig.control.config_patch(ConfigPatchParams {
+            options: Some(Options {
+                test_url,
+                ..Options::default()
+            }),
+            ..ConfigPatchParams::default()
+        })
+    };
+    let group_url = || async {
+        rig.groups()
+            .await
+            .groups
+            .into_iter()
+            .find(|group| group.name == "G")
+            .unwrap()
+            .test_url
+    };
+    assert_eq!(group_url().await, first);
+    assert_eq!(delay(None).await.unwrap().url, first);
+    for blank in ["", " \t"] {
+        patch(blank.into()).await.unwrap();
+        for url in [None, Some(blank)] {
+            assert_eq!(delay(url).await.unwrap().url, first);
+        }
+    }
+    let states = rig
+        .control
+        .proxy_states(ProxyStatesParams {
+            names: Some(vec!["DIRECT".into()]),
+        })
+        .await
+        .unwrap();
+    let history = &states.proxies[0].extra;
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].url, first);
+    assert_eq!(history[0].history.len(), 5);
+
+    patch(format!(" {second} ")).await.unwrap();
+    assert_eq!(delay(None).await.unwrap().url, second);
+    assert_eq!(group_url().await, first);
+    rig.apply().await.unwrap();
+    assert_eq!(group_url().await, second);
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn a_new_apply_cancels_the_old_check_and_starts_the_new_plan() {
+    let rig = Rig::new().await;
+    let old = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let new = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let profile = |address| {
+        format!(
+            "proxies: [{{name: n, type: direct}}]\nproxy-groups: [{{name: G, type: url-test, proxies: [n], url: 'http://{address}/', timeout: 60000}}]\n"
+        )
+    };
+    rig.write_config(&profile(old.local_addr().unwrap()));
+    rig.apply().await.unwrap();
+    let (mut stale, _) = timeout(PATIENCE, old.accept()).await.unwrap().unwrap();
+
+    rig.write_config(&profile(new.local_addr().unwrap()));
+    rig.apply().await.unwrap();
+    let (current, _) = timeout(PATIENCE, new.accept()).await.unwrap().unwrap();
+    let mut request = Vec::new();
+    timeout(PATIENCE, stale.read_to_end(&mut request))
+        .await
+        .expect("the previous apply's check is still running")
+        .unwrap();
+    drop(current);
+    rig.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_apply_with_a_profile_and_a_json_overlay_leaves_a_config_that_loads_alone() {
     let rig = Rig::new().await;
@@ -1034,12 +1130,51 @@ async fn an_apply_hands_the_host_settings_to_a_core_nobody_patched() {
             .starts_with("HTTP/1.1 200")
     );
 
+    let refused = rig
+        .apply_with(ConfigApplyParams {
+            overlay: Some(serde_json::from_str("{}").unwrap()),
+            host: Some(HostSettings {
+                external_controller: Some(format!("127.0.0.1:{}", port_to_bind_later())),
+                host_credential: Some("host:guess".into()),
+                ..HostSettings::default()
+            }),
+            ..ConfigApplyParams::default()
+        })
+        .await;
+    assert!(refused.is_err(), "an overlay needs its profile");
+    let profile = rig.home.join("profile.yaml");
+    std::fs::write(
+        &profile,
+        format!("mixed-port: {mixed}\nrules:\n  - MATCH,DIRECT\n"),
+    )
+    .unwrap();
+    let fell_back = rig
+        .apply_with(ConfigApplyParams {
+            profile: Some(ProfileRef {
+                path: profile.to_str().unwrap().to_string(),
+            }),
+            overlay: Some(serde_json::from_str(r#"{"rules": "not a list"}"#).unwrap()),
+            host: Some(HostSettings {
+                external_controller: Some(format!("127.0.0.1:{}", port_to_bind_later())),
+                secret: Some("guessed".into()),
+                host_credential: Some("host:guess".into()),
+                ..HostSettings::default()
+            }),
+            ..ConfigApplyParams::default()
+        })
+        .await;
+    assert!(
+        fell_back.is_err(),
+        "the overlay cannot merge into the profile"
+    );
+
     rig.apply().await.unwrap();
     assert_eq!(
         rig.control.external_controller().borrow().address,
         controller,
         "an apply without host settings keeps them"
     );
+    assert_eq!(rig.control.external_controller().borrow().secret, "s3cret");
     assert!(
         connect_as(mixed, target, own)
             .await
@@ -2059,11 +2194,13 @@ async fn a_connection_names_the_dns_queries_that_gave_out_its_address() {
         let mut named = delta.opened[0].dns_queries.clone();
         named.sort_unstable();
         see_queries(&mut queries.events, &mut seen, &named).await;
-        let ids: Vec<u64> = seen
+        let mut ids: Vec<u64> = seen
             .iter()
             .filter(|entry| entry.domain == asked)
             .map(|entry| entry.id)
             .collect();
+        // Concurrent queries can be published out of id order.
+        ids.sort_unstable();
         assert!(ids.iter().all(|id| *id > 0), "{seen:?}");
         assert_eq!(named, ids, "{target}: {seen:?}");
         held.push(stream);
@@ -2857,5 +2994,120 @@ rules:
         unknown.message.contains("no module named nope"),
         "{unknown:?}"
     );
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn a_shutdown_whose_caller_goes_away_still_tears_down_before_core_init() {
+    let rig = Rig::new().await;
+    let port = free_port();
+    rig.write_config(&format!(
+        "mixed-port: {port}\nbind-address: 127.0.0.1\nrules:\n  - MATCH,DIRECT\n"
+    ));
+    rig.apply().await.unwrap();
+    rig.control.engine_start(Empty::default()).await.unwrap();
+    assert!(
+        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err(),
+        "mixed-port listener must be bound after engine_start"
+    );
+
+    // Poll shutdown once on the current-thread runtime so it seals the arbiter and hands the
+    // teardown to its own task, then drop the caller.
+    let mut shutdown = Box::pin(rig.engine.shutdown());
+    let first_poll = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(shutdown.as_mut(), cx))
+    })
+    .await;
+    assert!(
+        first_poll.is_pending(),
+        "shutdown must suspend while stopping the active mixed-port listener"
+    );
+    drop(shutdown);
+
+    rig.control
+        .core_init(CoreInitParams {
+            home: rig.home.to_str().unwrap().to_string(),
+            sdk_int: None,
+        })
+        .await
+        .expect("core.init waits for the teardown the dropped shutdown left running");
+    let rebound = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        .expect("the teardown released the mixed-port listener");
+    drop(rebound);
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn a_start_whose_request_goes_away_still_reaches_the_state_stream() {
+    let rig = Rig::new().await;
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    rig.write_config(&format!(
+        "mixed-port: {}\nbind-address: 127.0.0.1\nrules:\n  - MATCH,DIRECT\n",
+        taken.local_addr().unwrap().port()
+    ));
+    rig.apply().await.unwrap();
+    let mut watch = rig
+        .control
+        .engine_state(EngineStateParams::default())
+        .await
+        .unwrap();
+    assert_eq!(watch.snapshot.unwrap().state, EngineState::Configured);
+
+    let mut start = Box::pin(rig.control.engine_start(Empty::default()));
+    let first_poll = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(start.as_mut(), cx))
+    })
+    .await;
+    assert!(
+        first_poll.is_pending(),
+        "the start waits for the task it handed the work to"
+    );
+    drop(start);
+    let status = next(&mut watch.events).await;
+    assert_eq!(status.state, EngineState::Running);
+    assert!(
+        !status.faults.is_empty(),
+        "the start's listener fault reached the stream: {status:?}"
+    );
+    drop(taken);
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn a_shutdown_whose_request_goes_away_leaves_the_next_lifetime_unconfigured() {
+    let rig = Rig::new().await;
+    rig.write_config("rules:\n  - MATCH,DIRECT\n");
+    rig.apply().await.unwrap();
+    let mut watch = rig
+        .control
+        .engine_state(EngineStateParams::default())
+        .await
+        .unwrap();
+    assert_eq!(watch.snapshot.unwrap().state, EngineState::Configured);
+
+    let mut shutdown = Box::pin(rig.control.shutdown());
+    let first_poll = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(shutdown.as_mut(), cx))
+    })
+    .await;
+    assert!(first_poll.is_pending(), "the shutdown tears down on a task");
+    drop(shutdown);
+    while next(&mut watch.events).await.state != EngineState::Created {}
+
+    rig.control
+        .core_init(CoreInitParams {
+            home: rig.home.to_str().unwrap().to_string(),
+            sdk_int: None,
+        })
+        .await
+        .unwrap();
+    let status = rig
+        .control
+        .engine_state(EngineStateParams::default())
+        .await
+        .unwrap()
+        .snapshot
+        .unwrap();
+    assert_eq!(status.state, EngineState::Initialized);
     rig.finish().await;
 }

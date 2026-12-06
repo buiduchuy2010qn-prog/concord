@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use concord_rules::geo::GeoFile;
+
 use super::providers::request_failure;
 use super::{Engine, NOT_INITIALIZED};
 use crate::error::Failure;
@@ -24,16 +26,21 @@ impl Engine {
         let downloaded = !url.is_empty();
         let from = if downloaded {
             RuleSetSource::Downloaded(
-                resources::download(&*self.shared.fetcher, resources::rule_set_request(url))
-                    .await
-                    .map_err(|err| request_failure(err, None))?,
+                resources::download_spilled_ok(
+                    &*self.shared.fetcher,
+                    resources::rule_set_request(url),
+                    &home,
+                    home.root(),
+                )
+                .await
+                .map_err(|err| request_failure(err, None))?,
             )
         } else {
-            RuleSetSource::Local(source.clone())
+            RuleSetSource::Local(home.clone(), source.clone())
         };
-        let (bytes, compiled) = ops::compile_rule_set(from).await?;
-        if downloaded {
-            home.write_atomic(&source, &bytes)?;
+        let (spilled, compiled) = ops::compile_rule_set(from).await?;
+        if let Some(spilled) = spilled {
+            spilled.store(&home, &source)?;
         }
         if let Some(mrs) = &compiled.mrs {
             let mut target = source.clone().into_os_string();
@@ -47,8 +54,7 @@ impl Engine {
     }
 
     pub fn geo_update(self: &Arc<Self>, kind: &str) -> Result<(), Failure> {
-        let file =
-            resources::geo_file_of(kind).ok_or_else(|| Failure::UnknownGeo(kind.to_string()))?;
+        let file = GeoFile::from_kind(kind).ok_or_else(|| Failure::UnknownGeo(kind.to_string()))?;
         let claim = self
             .shared
             .geo
@@ -56,7 +62,7 @@ impl Engine {
             .ok_or_else(|| Failure::GeoUpdating(kind.to_string()))?;
         self.shared
             .geo
-            .spawn_update(claim, self.shared.fetcher.clone(), &self.tasks);
+            .spawn_update(claim, self.shared.fetcher.clone());
         Ok(())
     }
 }

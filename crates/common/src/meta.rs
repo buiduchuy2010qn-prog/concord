@@ -15,17 +15,21 @@ pub enum InboundKind {
     Tun,
     Inner,
     Shadowsocks,
+    Snell,
     Vmess,
     Vless,
     Trojan,
     Tuic,
     Hysteria2,
+    Hysteria2Realm,
     AnyTls,
+    Mieru,
+    ShadowQuic,
     Tunnel,
 }
 
 impl InboundKind {
-    pub const ALL: [InboundKind; 16] = [
+    pub const ALL: [InboundKind; 20] = [
         InboundKind::Http,
         InboundKind::Https,
         InboundKind::Socks4,
@@ -35,12 +39,16 @@ impl InboundKind {
         InboundKind::Tun,
         InboundKind::Inner,
         InboundKind::Shadowsocks,
+        InboundKind::Snell,
         InboundKind::Vmess,
         InboundKind::Vless,
         InboundKind::Trojan,
         InboundKind::Tuic,
         InboundKind::Hysteria2,
+        InboundKind::Hysteria2Realm,
         InboundKind::AnyTls,
+        InboundKind::Mieru,
+        InboundKind::ShadowQuic,
         InboundKind::Tunnel,
     ];
 
@@ -56,12 +64,16 @@ impl InboundKind {
             InboundKind::Tun => "Tun",
             InboundKind::Inner => "Inner",
             InboundKind::Shadowsocks => "ShadowSocks",
+            InboundKind::Snell => "Snell",
             InboundKind::Vmess => "Vmess",
             InboundKind::Vless => "Vless",
             InboundKind::Trojan => "Trojan",
             InboundKind::Tuic => "Tuic",
             InboundKind::Hysteria2 => "Hysteria2",
+            InboundKind::Hysteria2Realm => "Hysteria2Realm",
             InboundKind::AnyTls => "AnyTLS",
+            InboundKind::Mieru => "Mieru",
+            InboundKind::ShadowQuic => "ShadowQuic",
             InboundKind::Tunnel => "Tunnel",
         }
     }
@@ -78,12 +90,16 @@ impl InboundKind {
             InboundKind::Tun => "TUN",
             InboundKind::Inner => "INNER",
             InboundKind::Shadowsocks => "SHADOWSOCKS",
+            InboundKind::Snell => "SNELL",
             InboundKind::Vmess => "VMESS",
             InboundKind::Vless => "VLESS",
             InboundKind::Trojan => "TROJAN",
             InboundKind::Tuic => "TUIC",
             InboundKind::Hysteria2 => "HYSTERIA2",
+            InboundKind::Hysteria2Realm => "HYSTERIA2-REALM",
             InboundKind::AnyTls => "ANYTLS",
+            InboundKind::Mieru => "MIERU",
+            InboundKind::ShadowQuic => "SHADOWQUIC",
             InboundKind::Tunnel => "TUNNEL",
         }
     }
@@ -188,12 +204,16 @@ impl FlowMeta {
             | InboundKind::Socks4
             | InboundKind::Socks5
             | InboundKind::Shadowsocks
+            | InboundKind::Snell
             | InboundKind::Vmess
             | InboundKind::Vless
             | InboundKind::Trojan
             | InboundKind::Tuic
             | InboundKind::Hysteria2
+            | InboundKind::Hysteria2Realm
             | InboundKind::AnyTls
+            | InboundKind::Mieru
+            | InboundKind::ShadowQuic
             | InboundKind::Tunnel => self.inbound.addr,
             InboundKind::Tun | InboundKind::Redir | InboundKind::TProxy => match &self.dst {
                 Address::Socket(addr) => Some(*addr),

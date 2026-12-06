@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,18 +16,54 @@ use concord_proto::{
 use futures_util::FutureExt;
 use serde_json::Value;
 use serde_json::value::RawValue;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::dispatch::{Call, Reply, StreamReply, decode, invoke};
-use crate::envelope::{Envelope, error_response, id_key, response};
+use crate::envelope::{Envelope, error_response, id_key, reply_within, result_room};
 use crate::pump::Pump;
 
 type SerialJob = Pin<Box<dyn Future<Output = ()> + Send>>;
 
+const MAX_INFLIGHT: usize = 200;
+
+/// A session's admitted requests, each from admission until its final reply is in the
+/// outbox or its stream ends, and the parameter bytes they still hold.
+#[derive(Default)]
+struct Admitted {
+    requests: HashMap<String, CancellationToken>,
+    input: u64,
+}
+
+/// Holds its request's admission; dropping it frees the slot.
 pub struct Request {
     pub id: String,
     pub token: CancellationToken,
+    admitted: Arc<Mutex<Admitted>>,
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        lock(&self.admitted).requests.remove(&self.id);
+    }
+}
+
+/// The parameter bytes a request is charged until its call has consumed them.
+struct Input {
+    bytes: u64,
+    admitted: Arc<Mutex<Admitted>>,
+}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        lock(&self.admitted).input -= self.bytes;
+    }
+}
+
+enum Refusal {
+    Full,
+    Duplicate,
 }
 
 #[derive(Clone, Copy)]
@@ -39,13 +75,12 @@ pub struct Session<S: ControlService> {
     service: Arc<S>,
     max_message: u64,
     outbox: mpsc::Sender<Vec<u8>>,
-    inflight: Mutex<HashMap<String, CancellationToken>>,
+    admitted: Arc<Mutex<Admitted>>,
     subs: Mutex<HashMap<u64, Arc<Semaphore>>>,
     next_sub: AtomicU64,
     hello: Mutex<Option<Hello>>,
     serial: mpsc::UnboundedSender<SerialJob>,
     pub root: CancellationToken,
-    closing: AtomicBool,
 }
 
 fn panic_error(panic: Box<dyn std::any::Any + Send>) -> ApiError {
@@ -68,47 +103,49 @@ impl<S: ControlService> Session<S> {
             service,
             max_message,
             outbox,
-            inflight: Mutex::new(HashMap::new()),
+            admitted: Arc::default(),
             subs: Mutex::new(HashMap::new()),
             next_sub: AtomicU64::new(0),
             hello: Mutex::new(None),
             serial,
             root: CancellationToken::new(),
-            closing: AtomicBool::new(false),
         })
     }
 
     pub fn close(&self) {
-        self.closing.store(true, Ordering::SeqCst);
         self.root.cancel();
     }
 
-    async fn send(&self, message: Vec<u8>) {
-        let message = if message.len() as u64 > self.max_message {
-            error_response(None, &ApiError::payload_too_large(self.max_message))
-        } else {
-            message
-        };
-        let _ = self.outbox.send(message).await;
+    /// Sends the answer to request `id`. One above the message limit goes out as
+    /// `payload_too_large` instead, with a null id when `id` leaves that no room, and `false`
+    /// says so.
+    async fn send(&self, id: &str, outcome: Result<&[u8], &ApiError>) -> bool {
+        let reply = reply_within(id, outcome, self.max_message);
+        let fits = reply.is_some();
+        let reply = reply.unwrap_or_else(|| {
+            let error = ApiError::payload_too_large(self.max_message);
+            reply_within(id, Err(&error), self.max_message)
+                .unwrap_or_else(|| error_response(None, &error))
+        });
+        let _ = self.outbox.send(reply).await;
+        fits
     }
 
-    pub async fn reject_oversized(&self, len: u64) {
-        let error = ApiError::payload_too_large(self.max_message);
-        let mut error = error;
+    /// Answers from the read loop without waiting: when the outbox is full the answer is
+    /// dropped, so that the loop keeps reading `$/cancel` and `$/credit`.
+    pub fn refuse(&self, reply: Vec<u8>) {
+        if let Err(TrySendError::Full(_)) = self.outbox.try_send(reply) {
+            tracing::debug!("the outbox is full; dropped a refusal");
+        }
+    }
+
+    pub fn oversized(&self, len: u64) -> Vec<u8> {
+        let mut error = ApiError::payload_too_large(self.max_message);
         error.message = format!(
             "a message of {len} bytes is larger than {}",
             self.max_message
         );
-        self.send(error_response(None, &error)).await;
-    }
-
-    pub async fn reject_unparsable(&self, reason: &str) {
-        let error = ApiError::new(
-            concord_proto::ErrorData::InvalidParams { path: None },
-            format!("parse error: {reason}"),
-        );
-        self.send(raw_error(concord_proto::PARSE_ERROR, None, &error))
-            .await;
+        error_response(None, &error)
     }
 
     fn hello_state(&self) -> Option<Hello> {
@@ -116,138 +153,182 @@ impl<S: ControlService> Session<S> {
     }
 
     /// Reads one message. A request is run, queued or started according to its
-    /// `Exec`; the notifications `$/cancel` and `$/credit` act at once.
+    /// `Exec`; the notifications `$/cancel` and `$/credit` act at once. Returns the
+    /// answer to a message refused before it was admitted, for `refuse`.
     pub fn handle(
         self: &Arc<Self>,
         bytes: &[u8],
         tasks: &mut tokio::task::JoinSet<()>,
-    ) -> Result<(), String> {
+    ) -> Option<Vec<u8>> {
         while tasks.try_join_next().is_some() {}
         let envelope: Envelope = match serde_json::from_slice(bytes) {
             Ok(envelope) => envelope,
-            Err(err) => return Err(err.to_string()),
-        };
-        let Some(name) = envelope.method.as_deref() else {
-            let session = self.clone();
-            let id = envelope.id.as_deref().map(id_key);
-            tasks.spawn(async move {
+            Err(err) => {
                 let error = ApiError::new(
                     concord_proto::ErrorData::InvalidParams { path: None },
-                    "a request needs a method",
+                    format!("parse error: {err}"),
                 );
-                session
-                    .send(raw_error(
-                        concord_proto::INVALID_REQUEST,
-                        id.as_deref(),
-                        &error,
-                    ))
-                    .await;
-            });
-            return Ok(());
+                return Some(raw_error(concord_proto::PARSE_ERROR, None, &error));
+            }
+        };
+        let Some(name) = envelope.method.as_deref() else {
+            let id = envelope.id.as_deref().map(id_key);
+            let error = ApiError::new(
+                concord_proto::ErrorData::InvalidParams { path: None },
+                "a request needs a method",
+            );
+            return Some(raw_error(
+                concord_proto::INVALID_REQUEST,
+                id.as_deref(),
+                &error,
+            ));
         };
         match name {
             "$/cancel" => {
                 self.cancel(envelope.params.as_deref());
-                return Ok(());
+                return None;
             }
             "$/credit" => {
                 self.credit(envelope.params.as_deref());
-                return Ok(());
+                return None;
             }
             _ => {}
         }
         let Some(id) = envelope.id.as_deref().map(id_key) else {
             tracing::debug!("ignored the notification {name}");
-            return Ok(());
+            return None;
+        };
+        let spec = match self.gate(name) {
+            Ok(Some(spec)) => spec,
+            Ok(None) => {
+                return Some(error_response(
+                    Some(&id),
+                    &ApiError::unsupported_method(name),
+                ));
+            }
+            Err(error) => return Some(error_response(Some(&id), &error)),
+        };
+        let held = envelope
+            .params
+            .as_ref()
+            .map_or(0, |params| params.get().len() as u64);
+        let (request, input) = match self.claim(id, held) {
+            Ok(admitted) => admitted,
+            Err((id, Refusal::Full)) => {
+                let error = ApiError::unavailable("session", "too many requests in flight");
+                return Some(error_response(Some(&id), &error));
+            }
+            Err((id, Refusal::Duplicate)) => {
+                let error = ApiError::new(
+                    concord_proto::ErrorData::InvalidParams { path: None },
+                    format!("request id {id} is still in flight"),
+                );
+                return Some(raw_error(concord_proto::INVALID_REQUEST, None, &error));
+            }
         };
         let session = self.clone();
-        let gate = self.admit(name);
-        let spec = METHODS.iter().find(|spec| spec.name == name);
-        let (spec, spec_error) = match (spec, gate) {
-            (Some(spec), Ok(())) => (Some(spec), None),
-            (_, Err(error)) => (None, Some(error)),
-            (None, Ok(())) => (None, Some(ApiError::unsupported_method(name))),
-        };
-        let Some(spec) = spec else {
-            let error = spec_error.unwrap_or_else(|| ApiError::unsupported_method(name));
-            tasks.spawn(async move {
-                session.send(error_response(Some(&id), &error)).await;
-            });
-            return Ok(());
-        };
-
-        let token = self.root.child_token();
-        {
-            let mut inflight = lock(&self.inflight);
-            inflight.insert(id.clone(), token.clone());
-        }
-        let request = Request { id, token };
 
         if spec.kind == Kind::Rpc {
             let outcome = self.hello(envelope.params.as_deref());
+            drop(input);
             tasks.spawn(async move { session.settle(request, outcome).await });
-            return Ok(());
+            return None;
         }
-        let Some(call) = invoke(self.service.clone(), name, envelope.params) else {
+        let room = result_room(&request.id, self.max_message);
+        let Some(call) = invoke(self.service.clone(), name, envelope.params, room) else {
+            drop(input);
             let error = ApiError::unsupported_method(name);
             tasks.spawn(async move { session.settle(request, Err(error)).await });
-            return Ok(());
+            return None;
         };
         match spec.exec {
             concord_proto::Exec::Inline => {
                 let mut call = call;
-                match (&mut call).now_or_never() {
+                let ready = (&mut call).now_or_never();
+                match ready {
                     Some(outcome) => {
+                        drop((call, input));
                         tasks.spawn(async move { session.settle(request, outcome).await });
                     }
                     None => {
-                        tasks.spawn(async move {
-                            let outcome = session.execute(&request, call).await;
-                            session.settle(request, outcome).await;
-                        });
+                        tasks.spawn(session.run(request, call, input));
                     }
                 }
             }
             concord_proto::Exec::Serial => {
-                let job: SerialJob = Box::pin(async move {
-                    let outcome = session.execute(&request, call).await;
-                    session.settle(request, outcome).await;
-                });
-                let _ = self.serial.send(job);
+                let _ = self
+                    .serial
+                    .send(Box::pin(session.run(request, call, input)));
             }
             concord_proto::Exec::Concurrent => {
-                tasks.spawn(async move {
-                    let outcome = session.execute(&request, call).await;
-                    session.settle(request, outcome).await;
-                });
+                tasks.spawn(session.run(request, call, input));
             }
         }
-        Ok(())
+        None
     }
 
-    fn admit(&self, name: &str) -> Result<(), ApiError> {
-        let hello = self.hello_state();
-        if name == "core.hello" {
-            return Ok(());
+    /// Takes a slot and the parameter bytes for a request whose id is not in flight.
+    fn claim(&self, id: String, bytes: u64) -> Result<(Request, Input), (String, Refusal)> {
+        let token = self.root.child_token();
+        {
+            let mut admitted = lock(&self.admitted);
+            if admitted.requests.contains_key(&id) {
+                return Err((id, Refusal::Duplicate));
+            }
+            let charged = admitted
+                .input
+                .checked_add(bytes)
+                .filter(|&total| total <= self.max_message);
+            let Some(charged) = charged else {
+                return Err((id, Refusal::Full));
+            };
+            if admitted.requests.len() >= MAX_INFLIGHT {
+                return Err((id, Refusal::Full));
+            }
+            admitted.requests.insert(id.clone(), token.clone());
+            admitted.input = charged;
         }
-        let Some(hello) = hello else {
+        let input = Input {
+            bytes,
+            admitted: self.admitted.clone(),
+        };
+        let request = Request {
+            id,
+            token,
+            admitted: self.admitted.clone(),
+        };
+        Ok((request, input))
+    }
+
+    async fn run(self: Arc<Self>, request: Request, call: Call, input: Input) {
+        let outcome = self.execute(&request, call).await;
+        drop(input);
+        self.settle(request, outcome).await;
+    }
+
+    /// The method's spec when this session may call it, `None` for a name no method has.
+    fn gate(&self, name: &str) -> Result<Option<&'static concord_proto::MethodSpec>, ApiError> {
+        let spec = METHODS.iter().find(|spec| spec.name == name);
+        if spec.is_some_and(|spec| spec.kind == Kind::Rpc) {
+            return Ok(spec);
+        }
+        let Some(hello) = self.hello_state() else {
             return Err(ApiError::conflict(
                 "hello_required",
                 "core.hello must be the first call on a connection",
             ));
         };
-        let Some(spec) = METHODS.iter().find(|spec| spec.name == name) else {
-            return Ok(());
+        let Some(spec) = spec else {
+            return Ok(None);
         };
         match spec.capability {
-            Cap::None => Ok(()),
-            Cap::Mitm if self.service.info().features.mitm => Ok(()),
-            Cap::Mitm => Err(ApiError::unsupported_capability(
-                "mitm",
-                "this core has no MITM",
-            )),
-            Cap::Debug if hello.debug && self.service.info().debug => Ok(()),
-            Cap::Debug => Err(ApiError::unsupported_method(name)),
+            Cap::Mitm if !self.service.info().features.mitm => Err(
+                ApiError::unsupported_capability("mitm", "this core has no MITM"),
+            ),
+            Cap::Debug if !(hello.debug && self.service.info().debug) => {
+                Err(ApiError::unsupported_method(name))
+            }
+            Cap::None | Cap::Mitm | Cap::Debug => Ok(Some(spec)),
         }
     }
 
@@ -299,7 +380,7 @@ impl<S: ControlService> Session<S> {
             .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
             .and_then(|params| params.get("id").map(Value::to_string));
         if let Some(id) = id
-            && let Some(token) = lock(&self.inflight).get(&id)
+            && let Some(token) = lock(&self.admitted).requests.get(&id)
         {
             token.cancel();
         }
@@ -336,27 +417,13 @@ impl<S: ControlService> Session<S> {
         }
     }
 
-    fn forget(&self, id: &str) {
-        {
-            let mut inflight = lock(&self.inflight);
-            inflight.remove(id);
-        }
-    }
-
     pub async fn settle(self: Arc<Self>, request: Request, outcome: Result<Reply, ApiError>) {
         match outcome {
             Err(error) => {
-                self.forget(&request.id);
-                self.send(error_response(Some(&request.id), &error)).await;
+                self.send(&request.id, Err(&error)).await;
             }
             Ok(Reply::Unary(body)) => {
-                self.forget(&request.id);
-                if body.len() as u64 > self.max_message {
-                    let error = ApiError::payload_too_large(self.max_message);
-                    self.send(error_response(Some(&request.id), &error)).await;
-                } else {
-                    self.send(response(&request.id, &body)).await;
-                }
+                self.send(&request.id, Ok(&body)).await;
             }
             Ok(Reply::Stream(reply)) => self.stream(request, reply).await,
         }
@@ -384,13 +451,10 @@ impl<S: ControlService> Session<S> {
             body.extend_from_slice(&snapshot);
         }
         body.push(b'}');
-        if body.len() as u64 > self.max_message {
-            self.finish_stream(&request.id, sub);
-            let error = ApiError::payload_too_large(self.max_message);
-            self.send(error_response(Some(&request.id), &error)).await;
+        if !self.send(&request.id, Ok(&body)).await {
+            self.finish_stream(sub);
             return;
         }
-        self.send(response(&request.id, &body)).await;
         let pump = Pump {
             sub,
             events,
@@ -407,15 +471,11 @@ impl<S: ControlService> Session<S> {
             outbox: self.outbox.clone(),
         };
         pump.run().await;
-        self.finish_stream(&request.id, sub);
+        self.finish_stream(sub);
     }
 
-    fn finish_stream(&self, id: &str, sub: u64) {
-        self.forget(id);
-        {
-            let mut subs = lock(&self.subs);
-            subs.remove(&sub);
-        }
+    fn finish_stream(&self, sub: u64) {
+        lock(&self.subs).remove(&sub);
     }
 }
 
@@ -475,9 +535,14 @@ mod tests {
         let (serial, _jobs) = mpsc::unbounded_channel();
         let session = Session::new(Arc::new(Bare), 1 << 20, outbox, serial);
         let mut tasks = JoinSet::new();
-        for id in 0..200 {
+        let hello = r#"{"jsonrpc":"2.0","id":0,"method":"core.hello","params":{"protocol":{"min":1,"max":1},"client":{"name":"t","version":"0"}}}"#;
+        assert!(session.handle(hello.as_bytes(), &mut tasks).is_none());
+        sink.recv().await.expect("the hello is answered");
+        for id in 1..200 {
             let message = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"core.stats"}}"#);
-            session.handle(message.as_bytes(), &mut tasks).unwrap();
+            if let Some(reply) = session.handle(message.as_bytes(), &mut tasks) {
+                session.refuse(reply);
+            }
             sink.recv().await.expect("the refusal is sent");
             tokio::task::yield_now().await;
         }

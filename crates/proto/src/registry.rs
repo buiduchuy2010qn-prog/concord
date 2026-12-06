@@ -102,6 +102,9 @@ macro_rules! kind_of {
     (unary) => {
         $crate::Kind::Unary
     };
+    (sized) => {
+        $crate::Kind::Unary
+    };
     (stream) => {
         $crate::Kind::Stream
     };
@@ -113,6 +116,8 @@ macro_rules! kind_of {
 /// Every method, declared once. Consumers pass a macro that is called with the
 /// whole list, so the service trait, the dispatcher and the schema cannot drift
 /// apart.
+/// A `sized` method is unary on the wire; its handler is also told how many bytes the
+/// result may take, and builds one that fits.
 #[macro_export]
 macro_rules! with_methods {
     ($callback:ident) => {
@@ -165,6 +170,9 @@ macro_rules! with_methods {
 
             { kind: stream, fun: traffic_watch, name: "traffic.watch", exec: Inline, params: $crate::types::TrafficWatchParams, result: $crate::types::Traffic, event: $crate::types::Traffic, policy: Latest, cap: None }
             { kind: unary, fun: traffic_reset, name: "traffic.reset", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::Empty, event: (), policy: None, cap: None }
+            { kind: sized, fun: usage_take, name: "usage.take", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::UsageBatch, event: (), policy: None, cap: None }
+            { kind: unary, fun: usage_ack, name: "usage.ack", exec: Concurrent, params: $crate::types::UsageAckParams, result: $crate::types::Empty, event: (), policy: None, cap: None }
+            { kind: unary, fun: usage_stop, name: "usage.stop", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::Empty, event: (), policy: None, cap: None }
             { kind: stream, fun: connection_watch, name: "connection.watch", exec: Inline, params: $crate::types::ConnectionWatchParams, result: $crate::types::ConnectionSnapshot, event: $crate::types::ConnectionDelta, policy: Resync, cap: None }
             { kind: unary, fun: connection_close, name: "connection.close", exec: Concurrent, params: $crate::types::ConnectionCloseParams, result: $crate::types::Empty, event: (), policy: None, cap: None }
             { kind: unary, fun: network_reset, name: "network.reset", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::Empty, event: (), policy: None, cap: None }
@@ -183,6 +191,12 @@ macro_rules! with_methods {
             { kind: unary, fun: engine_stop, name: "engine.stop", exec: Serial, params: $crate::types::Empty, result: $crate::types::Empty, event: (), policy: None, cap: None }
             { kind: unary, fun: tun_start, name: "tun.start", exec: Serial, params: $crate::types::TunStartParams, result: $crate::types::Empty, event: (), policy: None, cap: None }
             { kind: unary, fun: tun_stop, name: "tun.stop", exec: Serial, params: $crate::types::Empty, result: $crate::types::Empty, event: (), policy: None, cap: None }
+
+            { kind: unary, fun: mesh_status, name: "mesh.status", exec: Concurrent, params: $crate::types::MeshParams, result: $crate::types::MeshStatus, event: (), policy: None, cap: None }
+            { kind: stream, fun: mesh_watch, name: "mesh.watch", exec: Inline, params: $crate::types::MeshWatchParams, result: $crate::types::MeshStatus, event: $crate::types::MeshStatus, policy: Latest, cap: None }
+            { kind: unary, fun: mesh_set_exit_node, name: "mesh.setExitNode", exec: Serial, params: $crate::types::MeshExitNodeParams, result: $crate::types::Empty, event: (), policy: None, cap: None }
+            { kind: unary, fun: mesh_logout, name: "mesh.logout", exec: Serial, params: $crate::types::MeshParams, result: $crate::types::Empty, event: (), policy: None, cap: None }
+            { kind: unary, fun: mesh_ping, name: "mesh.ping", exec: Concurrent, params: $crate::types::MeshPingParams, result: $crate::types::MeshPingResult, event: (), policy: None, cap: None }
 
             { kind: unary, fun: route_check, name: "route.check", exec: Concurrent, params: $crate::types::RouteCheckParams, result: $crate::types::RouteCheckResult, event: (), policy: None, cap: None }
             { kind: unary, fun: probe_outbound_ip, name: "probe.outboundIp", exec: Concurrent, params: $crate::types::OutboundIpParams, result: $crate::types::OutboundIp, event: (), policy: None, cap: None }

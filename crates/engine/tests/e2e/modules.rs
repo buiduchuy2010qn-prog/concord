@@ -114,15 +114,22 @@ async fn module(rig: &Rig) -> ModuleStatus {
 
 /// Waits until the module's file reaches `state`.
 async fn until(rig: &Rig, state: ResourceState) -> ModuleStatus {
-    let deadline = Instant::now() + PATIENCE;
-    loop {
-        let status = module(rig).await;
-        if status.resources[0].state == state {
-            return status;
-        }
-        assert!(Instant::now() < deadline, "never {state:?}: {status:?}");
-        sleep(Duration::from_millis(20)).await;
-    }
+    let ok = rig
+        .events
+        .wait_for(PATIENCE, || {
+            rig.engine
+                .mitm()
+                .module_status()
+                .unwrap()
+                .remove(0)
+                .resources[0]
+                .state
+                == state
+        })
+        .await;
+    let status = module(rig).await;
+    assert!(ok, "never {state:?}: {status:?}");
+    status
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -137,6 +144,7 @@ async fn a_module_rule_goes_ahead_of_the_profiles_through_the_mapped_policy() {
         .unwrap();
     rig.engine.start_listeners().await;
     until(&rig, ResourceState::Ok).await;
+    answered_locally(&rig, origin).await;
     let mut stream = open(&rig, origin).await;
     assert_eq!(
         body_of(&mut stream, origin, "/viaproxy").await,
@@ -215,7 +223,7 @@ async fn a_file_that_failed_to_fetch_takes_effect_once_fetched_again() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stash_script_carried_in_the_text_is_written_out_on_apply() {
+async fn a_stash_script_carried_in_the_text_runs_from_memory_without_disk_write() {
     let text = "name: Inline\n\
                   http:\n  script:\n    - match: ^https://a\\.test/\n      name: inline\n      type: request\n\
                   script-providers:\n  inline:\n    payload: '$done({})'\n";
@@ -232,12 +240,24 @@ async fn a_stash_script_carried_in_the_text_is_written_out_on_apply() {
     .unwrap();
     let status = module(&rig).await;
     assert!(status.in_force, "{status:?}");
-    let file = rig
-        .home
-        .path()
-        .join(RESOURCES_DIR)
-        .join(stored_name("inline.js", b"$done({})"));
-    assert_eq!(std::fs::read_to_string(file).unwrap(), "$done({})");
+    let inline_name = stored_name("inline.js", b"$done({})");
+    assert!(
+        !rig.home
+            .path()
+            .join(RESOURCES_DIR)
+            .join(&inline_name)
+            .exists(),
+        "inline script must stay in candidate memory and not write to mitm/resources/"
+    );
+    assert!(
+        !rig.home
+            .path()
+            .join(RESOURCES_DIR)
+            .join("managed")
+            .join(&inline_name)
+            .exists(),
+        "inline script must stay in candidate memory and not write to mitm/resources/managed/"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -269,18 +289,30 @@ async fn a_module_turned_off_keeps_its_file_until_the_host_no_longer_lists_it() 
         .file
         .clone()
         .unwrap();
-    let stored = rig.home.path().join(RESOURCES_DIR).join(file);
+    let stored = rig.home.path().join(RESOURCES_DIR).join(&file);
+    let index = rig.home.path().join("mitm/module-resources.json");
+    let name = file.strip_prefix("managed/").unwrap();
+    let indexed = || std::fs::read_to_string(&index).unwrap().contains(name);
     rig.apply(&off).await.unwrap();
-    assert!(stored.is_file());
+    assert!(indexed());
 
     let without = |mitm: &str| format!("mitm:\n{mitm}rules:\n  - MATCH,DIRECT\n");
     for kept in ["  enable: true\n", "  enable: false\n  modules: []\n"] {
         rig.apply(&without(kept)).await.unwrap();
-        assert!(stored.is_file(), "{kept}");
+        assert!(indexed(), "{kept}");
     }
     rig.apply(&without("  enable: true\n  modules: []\n"))
         .await
         .unwrap();
+    assert!(!indexed());
+    assert!(
+        stored.is_file(),
+        "nothing is removed while the home is open"
+    );
+
+    rig.engine.shutdown().await;
+    let home = rig.home.path().to_str().unwrap();
+    rig.engine.init_async(home, 0).await.unwrap();
     assert!(!stored.is_file());
 }
 
@@ -396,20 +428,21 @@ async fn a_fetched_script_of_any_format_reads_as_its_stored_file() {
 
     rig.apply(&modules_config(&texts, a_port)).await.unwrap();
     rig.engine.start_listeners().await;
-    let deadline = Instant::now() + PATIENCE;
-    loop {
-        let status = rig.engine.mitm().module_status().unwrap();
-        let fetched = status
-            .iter()
-            .flat_map(|module| &module.resources)
-            .all(|resource| resource.state == ResourceState::Ok);
-        if fetched {
-            assert_eq!(status[0].resources.len(), 7, "{status:?}");
-            break;
-        }
-        assert!(Instant::now() < deadline, "never fetched: {status:?}");
-        sleep(Duration::from_millis(20)).await;
-    }
+    let fetched = rig
+        .events
+        .wait_for(PATIENCE, || {
+            rig.engine
+                .mitm()
+                .module_status()
+                .unwrap()
+                .iter()
+                .flat_map(|module| &module.resources)
+                .all(|resource| resource.state == ResourceState::Ok)
+        })
+        .await;
+    let status = rig.engine.mitm().module_status().unwrap();
+    assert!(fetched, "never fetched: {status:?}");
+    assert_eq!(status[0].resources.len(), 7, "{status:?}");
     for (text, scripts) in texts.iter().zip([7, 1]) {
         let view = rig
             .engine
@@ -434,7 +467,7 @@ async fn a_fetched_script_of_any_format_reads_as_its_stored_file() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shared_module_resource_fetches_once_per_batch_and_retries_next_batch() {
+async fn shared_module_resource_refreshes_independently_per_module_and_retries_next_batch() {
     let origin = plain_echo_server().await.port();
     let files = file_server(404).await;
     let (a_port, _) = upstream_socks().await;
@@ -465,59 +498,77 @@ async fn shared_module_resource_fetches_once_per_batch_and_retries_next_batch() 
             .collect()
     };
 
-    let deadline = Instant::now() + PATIENCE;
-    loop {
-        if phases_of("m0").len() >= 2 && phases_of("m1").len() >= 2 {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "initial failed batch did not finish"
-        );
-        sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(files.asked.load(Ordering::SeqCst), 1);
+    assert!(
+        rig.events
+            .wait_for(PATIENCE, || phases_of("m0").len() >= 2
+                && phases_of("m1").len() >= 2)
+            .await,
+        "initial failed batch did not finish"
+    );
+    assert_eq!(files.asked.load(Ordering::SeqCst), 2);
+    let mut failed_events = 0usize;
     for name in ["m0", "m1"] {
         let phases = phases_of(name);
         assert!(
             matches!(
                 phases.as_slice(),
-                [ResourcePhase::Updating, ResourcePhase::Failed(_)]
+                [
+                    ResourcePhase::Updating,
+                    ResourcePhase::Failed(_) | ResourcePhase::Unchanged
+                ]
             ),
             "{name}: {phases:?}"
+        );
+        if matches!(phases.get(1), Some(ResourcePhase::Failed(_))) {
+            failed_events += 1;
+        }
+    }
+    assert!(
+        failed_events >= 1,
+        "at least the accepted refresh must emit Failed on 404"
+    );
+    for status in rig.engine.mitm().module_status().unwrap() {
+        assert_eq!(
+            status.resources[0].state,
+            ResourceState::Failed,
+            "module {} must see committed 404 failure",
+            status.name
         );
     }
 
     files.status.store(200, Ordering::SeqCst);
     rig.engine.mitm().fetch_module(None).unwrap();
-    let deadline = Instant::now() + PATIENCE;
-    loop {
-        if phases_of("m0").len() >= 4 && phases_of("m1").len() >= 4 {
-            break;
-        }
-        assert!(Instant::now() < deadline, "retry batch did not finish");
-        sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(files.asked.load(Ordering::SeqCst), 2);
+    assert!(
+        rig.events
+            .wait_for(PATIENCE, || phases_of("m0").len() >= 4
+                && phases_of("m1").len() >= 4)
+            .await,
+        "retry batch did not finish"
+    );
+    assert_eq!(files.asked.load(Ordering::SeqCst), 4);
     for name in ["m0", "m1"] {
         let phases = phases_of(name);
-        assert_eq!(
-            &phases[2..4],
-            &[ResourcePhase::Updating, ResourcePhase::Updated],
+        assert!(
+            matches!(
+                &phases[2..4],
+                [
+                    ResourcePhase::Updating,
+                    ResourcePhase::Updated | ResourcePhase::Unchanged
+                ]
+            ),
             "{name}: {phases:?}"
         );
     }
 
     rig.engine.mitm().fetch_module(None).unwrap();
-    let deadline = Instant::now() + PATIENCE;
-    loop {
-        if phases_of("m0").len() >= 6 && phases_of("m1").len() >= 6 {
-            break;
-        }
-        assert!(Instant::now() < deadline, "unchanged batch did not finish");
-        sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(files.asked.load(Ordering::SeqCst), 3);
+    assert!(
+        rig.events
+            .wait_for(PATIENCE, || phases_of("m0").len() >= 6
+                && phases_of("m1").len() >= 6)
+            .await,
+        "unchanged batch did not finish"
+    );
+    assert_eq!(files.asked.load(Ordering::SeqCst), 6);
     for name in ["m0", "m1"] {
         let phases = phases_of(name);
         assert_eq!(

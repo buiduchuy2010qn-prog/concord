@@ -1,4 +1,5 @@
-use concord_common::{LogLevel, RouteView};
+use concord_common::sync::lock;
+use concord_common::{RouteStamp, RouteView};
 use concord_config::general::ControllerCors;
 use concord_tun::Congestion;
 
@@ -6,6 +7,7 @@ use super::{Engine, MitmService};
 use crate::apply;
 use crate::faults::ServiceFault;
 use crate::lan;
+use crate::probe::{OutboundIpResult, RouteHit, ServiceItem};
 use crate::views::{
     Capabilities, Features, GeneralView, MemoryStats, RuleView, TunView, WarningView,
 };
@@ -38,14 +40,6 @@ impl Engine {
 
     pub fn clock_offset_nanos(&self) -> i64 {
         self.shared.clock.nanos()
-    }
-
-    pub async fn log_level(&self) -> Option<LogLevel> {
-        self.state
-            .lock()
-            .await
-            .as_ref()
-            .map(|applied| applied.general.log_level)
     }
 
     /// The profile's `external-controller` and `secret`; empty while a host owns them.
@@ -126,15 +120,42 @@ impl Engine {
         let Some(runtime) = self.runtime() else {
             return Vec::new();
         };
+        let activity = runtime.program.rules_activity();
         runtime
             .program
             .rules()
-            .map(|(rule, target)| RuleView {
+            .zip(activity)
+            .map(|((rule, target), stats)| RuleView {
                 kind: rule.type_name.to_string(),
                 payload: rule.payload.to_string(),
                 target: target.to_string(),
+                disabled: stats.disabled,
+                hit_count: stats.hit_count,
+                hit_at: stats.hit_at,
+                miss_count: stats.miss_count,
+                miss_at: stats.miss_at,
             })
             .collect()
+    }
+
+    pub fn set_rule_stats_enabled(&self, enabled: bool) {
+        let mut settings = lock(&self.runtime_settings);
+        settings.rule_stats = enabled;
+        let moved = self
+            .runtime()
+            .is_some_and(|runtime| runtime.program.set_stats_enabled(enabled));
+        drop(settings);
+        if moved {
+            self.route.moved();
+        }
+    }
+
+    pub fn disable_rules(&self, updates: &[(usize, bool)]) {
+        if let Some(runtime) = self.runtime()
+            && runtime.program.set_disabled(updates.iter().copied())
+        {
+            self.route.moved();
+        }
     }
 
     pub fn warnings(&self) -> Vec<WarningView> {
@@ -145,13 +166,38 @@ impl Engine {
         self.route.view()
     }
 
-    /// Services asked to run that did not start, as of the last apply, update, start or stop.
+    /// Services asked to run that did not start, as of the last apply, update, start or stop,
+    /// and the mesh node in service while it has failed.
     pub fn faults(&self) -> Vec<ServiceFault> {
-        self.faults.list()
+        let mut faults = self.faults.list();
+        faults.extend(self.shared.mesh.error().map(ServiceFault::mesh));
+        faults
     }
 
     pub fn tun_fault(&self) -> Option<ServiceFault> {
         self.faults.tun()
+    }
+
+    pub async fn check_routes(&self, routes: Vec<Vec<RouteHit>>) -> (RouteStamp, Vec<bool>) {
+        self.prober.check_routes(&routes).await
+    }
+
+    pub async fn probe_outbound_ip(
+        &self,
+        proxy: String,
+        urls: Vec<String>,
+        timeout: i64,
+    ) -> OutboundIpResult {
+        self.prober.outbound_ip(&proxy, &urls, timeout).await
+    }
+
+    pub async fn probe_services(
+        &self,
+        proxy: String,
+        names: Vec<String>,
+        timeout: i64,
+    ) -> Vec<ServiceItem> {
+        self.prober.services(&proxy, &names, timeout).await
     }
 }
 

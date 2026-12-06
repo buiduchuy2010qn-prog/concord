@@ -1,13 +1,13 @@
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use concord_common::mesh::MeshControl;
 use concord_common::sync::lock;
-use concord_engine::{ControllerCors, Engine, Failure};
+use concord_engine::{ControllerCors, Engine, Failure, LifeTicket};
 use concord_proto::ApiError;
 use concord_proto::types::*;
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::sync::watch;
 
 use crate::bus::EventBus;
 use crate::convert::{self, Blame, api_error};
@@ -19,15 +19,17 @@ use crate::fds::AdoptedFds;
 
 mod config;
 mod lifecycle;
+pub(crate) mod mesh;
 mod mitm;
 mod network;
 mod profile;
 mod provider;
 mod proxy;
+#[cfg(test)]
+mod tests;
 mod tun;
 
 pub use config::Reload;
-pub use proxy::valid_status_ranges;
 
 /// What the process that embeds the core knows and the core cannot find out.
 #[derive(Clone, Debug, Default)]
@@ -50,16 +52,16 @@ pub struct ControllerSettings {
 }
 
 pub struct Control {
+    this: std::sync::Weak<Control>,
     engine: Arc<Engine>,
+    mesh: Arc<dyn MeshControl>,
     bus: Arc<EventBus>,
     options: ControlOptions,
     status: watch::Sender<EngineStatus>,
-    configured: AtomicBool,
-    failed: Mutex<Option<String>>,
+    /// The last failure and the lifetime it happened in; it shows only while that lifetime lasts.
+    failed: Mutex<Option<(Option<LifeTicket>, String)>>,
     controller: watch::Sender<ControllerSettings>,
     profile_source: Mutex<Option<PathBuf>>,
-    /// One reload at a time, as they share the staged file.
-    reloading: AsyncMutex<()>,
     #[cfg(unix)]
     fds: AdoptedFds,
 }
@@ -75,6 +77,16 @@ fn core_error(failure: Failure) -> ApiError {
 impl Control {
     /// `engine` must have been built with `bus` as its sink.
     pub fn new(engine: Arc<Engine>, bus: Arc<EventBus>, options: ControlOptions) -> Arc<Self> {
+        let mesh = engine.mesh_control();
+        Self::with_mesh(engine, mesh, bus, options)
+    }
+
+    fn with_mesh(
+        engine: Arc<Engine>,
+        mesh: Arc<dyn MeshControl>,
+        bus: Arc<EventBus>,
+        options: ControlOptions,
+    ) -> Arc<Self> {
         bus.attach(&engine);
         engine.set_profile_controller(options.profile_controller);
         let (status, _) = watch::channel(EngineStatus {
@@ -82,18 +94,27 @@ impl Control {
             kind: None,
             faults: Vec::new(),
         });
-        Arc::new(Control {
-            engine,
-            bus,
-            options,
-            status,
-            configured: AtomicBool::new(false),
-            failed: Mutex::new(None),
-            controller: watch::Sender::new(ControllerSettings::default()),
-            profile_source: Mutex::new(None),
-            reloading: AsyncMutex::new(()),
-            #[cfg(unix)]
-            fds: AdoptedFds::default(),
+        Arc::new_cyclic(|control: &std::sync::Weak<Control>| {
+            let this = control.clone();
+            let control = control.clone();
+            engine.observe_lifecycle(move || {
+                if let Some(control) = control.upgrade() {
+                    control.refresh();
+                }
+            });
+            Control {
+                this,
+                engine,
+                mesh,
+                bus,
+                options,
+                status,
+                failed: Mutex::new(None),
+                controller: watch::Sender::new(ControllerSettings::default()),
+                profile_source: Mutex::new(None),
+                #[cfg(unix)]
+                fds: AdoptedFds::default(),
+            }
         })
     }
 
@@ -107,7 +128,16 @@ impl Control {
         !self.options.profile_controller
     }
 
+    pub(super) fn read_scope(&self) -> concord_engine::CallerScope {
+        if self.host_owned() {
+            concord_engine::CallerScope::embedded(self.engine.home(), self.options.privileged)
+        } else {
+            concord_engine::CallerScope::Standalone
+        }
+    }
+
     fn set_external_controller(&self, next: ControllerSettings) {
+        self.engine.set_rule_stats_enabled(!next.address.is_empty());
         self.controller.send_if_modified(|current| {
             if *current == next {
                 return false;
@@ -146,16 +176,17 @@ impl Control {
 
     pub async fn shutdown(&self) {
         self.engine.shutdown().await;
-        self.configured.store(false, Ordering::SeqCst);
-        self.refresh();
     }
     fn state(&self) -> EngineStatus {
-        let failed = lock(&self.failed).clone();
+        let failed = lock(&self.failed)
+            .clone()
+            .filter(|(lifetime, _)| *lifetime == self.engine.life_ticket().ok())
+            .map(|(_, kind)| kind);
         let state = if failed.is_some() {
             EngineState::Failed
         } else if self.engine.is_running() {
             EngineState::Running
-        } else if self.configured.load(Ordering::SeqCst) {
+        } else if self.configured() {
             EngineState::Configured
         } else if self.engine.is_initialized() {
             EngineState::Initialized
@@ -179,9 +210,10 @@ impl Control {
         self.refresh();
     }
 
+    /// Reads the state under the channel's lock, so a reading never lands after a later one.
     fn refresh(&self) {
-        let next = self.state();
         self.status.send_if_modified(|current| {
+            let next = self.state();
             if *current == next {
                 return false;
             }
@@ -190,19 +222,33 @@ impl Control {
         });
     }
 
-    fn fail(&self, error: &ApiError) {
-        {
-            let mut failed = lock(&self.failed);
-            *failed = Some(error.data.kind().to_string());
-        }
-        self.refresh();
-    }
-
-    fn clear_failure(&self) {
-        {
-            let mut failed = lock(&self.failed);
+    /// Records how a request of `lifetime` ended, only while `lifetime` is current: the check
+    /// holds the failure lock, and a later lifetime begins after it, so that lifetime's own
+    /// record lands after this one. A success still clears its own lifetime's failure.
+    fn publish(&self, lifetime: Option<LifeTicket>, failure: Option<&ApiError>) {
+        let mut failed = lock(&self.failed);
+        if failure.is_none() && failed.as_ref().is_some_and(|(of, _)| *of == lifetime) {
             *failed = None;
         }
+        if self.engine.life_ticket().ok() != lifetime {
+            return;
+        }
+        if let Some(error) = failure {
+            *failed = Some((lifetime, error.data.kind().to_string()));
+        }
+    }
+
+    /// The first thing a request that changes config or running state does, before it waits
+    /// for anything or reads a file.
+    fn life_ticket(&self) -> Result<LifeTicket, ApiError> {
+        self.engine.life_ticket().map_err(|failure| match failure {
+            Failure::EngineBusy(_) => core_error(failure),
+            _ => ApiError::conflict("created", "core.init has not run"),
+        })
+    }
+
+    fn configured(&self) -> bool {
+        self.engine.is_configured()
     }
 
     fn require_initialized(&self) -> Result<(), ApiError> {
@@ -215,7 +261,7 @@ impl Control {
 
     fn require_configured(&self) -> Result<(), ApiError> {
         self.require_initialized()?;
-        if self.configured.load(Ordering::SeqCst) {
+        if self.configured() {
             Ok(())
         } else {
             Err(ApiError::conflict(
@@ -272,26 +318,34 @@ macro_rules! method {
     ($mode:ident, unary, $fun:ident, $params:ty, $result:ty, $event:ty) => {
         $mode!($fun, $params, $result);
     };
+    ($mode:ident, sized, $fun:ident, $params:ty, $result:ty, $event:ty) => {
+        $mode!($fun, $params, $result, room);
+    };
     ($mode:ident, stream, $fun:ident, $params:ty, $result:ty, $event:ty) => {
         $mode!($fun, $params, Subscription<$result, $event>);
     };
 }
 
 macro_rules! call_handler {
-    ($fun:ident, $params:ty, $output:ty) => {
+    ($fun:ident, $params:ty, $output:ty $(, $room:ident)?) => {
         pub(super) fn $fun(
             control: &Control,
             params: $params,
+            $($room: usize,)?
         ) -> impl Future<Output = Result<$output, ApiError>> + Send {
-            control.$fun(params)
+            control.$fun(params $(, $room)?)
         }
     };
 }
 
 macro_rules! forward {
-    ($fun:ident, $params:ty, $output:ty) => {
-        fn $fun(&self, params: $params) -> impl Future<Output = Result<$output, ApiError>> + Send {
-            handlers::$fun(self, params)
+    ($fun:ident, $params:ty, $output:ty $(, $room:ident)?) => {
+        fn $fun(
+            &self,
+            params: $params,
+            $($room: usize,)?
+        ) -> impl Future<Output = Result<$output, ApiError>> + Send {
+            handlers::$fun(self, params $(, $room)?)
         }
     };
 }

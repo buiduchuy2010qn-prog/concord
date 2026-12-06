@@ -2,13 +2,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_api::{Control, ControlService, Delivery, Origin, Reload, valid_status_ranges};
+use concord_api::{Control, ControlService, DelayTarget, Delivery, Origin, Reload};
 use concord_common::Tasks;
 use concord_proto::types::{
-    ConfigPatchParams, ConnectionCloseParams, CoreEvent, DelayRunEvent, DelayRunParams,
-    DelayTestParams, DnsQueryParams, Empty, EventsWatchParams, GeoUpdateParams, ProviderKind,
-    ProviderNameParams, ProxySelectParams, ProxyStatesParams, ResourceKind, ResourcePhase,
-    TunPatch,
+    ConnectionCloseParams, CoreEvent, DelayRunEvent, DnsQueryParams, Empty, EventsWatchParams,
+    GeoUpdateParams, ProviderKind, ProviderNameParams, ProxySelectParams, ProxyStatesParams,
+    ResourceKind, ResourcePhase,
 };
 use concord_proto::{ApiError, ErrorData, MAX_MESSAGE};
 use futures_util::StreamExt;
@@ -16,12 +15,17 @@ use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Limited};
 use hyper::body::{Body as _, Incoming};
 use serde_json::{Map, Value, json};
+use tokio::time::timeout;
 
 use crate::http::{
-    Body, bad_request, empty, error, json, not_found, parse_body, query, segments, unsupported,
+    Body, ConfigSource, Object, bad_request, empty, error, json, not_found, query, segments,
+    statuses, unsupported,
 };
+use crate::patch::Patch;
 use crate::shapes::{self, Catalog};
-use crate::stream;
+use crate::{CLIENT_TIMEOUT, stream};
+
+const DEFAULT_CONNECTIONS_INTERVAL_MS: u64 = 1000;
 
 pub struct Routes {
     pub control: Arc<Control>,
@@ -53,7 +57,8 @@ impl Routes {
             (_, ["configs", ..]) => self.configs(request, &method, &path[1..]).await,
             (_, ["proxies", rest @ ..]) => self.proxies(request, &method, rest).await,
             (&Method::GET, ["group", rest @ ..]) => self.groups(request, rest).await,
-            (&Method::GET, ["rules"]) => self.rules().await,
+            (&Method::GET, ["rules"]) => self.rules(),
+            (&Method::PATCH, ["rules", "disable"]) => self.disable_rules(request).await,
             (_, ["connections", rest @ ..]) => self.connections(request, &method, rest).await,
             (_, ["providers", "proxies", rest @ ..]) => {
                 self.proxy_providers(request, &method, rest).await
@@ -70,8 +75,7 @@ impl Routes {
                 empty(StatusCode::NO_CONTENT)
             }
             (&Method::GET, ["dns", "query"]) => self.dns_query(&request).await,
-            (_, ["restart" | "upgrade" | "debug" | "storage" | "ui", ..])
-            | (&Method::PATCH, ["rules", "disable"]) => unsupported(),
+            (_, ["restart" | "upgrade" | "debug" | "storage" | "ui", ..]) => unsupported(),
             (
                 _,
                 []
@@ -126,7 +130,9 @@ impl Routes {
                     (&Method::GET, []) => json(&proxy),
                     (&Method::PUT, []) => self.select(request, &catalog, name).await,
                     (&Method::DELETE, []) => self.unfix(&catalog, name).await,
-                    (&Method::GET, ["delay"]) => self.delay(&request, name).await,
+                    (&Method::GET, ["delay"]) => {
+                        self.delay(&request, DelayTarget::Direct, name).await
+                    }
                     _ => method_not_allowed(),
                 }
             }
@@ -140,7 +146,7 @@ impl Routes {
         catalog: &Catalog,
         group: &str,
     ) -> Response<Body> {
-        let Some(body) = read_json(request).await else {
+        let Some(body): Option<Value> = read_json(request).await else {
             return bad_request();
         };
         let Some(name) = body.get("name").and_then(Value::as_str) else {
@@ -200,31 +206,34 @@ impl Routes {
 
     /// `proxies.go:106-148`: a bad `timeout` or `expected` is 400, a deadline
     /// already past is 504, any other failure 503.
-    async fn delay(&self, request: &Request<Incoming>, name: &str) -> Response<Body> {
+    async fn delay(
+        &self,
+        request: &Request<Incoming>,
+        target: DelayTarget,
+        name: &str,
+    ) -> Response<Body> {
         let Some(timeout) = query(request.uri(), "timeout").and_then(|t| t.parse::<i16>().ok())
         else {
             return bad_request();
         };
-        let expected = query(request.uri(), "expected");
-        if !valid_status_ranges(expected.as_deref().unwrap_or_default()) {
+        let Some(expected) = statuses(request) else {
             return bad_request();
-        }
+        };
         let Ok(timeout) = u64::try_from(timeout) else {
             return error(StatusCode::GATEWAY_TIMEOUT, "Timeout");
         };
         if timeout == 0 {
             return error(StatusCode::GATEWAY_TIMEOUT, "Timeout");
         }
-        let params = DelayTestParams {
-            proxy: name.to_string(),
-            url: query(request.uri(), "url"),
-            timeout: Some(timeout),
-            expected,
-        };
-        match self.control.delay_test(params).await {
-            Ok(result) if result.value > 0 => json(&json!({ "delay": result.value })),
-            Ok(result) if result.value == -1 => error(StatusCode::GATEWAY_TIMEOUT, "Timeout"),
-            Ok(_) | Err(_) => error(
+        let url = query(request.uri(), "url");
+        let result = self
+            .control
+            .delay_test_of(target, name, url, expected, timeout)
+            .await;
+        match result.value {
+            delay if delay > 0 => json(&json!({ "delay": delay })),
+            -1 => error(StatusCode::GATEWAY_TIMEOUT, "Timeout"),
+            _ => error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "An error occurred in the delay test",
             ),
@@ -247,8 +256,8 @@ impl Routes {
                 if info.fixed.is_some() {
                     let _ = self.clear_fixed(name).await;
                 }
-                let members = info.all.clone().unwrap_or_default();
-                self.group_delay(&request, members).await
+                let targets = self.control.group_targets(name);
+                self.group_delay(&request, targets).await
             }
             _ => not_found_text(),
         }
@@ -258,33 +267,28 @@ impl Routes {
     async fn group_delay(
         &self,
         request: &Request<Incoming>,
-        members: Vec<String>,
+        targets: Vec<(String, DelayTarget)>,
     ) -> Response<Body> {
         let Some(timeout) = query(request.uri(), "timeout").and_then(|t| t.parse::<i32>().ok())
         else {
             return bad_request();
         };
-        let expected = query(request.uri(), "expected");
-        if !valid_status_ranges(expected.as_deref().unwrap_or_default()) {
+        let Some(expected) = statuses(request) else {
             return bad_request();
-        }
+        };
         let timeout = match u64::try_from(timeout) {
             Ok(timeout) if timeout > 0 => timeout,
             _ => return error(StatusCode::GATEWAY_TIMEOUT, ALL_TIMED_OUT),
         };
-        let params = DelayRunParams {
-            proxies: members,
-            url: query(request.uri(), "url"),
-            timeout: Some(timeout),
-            concurrency: None,
+        let url = query(request.uri(), "url");
+        let mut events = self.control.delay_run_of(
+            targets,
+            url,
             expected,
-            watch: Default::default(),
-        };
-        let Ok(run) = self.control.delay_run(params).await else {
-            return bad_request();
-        };
+            timeout,
+            Some(GROUP_DELAY_CONCURRENCY),
+        );
         let mut delays: HashMap<String, i32> = HashMap::new();
-        let mut events = run.events;
         while let Some(Delivery::Event { data, .. }) = events.next().await {
             match data {
                 DelayRunEvent::Result { name, value, .. } if value > 0 => {
@@ -300,11 +304,20 @@ impl Routes {
         json(&delays)
     }
 
-    async fn rules(&self) -> Response<Body> {
-        match self.control.rule_list(Empty {}).await {
-            Ok(list) => json(&shapes::rules(&list.rules)),
-            Err(_) => json(&json!({ "rules": [] })),
+    fn rules(&self) -> Response<Body> {
+        json(&shapes::rules(&self.control.rule_views()))
+    }
+
+    /// `hub/route/rules.go:75-99`: `{ "<index>": true/false }`, ignoring negative or
+    /// out-of-range indices and resetting on config reload or restart.
+    async fn disable_rules(&self, request: Request<Incoming>) -> Response<Body> {
+        let Some(updates) = read_json(request).await.and_then(shapes::rule_disables) else {
+            return bad_request();
+        };
+        if !updates.is_empty() {
+            self.control.rule_disable(&updates);
         }
+        empty(StatusCode::NO_CONTENT)
     }
 
     async fn connections(
@@ -316,7 +329,7 @@ impl Routes {
         match (method, rest) {
             (&Method::GET, []) if crate::http::is_websocket(request.headers()) => {
                 let period = match query(request.uri(), "interval") {
-                    None => 1000,
+                    None => DEFAULT_CONNECTIONS_INTERVAL_MS,
                     Some(text) => match text.parse::<u64>() {
                         Ok(millis) if millis > 0 => millis,
                         _ => return bad_request(),
@@ -355,9 +368,30 @@ impl Routes {
         method: &Method,
         rest: &[&str],
     ) -> Response<Body> {
-        let Some(catalog) = self.catalog().await else {
-            return not_found();
-        };
+        if let ["default", tail @ ..] = rest {
+            return match (method, tail) {
+                (&Method::PUT, []) | (&Method::GET, ["healthcheck"]) => {
+                    empty(StatusCode::NO_CONTENT)
+                }
+                (&Method::GET, tail) => {
+                    let Some(catalog) = self.catalog().await else {
+                        return not_found();
+                    };
+                    let [proxy, rest @ ..] = tail else {
+                        return json(&catalog.default_provider());
+                    };
+                    let Some(member) = catalog.default_member(proxy) else {
+                        return not_found();
+                    };
+                    match rest {
+                        [] => json(&catalog.shape(member)),
+                        ["healthcheck"] => self.delay(&request, DelayTarget::Direct, proxy).await,
+                        _ => not_found_text(),
+                    }
+                }
+                _ => method_not_allowed(),
+            };
+        }
         let providers: Vec<_> = self
             .control
             .provider_list(Empty {})
@@ -371,97 +405,67 @@ impl Routes {
             if method != Method::GET {
                 return method_not_allowed();
             }
+            let Some(catalog) = self.catalog().await else {
+                return not_found();
+            };
             let mut map = Map::new();
             for info in &providers {
-                map.insert(info.name.clone(), catalog.provider(info));
+                let members = self.control.provider_members(&info.name);
+                map.insert(info.name.clone(), shapes::proxy_provider(info, &members));
             }
             map.insert("default".to_string(), catalog.default_provider());
             return json(&json!({ "providers": map }));
         };
-        if *name == "default" {
-            return match (method, tail) {
-                (&Method::GET, []) => json(&catalog.default_provider()),
-                (&Method::PUT, []) | (&Method::GET, ["healthcheck"]) => {
-                    empty(StatusCode::NO_CONTENT)
-                }
-                (&Method::GET, [proxy, rest @ ..]) => {
-                    let Some(member) = catalog.default_member(proxy) else {
-                        return not_found();
-                    };
-                    match rest {
-                        [] => json(&member),
-                        ["healthcheck"] => self.delay(&request, proxy).await,
-                        _ => not_found_text(),
-                    }
-                }
-                _ => method_not_allowed(),
-            };
-        }
         let Some(info) = providers.iter().find(|info| info.name == *name) else {
             return not_found();
         };
-        let params = || ProviderNameParams {
-            name: name.to_string(),
-        };
         match (method, tail) {
-            (&Method::GET, []) => json(&catalog.provider(info)),
-            (&Method::PUT, []) => match self.control.provider_update(params()).await {
-                Ok(_) => empty(StatusCode::NO_CONTENT),
+            (&Method::GET, []) => json(&shapes::proxy_provider(
+                info,
+                &self.control.provider_members(name),
+            )),
+            (&Method::PUT, []) => match self.control.proxy_provider_update(name).await {
+                Ok(()) => empty(StatusCode::NO_CONTENT),
                 Err(err) => error(StatusCode::SERVICE_UNAVAILABLE, &err.message),
             },
             (&Method::GET, ["healthcheck"]) => {
-                let _ = self.control.provider_health_check(params()).await;
+                let name = name.to_string();
+                let params = ProviderNameParams { name };
+                let _ = self.control.provider_health_check(params).await;
                 empty(StatusCode::NO_CONTENT)
             }
-            (&Method::GET, [proxy, rest @ ..]) => {
-                let member = catalog
-                    .groups
-                    .nodes
-                    .iter()
-                    .find(|node| node.name == *proxy && node.provider.as_deref() == Some(name));
-                let Some(member) = member else {
-                    return not_found();
-                };
-                match rest {
-                    [] => json(&shapes::node(member, catalog.states.get(*proxy))),
-                    ["healthcheck"] => self.delay(&request, proxy).await,
-                    _ => not_found_text(),
-                }
-            }
+            (&Method::GET, [proxy, rest @ ..]) => match rest {
+                [] => match self.control.provider_member(name, proxy) {
+                    Some((member, state)) => json(&shapes::node(&member, Some(&state))),
+                    None => not_found(),
+                },
+                ["healthcheck"] => match self.control.provider_target(name, proxy) {
+                    Some(target) => self.delay(&request, target, proxy).await,
+                    None => not_found(),
+                },
+                _ => not_found_text(),
+            },
             _ => method_not_allowed(),
         }
     }
 
     async fn rule_providers(&self, method: &Method, rest: &[&str]) -> Response<Body> {
-        let providers: Vec<_> = self
-            .control
-            .provider_list(Empty {})
-            .await
-            .map(|list| list.providers)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|info| info.kind == ProviderKind::Rule)
-            .collect();
         match (method, rest) {
             (&Method::GET, []) => {
+                let list = self.control.provider_list(Empty {}).await;
+                let providers = list.map(|list| list.providers).unwrap_or_default();
                 let map: Map<String, Value> = providers
                     .iter()
+                    .filter(|info| info.kind == ProviderKind::Rule)
                     .map(|info| (info.name.clone(), shapes::rule_provider(info)))
                     .collect();
                 json(&json!({ "providers": map }))
             }
-            (&Method::PUT, [name]) => {
-                if !providers.iter().any(|info| info.name == *name) {
-                    return not_found();
-                }
-                let params = ProviderNameParams {
-                    name: name.to_string(),
-                };
-                match self.control.provider_update(params).await {
-                    Ok(_) => empty(StatusCode::NO_CONTENT),
-                    Err(err) => error(StatusCode::SERVICE_UNAVAILABLE, &err.message),
-                }
-            }
+            (&Method::PUT, [name]) => match self.control.rule_provider_update(name).await {
+                Ok(()) => empty(StatusCode::NO_CONTENT),
+                Err(err) if matches!(err.data, ErrorData::NotFound { .. }) => not_found(),
+                Err(err) => error(StatusCode::SERVICE_UNAVAILABLE, &err.message),
+            },
             _ => method_not_allowed(),
         }
     }
@@ -499,13 +503,12 @@ impl Routes {
     }
 
     async fn patch(&self, request: Request<Incoming>) -> Response<Body> {
-        let Some(Value::Object(body)) = read_json(request).await else {
+        let Some(Object(patch)): Option<Object<Patch>> = read_json(request).await else {
             return bad_request();
         };
-        let params = match patch_params(&body, self.control.host_owned()) {
-            Ok(params) => params,
-            Err(Refusal::Invalid) => return bad_request(),
-            Err(Refusal::Unsupported(keys)) => {
+        let update = match patch.into_update(self.control.host_owned()) {
+            Ok(update) => update,
+            Err(keys) => {
                 return error(
                     StatusCode::BAD_REQUEST,
                     &format!("cannot be changed by Concord: {}", keys.join(", ")),
@@ -514,7 +517,7 @@ impl Routes {
         };
         match self
             .control
-            .config_patch_as(Origin::Controller, params)
+            .config_update_as(Origin::Controller, update)
             .await
         {
             Ok(_) => empty(StatusCode::NO_CONTENT),
@@ -531,16 +534,13 @@ impl Routes {
                 "the host owns the profile; reload it there",
             );
         }
-        let Some(body) = read_json(request).await else {
+        let Some(source): Option<Option<Object<ConfigSource>>> = read_json(request).await else {
             return bad_request();
         };
-        let text = |key: &str| {
-            body.get(key)
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-        };
-        let reload = match (text("payload"), text("path")) {
+        let ConfigSource { path, payload } =
+            source.map(|Object(source)| source).unwrap_or_default();
+        let text = |value: String| (!value.is_empty()).then_some(value);
+        let reload = match (text(payload), text(path)) {
             (Some(payload), _) => Reload::Text(payload),
             (None, Some(path)) => Reload::Path(path),
             (None, None) => Reload::Started,
@@ -622,6 +622,7 @@ impl Routes {
 const GEO_KINDS: [&str; 3] = ["MMDB", "ASN", "GEOSITE"];
 /// `groupbase.go:259`.
 const ALL_TIMED_OUT: &str = "get delay: all proxies timeout";
+const GROUP_DELAY_CONCURRENCY: u32 = 10;
 
 fn method_not_allowed() -> Response<Body> {
     empty(StatusCode::METHOD_NOT_ALLOWED)
@@ -638,235 +639,13 @@ fn not_found_text() -> Response<Body> {
     response
 }
 
-async fn read_json(request: Request<Incoming>) -> Option<Value> {
+async fn read_json<T: serde::de::DeserializeOwned>(request: Request<Incoming>) -> Option<T> {
     let body = request.into_body();
     if body.size_hint().lower() > MAX_MESSAGE {
         return None;
     }
     let limit = usize::try_from(MAX_MESSAGE).unwrap_or(usize::MAX);
-    let bytes = Limited::new(body, limit).collect().await.ok()?.to_bytes();
-    parse_body(&bytes)
-}
-
-enum Refusal {
-    Invalid,
-    Unsupported(Vec<String>),
-}
-
-/// Keys of mihomo's `configSchema` that Concord does not change live.
-const FIXED_KEYS: [&str; 11] = [
-    "port",
-    "socks-port",
-    "redir-port",
-    "tproxy-port",
-    "tuic-server",
-    "ss-config",
-    "vmess-config",
-    "tcptun-config",
-    "udptun-config",
-    "skip-auth-prefixes",
-    "interface-name",
-];
-
-const TUN_KEYS: [&str; 4] = ["enable", "device", "stack", "auto-route"];
-
-/// mihomo's `PATCH /configs` over the fields Concord can change. Nothing is
-/// applied when a field is out of reach, so a dashboard never sees a change
-/// reported that did not happen.
-fn patch_params(body: &Map<String, Value>, host_owned: bool) -> Result<ConfigPatchParams, Refusal> {
-    let present = |key: &str| body.get(key).is_some_and(|value| !value.is_null());
-    let mut refused: Vec<String> = FIXED_KEYS
-        .iter()
-        .filter(|key| present(key))
-        .map(|key| (*key).to_string())
-        .collect();
-    if present("sniffing") {
-        refused.push("sniffing".to_string());
-    }
-    let mut params = ConfigPatchParams::default();
-    if let Some(tun) = body.get("tun").filter(|tun| !tun.is_null()) {
-        let Value::Object(tun) = tun else {
-            return Err(Refusal::Invalid);
-        };
-        if host_owned {
-            refused.push("tun".to_string());
-        } else {
-            refused.extend(
-                tun.iter()
-                    .filter(|(key, value)| !value.is_null() && !TUN_KEYS.contains(&key.as_str()))
-                    .map(|(key, _)| format!("tun.{key}")),
-            );
-            params.tun = Some(TunPatch {
-                enable: tun.get("enable").and_then(Value::as_bool).unwrap_or(false),
-                device: tun
-                    .get("device")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                auto_route: tun.get("auto-route").and_then(Value::as_bool),
-            });
-        }
-    }
-    if !refused.is_empty() {
-        return Err(Refusal::Unsupported(refused));
-    }
-    let flag = |key: &str| -> Result<Option<bool>, Refusal> {
-        match body.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::Bool(value)) => Ok(Some(*value)),
-            Some(_) => Err(Refusal::Invalid),
-        }
-    };
-    let word = |key: &str, allowed: &[&str]| -> Result<Option<String>, Refusal> {
-        match body.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::String(text)) => {
-                let lower = text.to_ascii_lowercase();
-                if allowed.contains(&lower.as_str()) {
-                    Ok(Some(lower))
-                } else {
-                    Err(Refusal::Invalid)
-                }
-            }
-            Some(_) => Err(Refusal::Invalid),
-        }
-    };
-    params.mode = word("mode", &["rule", "global", "direct"])?;
-    params.find_process_mode = word("find-process-mode", &["always", "strict", "off"])?;
-    params.log_level = match word(
-        "log-level",
-        &["debug", "info", "warning", "error", "silent"],
-    )? {
-        Some(level) => shapes::parse_level(&level),
-        None => None,
-    };
-    params.allow_lan = flag("allow-lan")?;
-    params.bind_address = match body.get("bind-address") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(host)) => Some(host.clone()),
-        Some(_) => return Err(Refusal::Invalid),
-    };
-    params.lan_allowed_ips = prefix_list(body, "lan-allowed-ips")?;
-    params.lan_disallowed_ips = prefix_list(body, "lan-disallowed-ips")?;
-    params.ipv6 = flag("ipv6")?;
-    params.tcp_concurrent = flag("tcp-concurrent")?;
-    params.mixed_port = match body.get("mixed-port") {
-        None | Some(Value::Null) => None,
-        Some(value) => Some(
-            value
-                .as_u64()
-                .and_then(|port| u16::try_from(port).ok())
-                .ok_or(Refusal::Invalid)?,
-        ),
-    };
-    Ok(params)
-}
-
-/// Checked as prefixes by the core, which refuses the whole patch on a bad one.
-fn prefix_list(body: &Map<String, Value>, key: &str) -> Result<Option<Vec<String>>, Refusal> {
-    match body.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|item| item.as_str().map(str::to_string).ok_or(Refusal::Invalid))
-            .collect::<Result<_, _>>()
-            .map(Some),
-        Some(_) => Err(Refusal::Invalid),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use concord_proto::types::LogLevel;
-
-    use super::*;
-
-    fn object(value: Value) -> Map<String, Value> {
-        match value {
-            Value::Object(map) => map,
-            _ => unreachable!(),
-        }
-    }
-
-    #[test]
-    fn a_patch_maps_what_concord_changes_live() {
-        let body = object(json!({
-            "mode": "Global",
-            "log-level": "warning",
-            "allow-lan": true,
-            "mixed-port": 7891,
-            "unknown-key": 1,
-        }));
-        let params = patch_params(&body, true).ok().unwrap();
-        assert_eq!(params.mode.as_deref(), Some("global"));
-        assert_eq!(params.log_level, Some(LogLevel::Warning));
-        assert_eq!(params.allow_lan, Some(true));
-        assert_eq!(params.mixed_port, Some(7891));
-    }
-
-    #[test]
-    fn a_patch_carries_the_lan_keys() {
-        let body = object(json!({
-            "bind-address": "192.168.1.2",
-            "lan-allowed-ips": ["192.168.0.0/16"],
-            "lan-disallowed-ips": [],
-        }));
-        let params = patch_params(&body, true).ok().unwrap();
-        assert_eq!(params.bind_address.as_deref(), Some("192.168.1.2"));
-        assert_eq!(
-            params.lan_allowed_ips,
-            Some(vec!["192.168.0.0/16".to_string()])
-        );
-        assert_eq!(params.lan_disallowed_ips, Some(Vec::new()));
-        let body = object(json!({ "lan-allowed-ips": "192.168.0.0/16" }));
-        assert!(matches!(patch_params(&body, true), Err(Refusal::Invalid)));
-    }
-
-    #[test]
-    fn a_patch_with_a_field_out_of_reach_changes_nothing() {
-        let body = object(json!({ "mode": "rule", "port": 7890, "sniffing": true }));
-        match patch_params(&body, false) {
-            Err(Refusal::Unsupported(keys)) => assert_eq!(keys, ["port", "sniffing"]),
-            _ => panic!("the patch must be refused"),
-        }
-    }
-
-    #[test]
-    fn tun_is_the_hosts_when_a_host_owns_the_core() {
-        let body = object(json!({ "tun": { "enable": true } }));
-        assert!(matches!(
-            patch_params(&body, true),
-            Err(Refusal::Unsupported(keys)) if keys == ["tun"]
-        ));
-        let params = patch_params(&body, false).ok().unwrap();
-        assert_eq!(params.tun.map(|tun| tun.enable), Some(true));
-    }
-
-    #[test]
-    fn a_tun_stack_patches_nothing() {
-        let without = patch_params(&object(json!({ "tun": { "enable": true } })), false).ok();
-        for stack in [
-            json!("System"),
-            json!("bogus"),
-            json!(""),
-            json!(1),
-            json!({}),
-        ] {
-            let body = object(json!({ "tun": { "enable": true, "stack": stack } }));
-            assert_eq!(patch_params(&body, false).ok(), without, "{stack}");
-        }
-    }
-
-    #[test]
-    fn a_bad_value_is_a_bad_body() {
-        for body in [
-            json!({ "mode": "everything" }),
-            json!({ "ipv6": "yes" }),
-            json!({ "mixed-port": 70000 }),
-        ] {
-            assert!(matches!(
-                patch_params(&object(body), false),
-                Err(Refusal::Invalid)
-            ));
-        }
-    }
+    let read = Limited::new(body, limit).collect();
+    let bytes = timeout(CLIENT_TIMEOUT, read).await.ok()?.ok()?.to_bytes();
+    serde_json::from_slice(&bytes).ok()
 }

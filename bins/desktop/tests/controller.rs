@@ -191,14 +191,19 @@ fn compare(path: &str, theirs: &Value, ours: &Value, out: &mut Vec<String>) {
 
 /// Differences `docs/compatibility.md` lists. A list mihomo leaves `null` where
 /// Concord writes `[]` is not compared.
-const ACCEPTED: [&str; 7] = [
-    "/rules/rules/0/extra: only mihomo",
+const ACCEPTED: [&str; 12] = [
+    "/configs/etag-support: only mihomo",
+    "/configs/geodata-loader: only mihomo",
+    "/configs/geodata-mode: only mihomo",
+    "/configs/geosite-matcher: only mihomo",
+    "/configs/geox-url/geo-ip: only mihomo",
     "/configs/lan-allowed-ips: mihomo array Concord null",
     "/configs/lan-disallowed-ips: mihomo array Concord null",
     "/configs/tun/inet4-address: only mihomo",
     "/configs/tun/inet6-address: only mihomo",
-    "/configs/tun/recvmsgx: only mihomo",
     "/configs/tun/processors-per-channel: only mihomo",
+    "/configs/tun/recvmsgx: only mihomo",
+    "/configs/tun/stack: only mihomo",
 ];
 
 #[test]
@@ -250,4 +255,30 @@ fn the_controller_answers_in_mihomos_shapes() {
         );
     }
     assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
+#[test]
+fn an_acknowledged_standalone_pick_survives_a_kill_and_a_clear_survives_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let port = port_to_bind_later();
+    let set = |name: &str| {
+        let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let body = serde_json::json!({"name":name}).to_string();
+        write!(socket, "PUT /proxies/G HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {SECRET}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+    };
+    {
+        let _core = start(BINARY, true, home.path(), port);
+        assert_eq!(get(port, "/proxies/G").1["now"], "DIRECT");
+        set("REJECT");
+    }
+    {
+        let _core = start(BINARY, true, home.path(), port);
+        assert_eq!(get(port, "/proxies/G").1["now"], "REJECT");
+        set("");
+    }
+    let _core = start(BINARY, true, home.path(), port);
+    assert_eq!(get(port, "/proxies/G").1["now"], "DIRECT");
 }

@@ -146,7 +146,7 @@ async fn no_redirect_hands_back_the_location() {
 }
 
 #[tokio::test]
-async fn a_redirect_loop_ends_after_ten_hops() {
+async fn a_redirect_loop_ends_at_the_tenth_request() {
     let server = serve_fn(|_| Resp::status(302).header("Location", "/")).await;
     let env = FakeEnv::new(&["node-a"]);
 
@@ -160,7 +160,77 @@ async fn a_redirect_loop_ends_after_ten_hops() {
         "{}",
         result.message
     );
-    assert_eq!(lock(&server.requests).len(), 11);
+    assert_eq!(lock(&server.requests).len(), 10);
+}
+
+#[tokio::test]
+async fn cross_origin_redirect_strips_credentials_and_custom_headers() {
+    let dest = serve_fn(|_| Resp::ok("done")).await;
+    let dest_url = dest.url("/landing");
+    let origin = serve_fn(move |_| Resp::status(302).header("Location", &dest_url)).await;
+    let env = FakeEnv::new(&["node-a"]);
+    let mut probe = request(&origin.url("/start"), "node-a");
+    probe.headers = vec![
+        ("User-Agent".into(), "probe-ua".into()),
+        ("Authorization".into(), "Bearer secret".into()),
+        ("Cookie".into(), "sid=1".into()),
+        ("Proxy-Authorization".into(), "Basic abc".into()),
+        ("X-API-Key".into(), "custom".into()),
+    ];
+
+    let result = run(&env.prober(), probe).await.unwrap();
+
+    assert_eq!(result.status, 200);
+    let landed = &lock(&dest.requests)[0];
+    assert_eq!(landed.header("user-agent"), Some("probe-ua"));
+    assert_eq!(landed.header("authorization"), None);
+    assert_eq!(landed.header("cookie"), None);
+    assert_eq!(landed.header("proxy-authorization"), None);
+    assert_eq!(landed.header("x-api-key"), None);
+}
+
+#[tokio::test]
+async fn explicit_host_is_kept_on_first_hop_and_same_origin_redirect_but_stripped_cross_origin() {
+    let cross = serve_fn(|_| Resp::ok("cross-done")).await;
+    let cross_url = cross.url("/landed");
+    let origin = serve_fn(move |req| match req.path.as_str() {
+        "/start" => Resp::status(302).header("Location", "/same"),
+        "/same" => Resp::status(302).header("Location", &cross_url),
+        _ => Resp::ok("unexpected"),
+    })
+    .await;
+    let env = FakeEnv::new(&["node-a"]);
+    let mut probe = request(&origin.url("/start"), "node-a");
+    probe.headers = vec![
+        ("Host".into(), "vhost.example".into()),
+        ("User-Agent".into(), "probe-ua".into()),
+    ];
+    probe.max_body = 64;
+
+    let result = run(&env.prober(), probe).await.unwrap();
+
+    assert_eq!(result.error, None, "{}", result.message);
+    assert_eq!(result.status, 200);
+    assert_eq!(result.body, "cross-done");
+    let origin_reqs = lock(&origin.requests);
+    assert_eq!(origin_reqs.len(), 2);
+    assert_eq!(
+        origin_reqs[0].header("host"),
+        Some("vhost.example"),
+        "first hop must preserve explicit Host override"
+    );
+    assert_eq!(
+        origin_reqs[1].header("host"),
+        Some("vhost.example"),
+        "same-origin redirect must preserve explicit Host override"
+    );
+    let cross_reqs = lock(&cross.requests);
+    assert_eq!(cross_reqs.len(), 1);
+    assert_eq!(
+        cross_reqs[0].header("host"),
+        Some(cross.addr.to_string().as_str()),
+        "cross-origin redirect must strip explicit Host and send destination authority"
+    );
 }
 
 #[tokio::test]
@@ -347,11 +417,11 @@ async fn the_chains_of_a_group_come_back_exit_first() {
 async fn waits_out_a_suspended_tunnel() {
     let server = serve_fn(|_| Resp::ok("resumed")).await;
     let env = FakeEnv::new(&[]);
-    env.suspended.store(true, Ordering::SeqCst);
+    env.suspended.send_replace(true);
     let resume = env.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(150)).await;
-        resume.suspended.store(false, Ordering::SeqCst);
+        resume.suspended.send_replace(false);
     });
     let mut probe = request(&server.url(""), "");
     probe.max_body = 64;
@@ -366,13 +436,34 @@ async fn waits_out_a_suspended_tunnel() {
 async fn times_out_while_the_tunnel_stays_suspended() {
     let server = serve_fn(|_| Resp::ok("unreachable")).await;
     let env = FakeEnv::new(&[]);
-    env.suspended.store(true, Ordering::SeqCst);
+    env.suspended.send_replace(true);
     let mut probe = request(&server.url(""), "");
     probe.timeout = Duration::from_millis(200);
 
     let result = run(&env.prober(), probe).await.unwrap();
 
     assert_eq!(result.error, Some(ProbeError::Timeout));
+}
+
+#[tokio::test(start_paused = true)]
+async fn dials_the_moment_the_tunnel_resumes() {
+    let env = FakeEnv::new(&[]);
+    env.refuse.store(true, Ordering::SeqCst);
+    env.suspended.send_replace(true);
+    let resume = env.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(125)).await;
+        resume.suspended.send_replace(false);
+    });
+    let started = tokio::time::Instant::now();
+    let mut probe = request("http://127.0.0.1:9", "");
+    probe.timeout = Duration::from_secs(10);
+
+    let result = run(&env.prober(), probe).await.unwrap();
+
+    assert_eq!(result.error, Some(ProbeError::Failed));
+    assert_eq!(lock(&env.dials).len(), 1);
+    assert_eq!(started.elapsed(), Duration::from_millis(125));
 }
 
 #[tokio::test]

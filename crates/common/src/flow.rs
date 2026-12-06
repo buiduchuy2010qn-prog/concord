@@ -1,3 +1,4 @@
+use std::future::poll_fn;
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -5,7 +6,7 @@ use std::task::{Context, Poll};
 
 use crate::addr::Address;
 use crate::meta::{FlowMeta, UdpFlow};
-use crate::packet::UdpPayload;
+use crate::packet::{SendFuture, UdpPayload};
 use crate::stream::BoxStream;
 
 pub trait FlowHandler: Send + Sync + 'static {
@@ -26,6 +27,23 @@ pub trait FlowHandler: Send + Sync + 'static {
     fn udp_round(&self, round: &mut dyn FnMut()) {
         round();
     }
+
+    /// Opens an explicit UDP association handle whose flows and sessions end on
+    /// [`UdpAssoc::close`]. Handlers that do not track associations return `None`.
+    fn open_udp_assoc(&self) -> Option<Arc<dyn UdpAssoc>> {
+        None
+    }
+}
+
+/// Dedicated UDP association handle bound to one inbound association (such as SOCKS5 UDP
+/// ASSOCIATE). Every flow handed to it carries a `conn` that is this association's alone.
+///
+/// Closing or dropping it refuses further packets and starts no further send or reply write. It
+/// waits for nothing, so it is safe from any callback; work another thread is already running
+/// may finish, and the sessions, their connection events included, end shortly after.
+pub trait UdpAssoc: Send + Sync + 'static {
+    fn handle(&self, flow: UdpFlow<'_>, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>);
+    fn close(&self);
 }
 
 /// Puts the echo reply for one request on the device.
@@ -40,8 +58,17 @@ pub trait UdpReply: Send + Sync + 'static {
         from: &Address,
     ) -> Poll<io::Result<()>>;
 
+    fn write_back<'a>(&'a self, payload: &'a [u8], from: &'a Address) -> SendFuture<'a> {
+        Box::pin(poll_fn(move |cx| self.poll_write_back(cx, payload, from)))
+    }
+
     /// The session behind this reply has ended, so what it holds for the client can go.
     fn session_ended(&self) {}
+
+    /// Mints a dedicated writer owned exclusively by one newly created UDP NAT session.
+    fn open_session(&self) -> Option<Arc<dyn UdpReply>> {
+        None
+    }
 
     /// Hands the receiving side of the session behind this reply to whoever writes its
     /// replies, which then polls `source` instead of the session running a receive task.

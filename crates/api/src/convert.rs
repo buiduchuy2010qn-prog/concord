@@ -17,13 +17,14 @@ use concord_proto::types::{
     DnsQueryResult, DnsQuestion, DnsRecord as WireRecord, FaultReason, FaultService, Features,
     GeneralChange, GeneralState, GroupInfo, LogLevel, Network, NodeInfo, ProviderInfo,
     ProviderKind, ProxyState, ServiceFault, StateChangeKind, SubscriptionInfo, TunState, UrlHealth,
-    Warning,
+    UsageBatch, UsageEntry, Warning,
 };
 use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 mod capture;
+mod mesh;
 mod module;
 mod probe;
 mod profile;
@@ -32,6 +33,7 @@ pub use self::capture::{
     body, certificate as mitm_certificate, content_kind, exchange, exchange_list, query_answer,
     script_output, status_class,
 };
+pub use self::mesh::{mesh_ping, mesh_status};
 
 pub use self::module::{module_status, module_view, validation};
 pub use self::probe::{outbound_ip, service_item};
@@ -41,6 +43,47 @@ pub fn unix_millis(at: SystemTime) -> i64 {
     at.duration_since(UNIX_EPOCH).map_or(0, |elapsed| {
         i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
     })
+}
+
+pub fn usage_batch(batch: &concord_engine::UsageBatch) -> UsageBatch {
+    UsageBatch {
+        id: batch.id,
+        entries: batch.entries.iter().map(usage_entry).collect(),
+    }
+}
+
+fn usage_entry(entry: &concord_engine::UsageEntry) -> UsageEntry {
+    let signed = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+    UsageEntry {
+        slot: signed(entry.slot.saturating_mul(1000)),
+        app: entry.app.clone(),
+        domain: entry.domain.clone(),
+        host: entry.host.clone(),
+        node: entry.node.clone(),
+        direct: entry.direct,
+        up: signed(entry.up),
+        down: signed(entry.down),
+    }
+}
+
+pub struct UsageWire;
+
+impl concord_engine::UsageMeasure for UsageWire {
+    fn empty_batch(&self, id: u64) -> usize {
+        let empty = UsageBatch {
+            id,
+            entries: Vec::new(),
+        };
+        encoded_len(serde_json::to_vec(&empty))
+    }
+
+    fn entry(&self, entry: &concord_engine::UsageEntry) -> usize {
+        encoded_len(serde_json::to_vec(&usage_entry(entry)))
+    }
+}
+
+fn encoded_len(encoded: serde_json::Result<Vec<u8>>) -> usize {
+    encoded.map_or(usize::MAX, |bytes| bytes.len())
 }
 
 pub fn log_level(level: EngineLevel) -> LogLevel {
@@ -63,6 +106,7 @@ pub fn fault(fault: concord_engine::ServiceFault) -> ServiceFault {
             Service::TProxy => FaultService::Tproxy,
             Service::Tun => FaultService::Tun,
             Service::Dns => FaultService::Dns,
+            Service::Mesh => FaultService::Mesh,
         },
         address: fault.address,
         reason: match fault.kind {
@@ -481,7 +525,7 @@ pub enum Blame {
 pub fn api_error(failure: Failure, blame: Blame) -> ApiError {
     let message = failure.to_string();
     match failure {
-        Failure::ConfigRejected(_) => ApiError::rejected(message, true),
+        Failure::ConfigRejected { fell_back, .. } => ApiError::rejected(message, fell_back),
         Failure::InvalidArguments(_) => ApiError::invalid_params(message),
         Failure::InvalidQuery(QueryError::Name) => ApiError::invalid_field("name", message),
         Failure::InvalidQuery(QueryError::Type) => ApiError::invalid_field("qtype", message),
@@ -489,6 +533,8 @@ pub fn api_error(failure: Failure, blame: Blame) -> ApiError {
         Failure::ProviderUpdating { .. } | Failure::GeoUpdating(_) => {
             ApiError::conflict("updating", message)
         }
+        Failure::EngineBusy(state) => ApiError::conflict(state, message),
+        Failure::TeardownOwed => ApiError::conflict("teardown_owed", message),
         Failure::ProviderUpdate { .. } => ApiError::rejected(message, false),
         Failure::RuleSet(err) => ApiError::rejected_because(err.code(), message),
         Failure::Request {
@@ -638,7 +684,10 @@ mod tests {
             source: "x".into(),
         };
         assert_eq!(
-            kind(Failure::ConfigRejected(text("bad")), Blame::Core),
+            kind(
+                Failure::config_rejected(std::io::Error::other("bad")),
+                Blame::Core
+            ),
             "rejected"
         );
         assert_eq!(
@@ -658,6 +707,22 @@ mod tests {
             kind(Failure::GeoUpdating(text("ASN")), Blame::Core),
             "conflict"
         );
+        let owed = api_error(Failure::TeardownOwed, Blame::Core);
+        assert_eq!(
+            owed.data,
+            ErrorData::Conflict {
+                state: Some("teardown_owed".into())
+            }
+        );
+        assert_eq!(owed.data.code(), -32012);
+        let busy = api_error(Failure::EngineBusy("initializing"), Blame::Core);
+        assert_eq!(
+            busy.data,
+            ErrorData::Conflict {
+                state: Some("initializing".into())
+            }
+        );
+        assert_eq!(busy.data.code(), -32012);
         assert_eq!(
             kind(
                 Failure::ProviderUpdate {

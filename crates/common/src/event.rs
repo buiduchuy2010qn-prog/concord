@@ -234,11 +234,6 @@ pub enum CoreEvent {
     Resource(ResourceUpdate),
     RouteChanged(RouteView),
     DialerLoop(Arc<str>),
-    /// The node of that name can carry nothing until its user logs in at `url`.
-    NodeLogin {
-        name: Arc<str>,
-        url: String,
-    },
     State(StateChange),
     ScriptNotification(ScriptNotification),
 }
@@ -264,6 +259,12 @@ pub trait EventSink: Send + Sync {
 
     /// A listed connection ended; its counters no longer move.
     fn closed(&self, _record: &ConnRecord) {}
+
+    /// A connection that failed to open: listed as opened and closed at once.
+    fn failed(&self, record: Arc<ConnRecord>) {
+        self.publish(CoreEvent::Request(record.clone()));
+        self.closed(&record);
+    }
 }
 
 pub struct NullSink;

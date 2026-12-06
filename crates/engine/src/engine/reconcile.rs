@@ -1,40 +1,76 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
+use concord_common::BoxStream;
 use concord_common::sync::lock;
-use concord_inbound::ListenSpec;
+use concord_group::Outbounds;
+use concord_inbound::{ListenSpec, TlsDialer, TlsFuture};
+use concord_tls::{TlsConnector, TlsOptions, TrustStore};
 
 use super::Engine;
+use crate::LifeTicket;
 use crate::apply::{Applied, listen_spec};
 use crate::dns_server::DnsServer;
+use crate::error::Failure;
 use crate::faults::{Service, ServiceFault};
+use crate::ntp::{self, NtpSettings};
+
+/// HTTP/1.1 client TLS dialer bound to one installed configuration's `TrustStore`.
+pub(super) struct InboundTls(Arc<TlsConnector>);
+
+impl InboundTls {
+    pub(super) fn from_trust(trust: Arc<TrustStore>) -> Option<Arc<dyn TlsDialer>> {
+        match TlsConnector::new(TlsOptions::default(), trust) {
+            Ok(connector) => Some(Arc::new(Self(Arc::new(connector)))),
+            Err(err) => {
+                tracing::error!(
+                    "inbound TLS connector unavailable for installed trust store: {err}"
+                );
+                None
+            }
+        }
+    }
+}
+
+impl TlsDialer for InboundTls {
+    fn connect(&self, stream: BoxStream, server_name: String) -> TlsFuture {
+        let connector = self.0.clone();
+        Box::pin(async move {
+            Ok(Box::new(connector.connect(stream, &server_name).await?) as BoxStream)
+        })
+    }
+}
 
 impl Engine {
     /// `dns.listen` serves only while the core runs, like the listeners.
     pub(super) async fn sync_dns_server(&self, applied: &Applied) {
         let mut server = self.dns_server.lock().await;
-        let resolver = self
+        let config = self
             .runtime()
-            .filter(|_| self.running.load(Ordering::SeqCst))
-            .map(|runtime| runtime.dns.clone());
-        let Some(resolver) = resolver else {
-            *server = None;
+            .filter(|_| self.running.load(Ordering::SeqCst));
+        let Some(config) = config else {
+            if let Some(stopped) = server.take() {
+                stopped.stop().await;
+            }
             self.faults.set_dns(None);
             return;
         };
         let (address, mark) = (applied.dns_listen.as_str(), applied.dns_listen_mark);
         if let Some(running) = server.as_ref() {
             if running.address() == address && running.mark() == mark {
-                running.set_resolver(resolver);
+                running.set_config(config);
                 return;
             }
-            *server = None;
+            if let Some(stopped) = server.take() {
+                stopped.stop().await;
+            }
         }
         self.faults.set_dns(None);
         if address.is_empty() {
             return;
         }
-        match DnsServer::start(address, mark, resolver, &self.own) {
+        match DnsServer::start(address, mark, config, &self.own) {
             Ok(started) => {
                 tracing::info!("DNS server listening at: {address}");
                 *server = Some(started);
@@ -68,6 +104,7 @@ impl Engine {
                 &spec,
                 applied.inbounds.clone(),
                 handler,
+                applied.inbound_tls.clone(),
                 self.shared.proxy_tasks.tasks(),
             )
             .await;
@@ -88,30 +125,137 @@ impl Engine {
         }
     }
 
-    pub async fn start_listeners(&self) {
-        let state = self.state.lock().await;
+    pub(super) async fn plan_mesh_for_setup(
+        &self,
+        mesh: Option<concord_mesh::TailscaleSpec>,
+    ) -> Result<concord_mesh::MeshPlan, concord_mesh::Stale> {
+        let goal = match mesh {
+            None => concord_mesh::ReconcileGoal::Clear,
+            Some(spec) if self.is_running() => concord_mesh::ReconcileGoal::EnsureRunning(spec),
+            Some(spec) => concord_mesh::ReconcileGoal::ConfigureStopped(spec),
+        };
+        self.shared.mesh.prepare(goal).await
+    }
+
+    pub(super) fn apply_mesh(plan: concord_mesh::MeshPlan) {
+        if let concord_mesh::Committed::AppliedWithFault(reason) = plan.apply() {
+            tracing::error!("[Tailscale] mesh config committed, its node did not: {reason}");
+        }
+    }
+
+    /// Refused, with a warning, when the engine is not in a lifetime that admits it.
+    pub async fn start_listeners(self: &Arc<Self>) {
+        let started = match self.life_ticket() {
+            Ok(ticket) => self.start_listeners_with(ticket).await,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = started {
+            tracing::warn!("start listeners: {err}");
+        }
+    }
+
+    pub async fn start_listeners_with(self: &Arc<Self>, ticket: LifeTicket) -> Result<(), Failure> {
+        let state = self.admitted(ticket).await?;
+        let engine = Arc::clone(self);
+        self.hand_over(async move {
+            engine.start_admitted(&state).await;
+            Ok(())
+        })
+        .await
+    }
+
+    pub(super) async fn start_admitted(&self, state: &Option<Applied>) {
         self.set_running(true);
         if let Some(applied) = state.as_ref() {
+            if applied.mesh.is_some() {
+                let _ = self
+                    .shared
+                    .mesh
+                    .reconcile(concord_mesh::ReconcileGoal::StartCurrent)
+                    .await;
+            } else {
+                let _ = self
+                    .shared
+                    .mesh
+                    .reconcile(concord_mesh::ReconcileGoal::Clear)
+                    .await;
+            }
             self.reconcile_listeners(applied).await;
             self.sync_dns_server(applied).await;
+            self.sync_watchdog(applied);
         }
         self.reset_resolver_connections();
         self.route.reset(self.is_running());
+        self.lifecycle_changed();
     }
 
-    pub async fn stop_listeners(&self) {
-        let _state = self.state.lock().await;
+    /// Refused, with a warning, when the engine is not in a lifetime that admits it.
+    pub async fn stop_listeners(self: &Arc<Self>) {
+        let stopped = match self.life_ticket() {
+            Ok(ticket) => self.stop_listeners_with(ticket).await,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = stopped {
+            tracing::warn!("stop listeners: {err}");
+        }
+    }
+
+    pub async fn stop_listeners_with(self: &Arc<Self>, ticket: LifeTicket) -> Result<(), Failure> {
+        let state = self.admitted(ticket).await?;
+        let engine = Arc::clone(self);
+        self.hand_over(async move {
+            engine.stop_admitted().await;
+            drop(state);
+            Ok(())
+        })
+        .await
+    }
+
+    /// The caller holds `state`.
+    pub(super) async fn stop_admitted(&self) {
+        self.watchdog.stop();
+        self.shared.mesh.halt();
         self.set_running(false);
-        self.listeners.stop_all().await;
+        self.listeners.stop_all(&self.own).await;
         self.faults.set_listeners(Vec::new());
-        *self.dns_server.lock().await = None;
+        if let Some(stopped) = self.dns_server.lock().await.take() {
+            stopped.stop().await;
+        }
         self.faults.set_dns(None);
         if !self.shared.android {
-            let mut slot = self.tun.lock().await;
-            self.close_tun(&mut slot).await;
+            self.tun.lock().await.close().await;
             self.faults.set_tun(None);
         }
         self.reset_resolver_connections();
         self.route.reset(self.is_running());
+        self.shared.mesh.drained().await;
+        self.lifecycle_changed();
+    }
+
+    pub(super) fn start_ntp(&self, applied: &Applied, outbounds: &Outbounds) {
+        let ntp = &applied.ntp;
+        if !ntp.enable || ntp.server.is_empty() || ntp.interval == 0 {
+            return;
+        }
+        let mut write_to_system = ntp.write_to_system;
+        if write_to_system && self.shared.android {
+            tracing::warn!(
+                "ntp write-to-system ignored: Android does not let apps set the system time"
+            );
+            write_to_system = false;
+        }
+        ntp::start(
+            &self.own,
+            NtpSettings {
+                server: ntp.server.clone(),
+                port: ntp.port,
+                interval: Duration::from_secs(u64::from(ntp.interval) * 60),
+                dialer_proxy: ntp.dialer_proxy.clone(),
+                write_to_system,
+            },
+            outbounds.env(),
+            self.shared.clock.clone(),
+            applied.stop.clone(),
+        );
     }
 }

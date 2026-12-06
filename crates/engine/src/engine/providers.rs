@@ -56,20 +56,47 @@ impl Providers<'_> {
             .then(|| proxy_provider_view(&provider))
     }
 
+    /// The rule provider of the name, else the proxy provider.
     pub async fn update(&self, name: &str) -> Result<(), Failure> {
-        if let Some(rules) = self.rule_providers()
-            && let Some(provider) = rules.get(name)
-        {
-            let provider: Arc<RuleProvider> = provider.clone();
-            if !rules.claim(&provider) {
-                return Err(updating_failure(name));
-            }
-            let outcome = rules.reported(&provider, rules.pull(&provider)).await;
-            rules.release(&provider);
-            outcome.map_err(|err| request_failure(err, Some(name)))?;
-            self.refresh_route();
-            return Ok(());
+        match self.rule(name) {
+            Some((rules, provider)) => self.pull_rule(&rules, &provider).await,
+            None => self.update_proxy(name).await,
         }
+    }
+
+    /// Only a listed rule provider, never a proxy provider of the name.
+    pub async fn update_listed_rule(&self, name: &str) -> Result<(), Failure> {
+        let (rules, provider) = self
+            .rule(name)
+            .filter(|(_, provider)| provider.is_listed())
+            .ok_or_else(|| not_found(name))?;
+        self.pull_rule(&rules, &provider).await
+    }
+
+    fn rule(&self, name: &str) -> Option<(Arc<RuleProviders>, Arc<RuleProvider>)> {
+        let rules = self.rule_providers()?;
+        let provider = rules.get(name)?.clone();
+        Some((rules, provider))
+    }
+
+    async fn pull_rule(
+        &self,
+        rules: &RuleProviders,
+        provider: &Arc<RuleProvider>,
+    ) -> Result<(), Failure> {
+        let name = provider.handle.name();
+        let _claim = rules
+            .claim(provider)
+            .ok_or_else(|| updating_failure(name))?;
+        let outcome = rules.reported(provider, rules.pull(provider)).await;
+        drop(_claim);
+        outcome.map_err(|err| request_failure(err, Some(name)))?;
+        self.refresh_route();
+        Ok(())
+    }
+
+    /// `update` for a name a rule provider shares.
+    pub async fn update_proxy(&self, name: &str) -> Result<(), Failure> {
         self.proxy_provider(name)?
             .update()
             .await
@@ -94,17 +121,17 @@ impl Providers<'_> {
                 return Err(update_failure(name, "not external provider"));
             }
             let provider: Arc<RuleProvider> = provider.clone();
-            if !rules.claim(&provider) {
-                return Err(updating_failure(name));
-            }
+            let _claim = rules
+                .claim(&provider)
+                .ok_or_else(|| updating_failure(name))?;
             let outcome = rules.side_load(&provider, data.into_bytes()).await;
-            rules.release(&provider);
+            drop(_claim);
             outcome.map_err(|err| update_failure(name, err))?;
             self.refresh_route();
             return Ok(());
         }
         self.proxy_provider(name)?
-            .side_load(data.as_bytes())
+            .side_load(data.into_bytes())
             .await
             .map_err(|err| match err {
                 ProviderError::Updating => updating_failure(name),
@@ -146,7 +173,10 @@ fn proxy_provider_view(provider: &ProxyProvider) -> ProviderView {
             total: info.total,
             expire: info.expire,
         }),
-        test_url: provider.health_check_url().to_string(),
+        test_url: provider
+            .health_check_url()
+            .map_or("", |url| &**url)
+            .to_owned(),
         expected_status: provider.expected_text().to_string(),
         behavior: "",
         format: "",
@@ -211,11 +241,165 @@ fn proxy_update_failure(name: &str, err: ProviderError) -> Failure {
         ProviderError::Updating => return updating_failure(name),
         ProviderError::Status(_) => false,
         ProviderError::Fetch(fetch) => fetch.kind == FetchErrorKind::Timeout,
-        ProviderError::Content(_) | ProviderError::Io(_) => return update_failure(name, err),
+        ProviderError::Content(_)
+        | ProviderError::Config(_)
+        | ProviderError::Budget(_)
+        | ProviderError::Read(_)
+        | ProviderError::Io(_) => return update_failure(name, err),
     };
     Failure::Request {
         provider: Some(name.to_string()),
         timed_out,
         source: err.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use async_trait::async_trait;
+    use concord_common::NullSink;
+    use concord_config::provider::{
+        HttpSource, RuleBehavior, RuleFormat, RuleProviderDef, RuleSource,
+    };
+    use concord_group::{FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher};
+    use concord_platform::HomeDir;
+    use concord_rules::RuleSetStore;
+    use tokio::io::AsyncWriteExt as _;
+
+    use super::*;
+    use crate::engine::tests::running;
+
+    struct CancelGateFetcher {
+        pause: AtomicBool,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        body: &'static [u8],
+    }
+
+    #[async_trait]
+    impl Fetcher for CancelGateFetcher {
+        async fn get_into(
+            &self,
+            _: FetchRequest,
+            sink: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
+        ) -> Result<FetchHead, FetchError> {
+            if self.pause.swap(false, Ordering::AcqRel) {
+                self.entered.notify_one();
+                self.release.notified().await;
+                return Err(FetchError::new(FetchErrorKind::Connection, "released"));
+            }
+            sink.write_all(self.body)
+                .await
+                .map_err(FetchError::from_io)?;
+            Ok(FetchHead {
+                status: 200,
+                headers: Vec::new(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_rule_provider_update_and_side_load_releases_claim() {
+        let (engine, _, home_dir) = running("rules:\n  - MATCH,DIRECT\n").await;
+        let home = Arc::new(HomeDir::new(home_dir.path()));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let fetcher = Arc::new(CancelGateFetcher {
+            pause: AtomicBool::new(true),
+            entered: entered.clone(),
+            release: release.clone(),
+            body: b"DOMAIN,ok.example\n",
+        });
+        let defs = vec![RuleProviderDef {
+            name: "rp".to_string(),
+            behavior: RuleBehavior::Classical,
+            format: RuleFormat::Text,
+            interval: 0,
+            source: RuleSource::Http(HttpSource {
+                url: "http://rules.test/rp.txt".to_string(),
+                path: "rules/rp.txt".to_string(),
+                proxy: String::new(),
+                header: Default::default(),
+                size_limit: 0,
+            }),
+            fallback: Vec::new(),
+            path_in_bundle: String::new(),
+            raw: Default::default(),
+        }];
+        let store = Arc::new(RuleSetStore::new());
+        let providers = Arc::new(
+            RuleProviders::new(
+                &defs,
+                &store,
+                &engine.shared.geo,
+                home,
+                fetcher.clone(),
+                Arc::new(NullSink),
+                engine.shared.route.clone(),
+            )
+            .unwrap(),
+        );
+        engine.shared.rule_providers.store(Some(providers));
+
+        // 1. Cancel `Providers::update` while awaiting fetch inside claim.
+        {
+            let prov = engine.providers();
+            let pending = prov.update("rp");
+            tokio::pin!(pending);
+            tokio::select! {
+                res = &mut pending => panic!("update finished before barrier: {res:?}"),
+                () = entered.notified() => {}
+            }
+            for attempt in ["B", "C"] {
+                assert!(
+                    matches!(
+                        engine.providers().update("rp").await,
+                        Err(Failure::ProviderUpdating { .. })
+                    ),
+                    "concurrent update {attempt} must see live claim while A is paused"
+                );
+            }
+            // Drop `pending` here to cancel the update request.
+        }
+        engine
+            .providers()
+            .update("rp")
+            .await
+            .expect("update after cancelled update must not stay stuck in ProviderUpdating");
+
+        // 2. Cancel `Providers::side_load` while awaiting geo fault fetch inside parse under claim.
+        fetcher.pause.store(true, Ordering::Release);
+        {
+            let prov = engine.providers();
+            let pending = prov.side_load("rp", "GEOIP,CN\nDOMAIN,side.example\n".to_string());
+            tokio::pin!(pending);
+            tokio::select! {
+                res = &mut pending => panic!("side_load finished before barrier: {res:?}"),
+                () = entered.notified() => {}
+            }
+            for attempt in ["B", "C"] {
+                assert!(
+                    matches!(
+                        engine
+                            .providers()
+                            .side_load("rp", "DOMAIN,other.example\n".to_string())
+                            .await,
+                        Err(Failure::ProviderUpdating { .. })
+                    ),
+                    "concurrent side_load {attempt} must see live claim while A is paused"
+                );
+            }
+            // Drop `pending` here to cancel the side_load request.
+        }
+        engine
+            .providers()
+            .side_load("rp", "DOMAIN,after.example\n".to_string())
+            .await
+            .expect("side_load after cancelled side_load must not stay stuck in ProviderUpdating");
+
+        engine.shutdown().await;
     }
 }

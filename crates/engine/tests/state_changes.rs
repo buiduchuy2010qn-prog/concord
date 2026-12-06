@@ -14,11 +14,15 @@ use concord_common::{
 };
 use concord_engine::{Engine, EngineConfig, SetupRequest, TunPatch, UpdateRequest};
 use concord_platform::NativePlatform;
+use concord_test_support::notified_until;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 #[derive(Default)]
-struct Changes(Mutex<Vec<StateChange>>);
+struct Changes {
+    seen: Mutex<Vec<StateChange>>,
+    changed: tokio::sync::Notify,
+}
 
 impl EventSink for Changes {
     fn enabled(&self) -> bool {
@@ -27,7 +31,8 @@ impl EventSink for Changes {
 
     fn publish(&self, event: CoreEvent) {
         if let CoreEvent::State(change) = event {
-            lock(&self.0).push(change);
+            lock(&self.seen).push(change);
+            self.changed.notify_waiters();
         }
     }
 }
@@ -47,11 +52,14 @@ impl Rig {
             platform: Arc::new(NativePlatform::new()),
         });
         let home = tempfile::tempdir().unwrap();
-        engine.init(home.path().to_str().unwrap(), 0).unwrap();
+        engine
+            .init_async(home.path().to_str().unwrap(), 0)
+            .await
+            .unwrap();
         std::fs::write(home.path().join("config.yaml"), config).unwrap();
         engine
             .setup(SetupRequest {
-                base: None,
+                source: concord_engine::ProfileSource::Working,
                 selected: BTreeMap::new(),
                 options: CoreOptions::default(),
             })
@@ -65,13 +73,21 @@ impl Rig {
     }
 
     fn taken(&self) -> Vec<StateChange> {
-        std::mem::take(&mut *lock(&self.changes.0))
+        std::mem::take(&mut *lock(&self.changes.seen))
+    }
+
+    async fn wait_taken(&self, wanted: usize) -> Vec<StateChange> {
+        let _ = notified_until(&self.changes.changed, Duration::from_secs(10), || {
+            lock(&self.changes.seen).len() >= wanted
+        })
+        .await;
+        self.taken()
     }
 }
 
 fn mode(mode: &str) -> UpdateRequest {
     UpdateRequest {
-        mode: Some(mode.to_string()),
+        mode: TunnelMode::parse(mode),
         ..UpdateRequest::default()
     }
 }
@@ -86,7 +102,7 @@ rules:
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn changes_carry_their_origin_and_are_numbered_in_the_order_they_took_effect() {
     let rig = Rig::new(SELECT).await;
-    let applied = rig.taken();
+    let applied = rig.wait_taken(1).await;
     assert!(matches!(
         applied.as_slice(),
         [StateChange {
@@ -110,7 +126,7 @@ async fn changes_carry_their_origin_and_are_numbered_in_the_order_they_took_effe
         .unwrap();
     assert_eq!(moved, start + 2);
     assert_eq!(
-        rig.taken(),
+        rig.wait_taken(2).await,
         [
             StateChange {
                 seq: start + 1,
@@ -158,11 +174,17 @@ async fn changes_carry_their_origin_and_are_numbered_in_the_order_they_took_effe
 }
 
 /// An HTTP proxy that drops its first client, so a test through it fails and
-/// marks the node dead, then answers each later one after `pause`, so a probe
-/// through it takes that long and brings the node back.
-async fn slow_proxy(pause: Duration) -> u16 {
+/// marks the node dead, then signals `probing` on the next client and holds the
+/// reply until `release` opens.
+async fn gated_proxy() -> (
+    u16,
+    tokio::sync::watch::Receiver<bool>,
+    tokio::sync::watch::Sender<bool>,
+) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let (probing_tx, probing_rx) = tokio::sync::watch::channel(false);
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         let mut first = true;
         while let Ok((mut stream, _)) = listener.accept().await {
@@ -170,13 +192,18 @@ async fn slow_proxy(pause: Duration) -> u16 {
                 drop(stream);
                 continue;
             }
+            let probing_tx = probing_tx.clone();
+            let mut release_rx = release_rx.clone();
             tokio::spawn(async move {
                 let mut head = Vec::new();
                 let mut byte = [0u8; 1];
-                for reply in [
+                for (step, reply) in [
                     "HTTP/1.1 200 Connection established\r\n\r\n",
                     "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
-                ] {
+                ]
+                .into_iter()
+                .enumerate()
+                {
                     head.clear();
                     while !head.ends_with(b"\r\n\r\n") {
                         if stream.read_exact(&mut byte).await.is_err() {
@@ -184,7 +211,12 @@ async fn slow_proxy(pause: Duration) -> u16 {
                         }
                         head.push(byte[0]);
                     }
-                    tokio::time::sleep(pause).await;
+                    if step == 0 {
+                        probing_tx.send_replace(true);
+                        if release_rx.wait_for(|&open| open).await.is_err() {
+                            return;
+                        }
+                    }
                     if stream.write_all(reply.as_bytes()).await.is_err() {
                         return;
                     }
@@ -192,12 +224,12 @@ async fn slow_proxy(pause: Duration) -> u16 {
             });
         }
     });
-    port
+    (port, probing_rx, release_tx)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_select_publishes_its_pick_before_it_probes_and_holds_back_no_other_change() {
-    let port = slow_proxy(Duration::from_millis(400)).await;
+    let (port, mut probing, release) = gated_proxy().await;
     let rig = Rig::new(&format!(
         "mixed-port: 0
 proxies:
@@ -214,15 +246,18 @@ rules:
         .test_delay("slow", "http://127.0.0.1:1/", 200)
         .await;
     assert!(dead.value < 0);
-    rig.taken();
+    let _ = rig.wait_taken(1).await;
 
     let engine = rig.engine.clone();
     let select =
         tokio::spawn(async move { engine.select_as(Origin::Controller, "F", "slow").await });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::timeout(Duration::from_secs(5), probing.wait_for(|&seen| seen))
+        .await
+        .expect("probe never reached gated proxy")
+        .unwrap();
     assert!(!select.is_finished(), "the probe should still be running");
     assert_eq!(
-        rig.taken(),
+        rig.wait_taken(1).await,
         [StateChange {
             seq: picked_seq(&rig).await,
             origin: Origin::Controller,
@@ -235,16 +270,17 @@ rules:
     );
 
     let moved = tokio::time::timeout(
-        Duration::from_secs(1),
+        Duration::from_secs(5),
         rig.engine.update_as(Origin::Host, mode("direct")),
     )
     .await
     .expect("an update must not wait for another origin's probe")
     .unwrap();
 
+    release.send_replace(true);
     let picked = select.await.unwrap().unwrap();
     assert!(picked.seq < moved);
-    let changes = rig.taken();
+    let changes = rig.wait_taken(1).await;
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0].origin, Origin::Host);
     assert_eq!(
@@ -277,21 +313,14 @@ rules:
         .test_delay("gone", "http://127.0.0.1:1/", 200)
         .await;
     assert!(dead.value < 0);
-    rig.taken();
+    let _ = rig.wait_taken(1).await;
 
     let picked = rig
         .engine
         .select_as(Origin::Host, "F", "gone")
         .await
         .unwrap();
-    let mut changes = Vec::new();
-    for _ in 0..100 {
-        changes.extend(rig.taken());
-        if changes.len() >= 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let changes = rig.wait_taken(2).await;
     assert_eq!(
         changes,
         [
@@ -323,7 +352,7 @@ rules:
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_setting_the_general_view_reports_is_part_of_a_change() {
     let rig = Rig::new(SELECT).await;
-    rig.taken();
+    let _ = rig.wait_taken(1).await;
     let mut request = mode("rule");
     request.tun = Some(TunPatch {
         enable: false,
@@ -340,7 +369,7 @@ async fn every_setting_the_general_view_reports_is_part_of_a_change() {
         .await
         .unwrap();
 
-    let changes = rig.taken();
+    let changes = rig.wait_taken(1).await;
     let [
         StateChange {
             origin: Origin::Controller,
@@ -366,4 +395,175 @@ async fn every_setting_the_general_view_reports_is_part_of_a_change() {
     );
     assert_eq!(general.mode, None);
     rig.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn standalone_restore_respects_membership_and_the_profile_switch() {
+    let rig = Rig::new(SELECT).await;
+    let apply = || {
+        rig.engine.setup(SetupRequest {
+            source: concord_engine::ProfileSource::Working,
+            selected: BTreeMap::from([("G".to_string(), "REJECT".to_string())]),
+            options: CoreOptions::default(),
+        })
+    };
+    let config = rig._home.path().join("config.yaml");
+    let file = rig._home.path().join("selected.bin");
+    apply().await.unwrap();
+    assert_eq!(rig.engine.selections()["G"], "REJECT");
+    rig.engine.select("G", "DIRECT").await.unwrap();
+    assert!(!file.exists());
+
+    rig.engine.set_profile_controller(true);
+    apply().await.unwrap();
+    assert!(rig.engine.selections().is_empty());
+    rig.engine.select("G", "REJECT").await.unwrap();
+    let saved = std::fs::read(&file).unwrap();
+    std::fs::write(&config, SELECT.replace("DIRECT, REJECT", "DIRECT")).unwrap();
+    apply().await.unwrap();
+    assert!(rig.engine.selections().is_empty());
+    std::fs::write(
+        &config,
+        format!("{SELECT}\nprofile: {{store-selected: false}}\n"),
+    )
+    .unwrap();
+    apply().await.unwrap();
+    assert!(rig.engine.selections().is_empty());
+    rig.engine.select("G", "DIRECT").await.unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), saved);
+    std::fs::write(&config, SELECT).unwrap();
+    apply().await.unwrap();
+    assert_eq!(rig.engine.selections()["G"], "REJECT");
+
+    rig.engine.set_profile_controller(false);
+    apply().await.unwrap();
+    rig.engine.select("G", "DIRECT").await.unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), saved);
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_home_taken_again_after_another_is_read_from_its_own_selection_file() {
+    let rig = Rig::new(SELECT).await;
+    rig.engine.set_profile_controller(true);
+    let apply = || {
+        rig.engine.setup(SetupRequest {
+            source: concord_engine::ProfileSource::Working,
+            selected: BTreeMap::new(),
+            options: CoreOptions::default(),
+        })
+    };
+    let init = |home: &std::path::Path| {
+        let home = home.to_str().unwrap().to_string();
+        let engine = rig.engine.clone();
+        async move { engine.init_async(&home, 0).await.unwrap() }
+    };
+    let file = rig._home.path().join("selected.bin");
+    apply().await.unwrap();
+    rig.engine.select("G", "REJECT").await.unwrap();
+    assert!(file.is_file());
+
+    let other = tempfile::tempdir().unwrap();
+    init(other.path()).await;
+    // What a new directory under the same name would hold.
+    std::fs::remove_file(&file).unwrap();
+    init(rig._home.path()).await;
+    apply().await.unwrap();
+    assert_ne!(
+        rig.engine.selections().get("G").map(String::as_str),
+        Some("REJECT")
+    );
+    rig.engine.select("G", "REJECT").await.unwrap();
+    assert!(file.is_file());
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_unreadable_selection_file_does_not_prevent_apply_or_reload() {
+    let rig = Rig::new(SELECT).await;
+    let file = rig._home.path().join("selected.bin");
+    std::fs::create_dir(&file).unwrap();
+    rig.engine.set_profile_controller(true);
+    let apply = || {
+        rig.engine.setup(SetupRequest {
+            source: concord_engine::ProfileSource::Working,
+            selected: BTreeMap::new(),
+            options: CoreOptions::default(),
+        })
+    };
+    apply().await.unwrap();
+    rig.engine.select("G", "REJECT").await.unwrap();
+    assert!(file.is_dir());
+    apply().await.unwrap();
+    assert!(rig.engine.selections().is_empty());
+    std::fs::remove_dir(&file).unwrap();
+    apply().await.unwrap();
+    rig.engine.select("G", "REJECT").await.unwrap();
+    assert!(file.is_file());
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn restoring_a_provider_pick_publishes_a_core_selection_after_apply() {
+    let initial = "proxies: [{name: late, type: direct}]\nproxy-groups: [{name: G, type: select, proxies: [DIRECT, late]}]\n";
+    let rig = Rig::new(initial).await;
+    rig.engine.set_profile_controller(true);
+    let apply = || {
+        rig.engine.setup(SetupRequest {
+            source: concord_engine::ProfileSource::Working,
+            selected: BTreeMap::new(),
+            options: CoreOptions::default(),
+        })
+    };
+    apply().await.unwrap();
+    rig.engine.select("G", "late").await.unwrap();
+    let _ = rig.wait_taken(1).await;
+    std::fs::write(
+        rig._home.path().join("nodes.yaml"),
+        "proxies: [{name: late, type: direct}]\n",
+    )
+    .unwrap();
+    let profile = "proxy-providers: {p: {type: file, path: nodes.yaml}}
+proxy-groups: [{name: G, type: select, proxies: [DIRECT], use: [p]}]
+";
+    std::fs::write(rig._home.path().join("config.yaml"), profile).unwrap();
+    apply().await.unwrap();
+    let changes = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut changes = Vec::new();
+        loop {
+            changes.extend(rig.taken());
+            if changes
+                .iter()
+                .any(|change| matches!(change.change, Change::Selected { .. }))
+            {
+                return changes;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let applied = changes
+        .iter()
+        .find(|change| matches!(change.change, Change::Applied))
+        .unwrap();
+    let selected = changes.iter().find(|event| {
+        matches!(&event.change, Change::Selected { group, proxy } if group == "G" && proxy == "late")
+    }).unwrap();
+    assert_eq!(selected.origin, Origin::Core);
+    assert!(selected.seq > applied.seq);
+    rig.engine.shutdown().await;
+}
+
+trait TestDelay {
+    async fn test_delay(&self, name: &str, url: &str, timeout: u64) -> concord_common::DelayResult;
+}
+
+impl TestDelay for Engine {
+    async fn test_delay(&self, name: &str, url: &str, timeout: u64) -> concord_common::DelayResult {
+        let (named, expected) = (concord_engine::DelayTarget::Named, Default::default());
+        self.prepare_delay(url, expected, timeout)
+            .run(&named, name)
+            .await
+    }
 }

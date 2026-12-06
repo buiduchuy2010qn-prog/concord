@@ -3,10 +3,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use concord_common::ConnRecord;
-use concord_engine::{Engine, GroupView, NodeView, ProxyView, ProxyViews, StatusRanges};
+use concord_engine::{
+    DelayTarget, Engine, GroupView, NodeView, ProxyView, ProxyViews, StatusRanges,
+};
 use concord_proto::types::{
-    ConnectionSnapshot, DelayRunEvent, EngineStatus, GroupInfo, NodeInfo, ProxyDelta, ProxyGroups,
-    Traffic,
+    ConnectionSnapshot, DelayRunEvent, EngineStatus, GroupInfo, MeshStatus, NodeInfo, ProxyDelta,
+    ProxyGroups, Traffic,
 };
 use futures_util::stream::{self, Stream};
 use futures_util::{FutureExt, StreamExt};
@@ -15,6 +17,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep};
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::bus::{ConnStream, EventBus};
+use crate::control::mesh::MeshBinding;
 use crate::convert;
 use crate::stream::{Delivery, EventStream, PolicyQueue, QueueStream, Subscription, policy_of};
 
@@ -104,6 +107,26 @@ pub fn engine_state(rx: watch::Receiver<EngineStatus>) -> Subscription<EngineSta
         let data = rx.borrow_and_update().clone();
         Some((Delivery::Event { data, dropped: 0 }, rx))
     });
+    Subscription::new(Some(snapshot), events.boxed())
+}
+
+pub(crate) async fn mesh(mesh: MeshBinding) -> Subscription<MeshStatus, MeshStatus> {
+    let changes = mesh.control.changes();
+    let snapshot = mesh.status().await;
+    let last = snapshot.clone();
+    let events = stream::unfold(
+        (mesh, changes, last),
+        move |(mesh, mut changes, mut last)| async move {
+            loop {
+                changes.changed().await.ok()?;
+                let data = mesh.status().await;
+                if data != last {
+                    last = data.clone();
+                    return Some((Delivery::Event { data, dropped: 0 }, (mesh, changes, last)));
+                }
+            }
+        },
+    );
     Subscription::new(Some(snapshot), events.boxed())
 }
 
@@ -244,30 +267,26 @@ impl Drop for CloseOnDrop {
 /// stops the tests that are still running.
 pub fn delay_run(
     engine: Arc<Engine>,
-    proxies: Vec<String>,
+    proxies: Vec<(String, DelayTarget)>,
     url: String,
     expected: StatusRanges,
-    timeout: i64,
+    timeout: u64,
     concurrency: Option<u32>,
 ) -> EventStream<DelayRunEvent> {
     let queue = PolicyQueue::new(policy_of("delay.run"), proxies.len() + 8);
     let sink = CloseOnDrop(queue.clone());
     let width = concurrency.map_or(usize::MAX, |width| width.max(1) as usize);
     let driver = engine.tasks().spawn(async move {
+        let test = engine.prepare_delay(&url, expected, timeout);
         let mut results = stream::iter(proxies)
-            .map(|name| {
-                let (engine, url, expected) = (engine.clone(), url.clone(), expected.clone());
-                async move {
-                    let result = engine
-                        .test_delay_expecting(&name, &url, &expected, timeout)
-                        .await;
-                    (name, result)
-                }
+            .map(|(name, target)| {
+                let test = &test;
+                async move { test.run(&target, &name).await }
             })
             .buffer_unordered(width);
-        while let Some((name, result)) = results.next().await {
+        while let Some(result) = results.next().await {
             sink.0.push(DelayRunEvent::Result {
-                name,
+                name: result.name,
                 url: result.url,
                 value: result.value,
             });

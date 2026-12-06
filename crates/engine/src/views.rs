@@ -99,6 +99,11 @@ pub struct RuleView {
     pub kind: String,
     pub payload: String,
     pub target: String,
+    pub disabled: bool,
+    pub hit_count: u64,
+    pub hit_at: i64,
+    pub miss_count: u64,
+    pub miss_at: i64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -201,6 +206,34 @@ fn tun_offload_warning(tun: &TunConfig, offloads: bool) -> Option<WarningView> {
         path: "tun.gso".to_string(),
         message: "offload is used whenever the device supports it".to_string(),
     })
+}
+
+pub(crate) fn host_owns_controller(
+    general: &mut concord_config::general::General,
+    warnings: &mut Vec<WarningView>,
+) {
+    const MESSAGE: &str = "the host sets this; the profile's value is ignored";
+    let written = [
+        (
+            "external-controller",
+            !std::mem::take(&mut general.external_controller).is_empty(),
+        ),
+        ("secret", !std::mem::take(&mut general.secret).is_empty()),
+        (
+            "external-controller-cors",
+            std::mem::take(&mut general.external_controller_cors)
+                != concord_config::general::ControllerCors::default(),
+        ),
+    ];
+    for (key, _) in written.into_iter().filter(|(_, written)| *written) {
+        tracing::warn!("[Config] {key}: {MESSAGE}");
+        warnings.push(WarningView {
+            level: "warning",
+            code: "host_owned_key",
+            path: key.to_string(),
+            message: MESSAGE.to_string(),
+        });
+    }
 }
 
 #[cfg(test)]

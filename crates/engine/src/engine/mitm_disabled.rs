@@ -1,15 +1,17 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering};
 
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
 use concord_tunnel::{ConnTable, Tunnel};
 
+pub(crate) struct ResolvedLimits;
+pub(crate) struct ActiveTerm;
+pub(crate) struct PreparedApply(bool);
+pub(crate) struct PostCommitWork;
+
 /// Stands in for the MITM engine in a build without the `mitm` feature: the engine's own
 /// calls into it do nothing. `concord-api` needs the feature for the MITM methods.
-pub struct MitmService {
-    pressure: AtomicI32,
-}
+pub struct MitmService;
 
 impl MitmService {
     pub(crate) const ENABLED: bool = false;
@@ -17,15 +19,10 @@ impl MitmService {
     pub(crate) fn new(
         _table: Arc<ConnTable>,
         _fetcher: Arc<dyn concord_group::Fetcher>,
-        _events: Arc<dyn concord_common::EventSink>,
+        _events: super::events::OrderedEvents,
+        _android: bool,
     ) -> Self {
-        MitmService {
-            pressure: AtomicI32::new(0),
-        }
-    }
-
-    pub(crate) fn is_started(&self) -> bool {
-        false
+        MitmService
     }
 
     pub(crate) fn script_hooks(
@@ -34,36 +31,55 @@ impl MitmService {
         None
     }
 
-    pub(crate) fn start(
+    pub(crate) async fn start(
         &self,
         _home: &Arc<HomeDir>,
         _tunnel: &Tunnel,
-        _running: bool,
         _tasks: concord_common::Tasks,
-    ) {
+        _pressure: &crate::oom::PressureArbiter,
+    ) -> Result<(), crate::error::Failure> {
+        Ok(())
     }
 
-    pub(crate) fn apply(
+    pub(crate) fn resolve_limits(
         &self,
+        _section: &concord_config::MitmDef,
+    ) -> Result<ResolvedLimits, crate::error::Failure> {
+        Ok(ResolvedLimits)
+    }
+
+    pub(crate) fn default_limits(&self) -> ResolvedLimits {
+        ResolvedLimits
+    }
+
+    pub(crate) async fn prepare_apply(
+        &self,
+        _term: ActiveTerm,
         section: &concord_config::MitmDef,
         _modules: Vec<concord_config::mitm::modules::AppliedModule>,
+        _limits: ResolvedLimits,
         _trust: Arc<TrustStore>,
         _tasks: concord_common::Tasks,
-    ) {
-        if section.enable {
+    ) -> Result<PreparedApply, crate::error::Failure> {
+        Ok(PreparedApply(section.enable))
+    }
+
+    pub(crate) fn commit_apply_locked(
+        &self,
+        prepared: PreparedApply,
+        _trusted_ca: Option<String>,
+    ) -> PostCommitWork {
+        if prepared.0 {
             tracing::warn!("[MITM] this build has no MITM; the section is ignored");
         }
+        PostCommitWork
     }
+
+    pub(crate) async fn finish_post_commit(&self, _work: PostCommitWork) {}
 
     pub(crate) fn set_running(&self, _running: bool) {}
 
-    pub fn set_pressure(&self, level: i32) {
-        self.pressure.store(level.clamp(0, 3), Ordering::Relaxed);
-    }
-
-    pub fn pressure(&self) -> i32 {
-        self.pressure.load(Ordering::Relaxed)
-    }
+    pub(crate) fn apply_effective_pressure(&self, _level: u8) {}
 
     pub(crate) fn set_capture(&self, _on: bool) {}
 
@@ -71,5 +87,5 @@ impl MitmService {
 
     pub(crate) fn network_changed(&self) {}
 
-    pub(crate) fn shutdown(&self) {}
+    pub(crate) async fn shutdown(&self) {}
 }

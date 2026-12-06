@@ -4,7 +4,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
+use concord_common::redirect::{MAX_REDIRECTS, is_redirect_status, strip_cross_origin};
 use concord_common::{Address, BoxStream};
+use concord_group::http::Target;
 use concord_tls::{TlsConnector, TlsOptions};
 use futures_util::{Stream, StreamExt};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header};
@@ -13,17 +15,14 @@ use hyper::body::Incoming;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::time::{Instant, sleep};
+use tokio::time::Instant;
 use url::{Position, Url};
 
 use super::ctx::{Ctx, ProbeError};
 use super::hits::{DialLog, HitRecorder, RouteHit};
 use super::{DEFAULT_PROBE_TIMEOUT, ProbeEnv, Prober};
 
-const TUNNEL_POLL: Duration = Duration::from_millis(50);
 const SCAN_OVERLAP: usize = 256;
-const MAX_REDIRECTS: usize = 10;
-const PRIVATE_ON_REDIRECT: [&str; 4] = ["authorization", "cookie", "cookie2", "www-authenticate"];
 const BODY_HEADERS: [&str; 5] = [
     "content-type",
     "content-length",
@@ -175,6 +174,22 @@ pub(super) async fn acquire(slots: &Arc<Semaphore>, ctx: &Ctx) -> Option<OwnedSe
     }
 }
 
+struct HopTarget {
+    url: Url,
+    target: Target,
+}
+
+impl HopTarget {
+    fn from_url(url: Url) -> Result<Self, Fail> {
+        let target = Target::from_url(&url).map_err(Fail::failed)?;
+        Ok(HopTarget { url, target })
+    }
+
+    fn parse(raw: &str) -> Result<Self, Fail> {
+        Self::from_url(Url::parse(raw).map_err(Fail::failed)?)
+    }
+}
+
 struct Head {
     status: StatusCode,
     headers: HeaderMap,
@@ -274,32 +289,32 @@ impl Prober {
     }
 
     async fn exchange(&self, ctx: &Ctx, req: &ProbeRequest, log: &DialLog) -> Result<Head, Fail> {
-        let mut url = Url::parse(&req.url).map_err(Fail::failed)?;
+        let mut hop = HopTarget::parse(&req.url)?;
+        let mut headers = req.headers.clone();
         let mut method = req.method.clone();
         let mut body = Bytes::from(req.body.clone());
-        let mut headers = req.headers.clone();
         let mut hops = 0;
         loop {
             let (sender, response) = self
-                .round_trip(ctx, &req.proxy, log, &url, &method, &headers, &body)
+                .round_trip(ctx, &req.proxy, log, &hop, &method, &headers, &body)
                 .await?;
             let (parts, incoming) = response.into_parts();
             let next = if req.no_redirect {
                 None
             } else {
-                redirect_target(&url, parts.status, &parts.headers)
+                redirect_target(&hop.url, parts.status, &parts.headers)
             };
             let Some(next) = next else {
                 return Ok(Head {
                     status: parts.status,
                     headers: parts.headers,
-                    url,
+                    url: hop.url,
                     body: incoming,
                     _sender: sender,
                 });
             };
             hops += 1;
-            if hops > MAX_REDIRECTS {
+            if hops == MAX_REDIRECTS {
                 return Err(Fail::failed(format!(
                     "stopped after {MAX_REDIRECTS} redirects"
                 )));
@@ -314,12 +329,9 @@ impl Prober {
                     !BODY_HEADERS.contains(&name.to_ascii_lowercase().as_str())
                 });
             }
-            if next.host_str() != url.host_str() {
-                headers.retain(|(name, _)| {
-                    !PRIVATE_ON_REDIRECT.contains(&name.to_ascii_lowercase().as_str())
-                });
-            }
-            url = next;
+            let next = HopTarget::from_url(next)?;
+            strip_cross_origin(&mut headers, &hop.target.origin(), &next.target.origin());
+            hop = next;
         }
     }
 
@@ -329,32 +341,13 @@ impl Prober {
         ctx: &Ctx,
         proxy: &str,
         log: &DialLog,
-        url: &Url,
+        hop: &HopTarget,
         method: &Method,
         headers: &[(String, String)],
         body: &Bytes,
     ) -> Result<(http1::SendRequest<Full<Bytes>>, Response<Incoming>), Fail> {
-        let tls = match url.scheme() {
-            "https" => true,
-            "http" => false,
-            other => {
-                return Err(Fail::failed(format!(
-                    "unsupported protocol scheme {other:?}"
-                )));
-            }
-        };
-        let host = url
-            .host_str()
-            .filter(|host| !host.is_empty())
-            .ok_or_else(|| Fail::failed("no Host in request URL"))?;
-        let port = url
-            .port_or_known_default()
-            .unwrap_or(if tls { 443 } else { 80 });
-        let bare_host = host.trim_matches(['[', ']']);
-        let stream = self
-            .dial(log, proxy, &Address::new(bare_host, port))
-            .await?;
-        let io: BoxStream = if tls {
+        let stream = self.dial(log, proxy, &hop.target.address()).await?;
+        let io: BoxStream = if hop.target.tls {
             let connector = TlsConnector::new(
                 TlsOptions {
                     alpn: vec!["http/1.1".to_string()],
@@ -363,7 +356,7 @@ impl Prober {
                 self.env.trust(),
             )
             .map_err(Fail::failed)?;
-            Box::new(connector.connect(stream, bare_host).await?)
+            Box::new(connector.connect(stream, &hop.target.host).await?)
         } else {
             stream
         };
@@ -379,13 +372,17 @@ impl Prober {
             }
         });
 
-        let target = &url[Position::BeforePath..Position::AfterQuery];
+        let uri = if hop.target.path.is_empty() {
+            "/"
+        } else {
+            &hop.target.path
+        };
         let mut request = Request::builder()
             .method(method.clone())
-            .uri(if target.is_empty() { "/" } else { target })
+            .uri(uri)
             .header(
                 header::HOST,
-                &url[Position::BeforeHost..Position::AfterPort],
+                &hop.url[Position::BeforeHost..Position::AfterPort],
             )
             .header(header::ACCEPT_ENCODING, "identity")
             .body(Full::new(body.clone()))
@@ -404,9 +401,7 @@ impl Prober {
         let index = log.track(&address.to_string());
         let pinned = (!proxy.is_empty()).then_some(proxy);
         if pinned.is_none() {
-            while self.env.suspended() {
-                sleep(TUNNEL_POLL).await;
-            }
+            self.env.resumed().await;
         }
         let dialed = self.env.dial(address, pinned).await?;
         log.settle(index, dialed.chains);
@@ -423,7 +418,7 @@ struct Fetched {
 }
 
 fn redirect_target(from: &Url, status: StatusCode, headers: &HeaderMap) -> Option<Url> {
-    if !matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+    if !is_redirect_status(status.as_u16()) {
         return None;
     }
     let location = headers.get(header::LOCATION)?.to_str().ok()?;

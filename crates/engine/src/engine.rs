@@ -1,70 +1,81 @@
 use std::collections::BTreeMap;
-use std::mem::take;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
+use concord_common::mesh::{MeshClaims, MeshControl};
 use concord_common::sync::lock;
-use concord_common::{
-    Change, ClockOffset, CoreEvent, CoreOptions, EventSink, Origin, RouteStamp, RouteView,
-    StateChange, Tasks,
-};
+use concord_common::{Change, ClockOffset, CoreOptions, EventSink, Origin, RouteView, Tasks};
 use concord_config::Profile;
-use concord_config::general::ControllerCors;
 use concord_config::tun::TunConfig;
 use concord_dns::{QueryError, QueryView};
 use concord_group::{Outbounds, SelectionStore};
 use concord_inbound::Listeners;
 use concord_net::{LoopbackGuard, Sockets};
-use concord_platform::{HomeDir, Platform, mmap};
+use concord_platform::{HomeDir, Platform};
 use concord_rules::geo::GeoStore;
 use concord_tls::TrustStore;
-use concord_tun::{Prefix, TunRunner};
-use concord_tunnel::{ConnTable, LiveOptions, Tunnel, TunnelStatus};
+use concord_tun::Prefix;
+use concord_tunnel::{ConnTable, Tunnel, TunnelStatus};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::TaskTracker;
 
-use crate::apply::{self, Applied, Options, Shared, TunnelUpstream};
+use crate::apply::{self, Applied, Options, Shared};
 use crate::dns_server::DnsServer;
 use crate::error::Failure;
-use crate::fake_ip_store;
 use crate::faults::Faults;
-use crate::ntp::{self, NtpSettings};
+use crate::oom::{MemoryWatchdog, PressureArbiter};
 use crate::ops;
-use crate::probe::{OutboundIpResult, Prober, RouteHit, ServiceItem};
+use crate::probe::Prober;
 use crate::probe_env::TunnelProbes;
 use crate::proxy_tasks::ProxyTasks;
-use crate::resources::{GeoUpdater, Identity, TunnelFetcher};
+use crate::resources::{BoundedGeoOpener, GeoUpdater, Identity, TunnelFetcher};
 use crate::route::RouteCounters;
 use crate::trust::TrustCache;
 use crate::views::*;
 
+mod commit;
+#[cfg(test)]
+pub(crate) mod commit_tests;
 mod connections;
 #[cfg(test)]
+mod dns_reload_tests;
+mod events;
+#[cfg(test)]
 mod fetch_tests;
+mod lifecycle;
 #[cfg(test)]
 mod lifecycle_tests;
+#[cfg(test)]
+mod mesh_tests;
 #[cfg_attr(not(feature = "mitm"), path = "engine/mitm_disabled.rs")]
 mod mitm;
 mod providers;
 mod proxies;
 mod reconcile;
 mod resource_ops;
+mod selected_file;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod tun;
+#[cfg(all(test, unix))]
+mod tun_tests;
+use tun::TunSlot;
 mod update;
 mod views;
 
+pub use commit::LifeTicket;
+pub(crate) use commit::{Claim, Lifetime};
 pub use mitm::MitmService;
 #[cfg(feature = "mitm")]
 pub use mitm::{
     ConnectionExchanges, FailureReason, FetchFailure, ModuleStatus, ResourceState, ResourceStatus,
 };
 pub use providers::Providers;
+pub use update::{TunPatch, UpdateRequest};
 
 pub struct EngineConfig {
     pub sink: Arc<dyn EventSink>,
@@ -72,73 +83,119 @@ pub struct EngineConfig {
     pub platform: Arc<dyn Platform>,
 }
 
+/// Where an apply reads its profile.
+pub enum ProfileSource {
+    /// The working profile; one that cannot be read or loaded leaves the built-in default.
+    Working,
+    /// The working profile as a core running on its own reloads it: one that cannot be read,
+    /// is empty or does not load changes nothing, and it is not written back.
+    Started,
+    /// A host's profile with its overlay merged over it, saved as the working profile once
+    /// installed.
+    Merged { path: String, overlay: String },
+    /// A whole profile that replaces the working one once installed. One that is empty or does
+    /// not load changes nothing.
+    Text(Vec<u8>),
+    /// As `Text`, from [`Engine::read_profile_file`].
+    File(ProfileFile),
+}
+
+/// A profile file read before its apply waited for the config, and the home it was read in.
+pub struct ProfileFile {
+    pub(crate) bytes: Vec<u8>,
+    home: Arc<HomeDir>,
+}
+
 pub struct SetupRequest {
-    pub base: Option<(String, String)>,
+    pub source: ProfileSource,
     pub selected: BTreeMap<String, String>,
     pub options: CoreOptions,
 }
 
-pub struct TunPatch {
-    pub enable: bool,
-    pub device: Option<String>,
-    pub auto_route: Option<bool>,
+type BuiltCandidate = (apply::Built, mitm::ResolvedLimits, Option<Vec<u8>>);
+
+enum BuiltProfile {
+    Candidate(BuiltCandidate),
+    Default(apply::Built, apply::ApplyError),
 }
 
+type LifecycleObserver = Arc<dyn Fn() + Send + Sync>;
+
+/// How a commit a request handed over ended.
+pub enum Outcome<'a> {
+    /// The request's own profile or patch is in force.
+    Installed { log_level: concord_common::LogLevel },
+    /// The built-in default is in force in place of the request's rejected profile.
+    InstalledDefault { log_level: concord_common::LogLevel },
+    /// The commit stopped before it installed anything.
+    Failed(&'a Failure),
+}
+
+/// Run by the task that commits a config once the commit has ended, while the config guard is
+/// still held, so callbacks run in commit order whether or not their request still waits. It
+/// may change its caller's own state and make synchronous engine calls; an engine method that
+/// waits for the config guard never returns.
+pub type OnCommitted = Box<dyn FnOnce(Outcome<'_>) + Send>;
+
+/// What a host sets on whichever runtime is in force. The lock is held while a value is
+/// written there and while a committed config's runtime is installed, so that one misses no
+/// change.
 #[derive(Default)]
-pub struct UpdateRequest {
-    pub tun: Option<TunPatch>,
-    pub allow_lan: Option<bool>,
-    pub bind_address: Option<String>,
-    pub lan_allowed_ips: Option<Vec<String>>,
-    pub lan_disallowed_ips: Option<Vec<String>>,
-    pub mixed_port: Option<u16>,
-    pub find_process_mode: Option<String>,
-    pub mode: Option<String>,
-    pub log_level: Option<String>,
-    pub ipv6: Option<bool>,
-    pub tcp_concurrent: Option<bool>,
-    pub unified_delay: Option<bool>,
-    pub authentication: Option<Vec<String>>,
-    /// `user:pass`; empty clears it.
-    pub host_credential: Option<String>,
-    pub geo_auto_update: Option<bool>,
-    pub geo_update_interval: Option<i64>,
-    pub geox_url: BTreeMap<String, String>,
-    pub options: Option<CoreOptions>,
+struct RuntimeSettings {
+    system_dns: Option<Vec<SocketAddr>>,
+    /// True while the external controller is configured; gates per-rule stats allocation.
+    rule_stats: bool,
 }
 
 pub struct Engine {
+    #[cfg(not(feature = "mitm"))]
     home: ArcSwapOption<HomeDir>,
     initialized: AtomicBool,
+    configured: AtomicBool,
     running: AtomicBool,
+    lifecycle_observer: StdMutex<Option<LifecycleObserver>>,
     sdk_version: AtomicI32,
     route: Arc<RouteCounters>,
-    shared: Shared,
-    table: Arc<ConnTable>,
+    pub(crate) shared: Shared,
+    pub(crate) table: Arc<ConnTable>,
     listeners: Listeners,
     /// `configMu`: one apply or update at a time, with what is in force.
-    state: AsyncMutex<Option<Applied>>,
+    state: Arc<AsyncMutex<Option<Applied>>>,
     /// Taken after `state`, never the other way round.
-    tun: AsyncMutex<Option<TunRunner>>,
+    tun: AsyncMutex<TunSlot>,
     tun_config: StdMutex<Option<(TunConfig, Option<Prefix>, bool)>>,
     dns_server: AsyncMutex<Option<DnsServer>>,
     faults: Faults,
     warnings: ArcSwap<Vec<WarningView>>,
-    system_dns: StdMutex<Option<Vec<SocketAddr>>>,
+    runtime_settings: StdMutex<RuntimeSettings>,
     dns_update_seq: AtomicU64,
-    mitm: MitmService,
+    pub(crate) mitm: Arc<MitmService>,
+    pub(crate) ordered_events: events::OrderedEvents,
+    pub(super) lifetime: Arc<Lifetime>,
+    pub(crate) pressure: Arc<PressureArbiter>,
+    pub(crate) watchdog: MemoryWatchdog,
+    pub(super) cli_watchdog: ArcSwap<CoreOptions>,
+    #[cfg(test)]
+    pub(crate) pause_after_setup_read_before_prepare: StdMutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     /// The engine's own tasks on its tracker, which only the end of the work they do stops.
-    own: Tasks,
+    pub(crate) own: Tasks,
     prober: Prober,
     /// Every background task the engine starts; shutdown ends them and waits, so nothing
     /// outlives the engine.
     tasks: TaskTracker,
     /// The last change of state a host keeps. Taken after `state`; held only to
     /// set a value and publish its change, never across a probe or a load.
-    intent: Arc<AsyncMutex<u64>>,
+    pub(crate) intent: Arc<AsyncMutex<u64>>,
     /// Whether the profile's `external-controller` and `secret` count, as they do
     /// when the core runs on its own; a host sets them through `config.patch`.
     profile_controller: AtomicBool,
+    selected_file: selected_file::SelectedFile,
+    usage: Arc<crate::usage::UsageStore>,
     /// The credential the host's own requests carry through the proxy listeners. A host
     /// sets it through `config.patch` and an apply keeps it, as with the controller.
     host_credential: StdMutex<Option<(String, String)>>,
@@ -148,26 +205,53 @@ pub struct Engine {
     answered: StdMutex<CancellationToken>,
 }
 
-const NOT_INITIALIZED: &str = "not initialized";
+pub(crate) const NOT_INITIALIZED: &str = "not initialized";
 
 /// Past this, shutdown reports the tasks still running and returns rather than hang on one.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 impl Engine {
     /// Call inside the runtime that should carry the flows.
     pub fn new(config: EngineConfig) -> Arc<Self> {
         let loopback_enabled = !config.android;
-        Self::build(config, loopback_enabled)
+        Self::build(config, loopback_enabled, None)
     }
 
     /// For integration tests only: like [`Engine::new`], with the loopback guard off for
     /// localhost harness setups where unrelated local sockets share a port number with DIRECT.
     #[doc(hidden)]
     pub fn without_loopback_guard(config: EngineConfig) -> Arc<Self> {
-        Self::build(config, false)
+        Self::build(config, false, None)
     }
 
-    fn build(config: EngineConfig, loopback_enabled: bool) -> Arc<Self> {
+    /// For integration tests only: like [`Engine::new`], joined to a network whose claims the
+    /// test writes.
+    #[doc(hidden)]
+    pub fn with_mesh(config: EngineConfig, mesh: Arc<dyn MeshClaims>) -> Arc<Self> {
+        let loopback_enabled = !config.android;
+        Self::build(config, loopback_enabled, Some(mesh))
+    }
+
+    /// The device's mesh controller for `mesh.*` status, watch, and runtime controls.
+    /// Always available: reports `Stopped` when `mesh.tailscale` is not enabled.
+    pub fn mesh_control(&self) -> Arc<dyn MeshControl> {
+        self.shared.mesh.clone()
+    }
+
+    fn build(
+        config: EngineConfig,
+        loopback_enabled: bool,
+        mesh: Option<Arc<dyn MeshClaims>>,
+    ) -> Arc<Self> {
+        Self::build_with(config, loopback_enabled, mesh, concord_mesh::Mesh::new)
+    }
+
+    pub(crate) fn build_with(
+        config: EngineConfig,
+        loopback_enabled: bool,
+        mesh: Option<Arc<dyn MeshClaims>>,
+        make_mesh: impl FnOnce(Arc<dyn Platform>, Tasks) -> Arc<concord_mesh::Mesh>,
+    ) -> Arc<Self> {
         let events = config.sink;
         let route = Arc::new(RouteCounters::new(events.clone()));
         let loopback_guard = LoopbackGuard::new(loopback_enabled);
@@ -186,7 +270,7 @@ impl Engine {
                 trust: TrustStore::from_parts(Vec::new(), &[], Vec::new()),
             }),
         });
-        let geo_store = Arc::new(GeoStore::new(".").with_opener(mmap::open_read_only));
+        let geo_store = Arc::new(GeoStore::new(".").with_opener(BoundedGeoOpener::direct()));
         let proxy_tasks = Arc::new(ProxyTasks::new(own.clone()));
         let prober = Prober::new(Arc::new(TunnelProbes {
             tunnel: tunnel.clone(),
@@ -195,23 +279,40 @@ impl Engine {
             fetcher: fetcher.clone(),
         }));
         let clock = Arc::new(ClockOffset::default());
-        let mitm = MitmService::new(table.clone(), fetcher.clone(), events.clone());
+        let ordered_events = events::OrderedEvents::new(events.clone(), own.clone());
+        let mitm = Arc::new(MitmService::new(
+            table.clone(),
+            fetcher.clone(),
+            ordered_events.clone(),
+            config.android,
+        ));
+        let lifetime = Arc::<Lifetime>::default();
+        let pressure = Arc::new(PressureArbiter::new(
+            mitm.clone(),
+            own.clone(),
+            lifetime.clone(),
+        ));
+        let watchdog = MemoryWatchdog::for_engine(
+            table.clone(),
+            tunnel.clone(),
+            pressure.clone(),
+            own.clone(),
+        );
+        let trust = TrustCache::new(clock.clone());
         let shared = Shared {
+            mesh: make_mesh(config.platform.clone(), own.clone()),
             platform: config.platform,
             sockets,
             loopback,
-            upstream: Arc::new(TunnelUpstream {
-                tunnel: tunnel.clone(),
-            }),
             tunnel,
             route: route.clone(),
             options: Arc::new(Options {
                 current: options,
                 unified_delay: AtomicBool::new(false),
             }),
-            trust: TrustCache::new(clock.clone()),
+            trust,
             clock,
-            geo: GeoUpdater::new(geo_store, events.clone(), route.clone()),
+            geo: GeoUpdater::new(geo_store, events.clone(), route.clone(), tasks.clone()),
             events,
             fetcher,
             rule_providers: ArcSwapOption::empty(),
@@ -220,126 +321,129 @@ impl Engine {
             proxy_tasks,
             scripts: Arc::default(),
             carried: Arc::default(),
+            test_mesh: mesh,
         };
         Arc::new(Engine {
+            #[cfg(not(feature = "mitm"))]
             home: ArcSwapOption::empty(),
             initialized: AtomicBool::new(false),
+            configured: AtomicBool::new(false),
             running: AtomicBool::new(false),
+            lifecycle_observer: StdMutex::new(None),
             sdk_version: AtomicI32::new(0),
             route,
             shared,
             table: table.clone(),
             listeners: Listeners::native(),
-            state: AsyncMutex::new(None),
-            tun: AsyncMutex::new(None),
+            state: Arc::new(AsyncMutex::new(None)),
+            tun: AsyncMutex::default(),
             tun_config: StdMutex::new(None),
             dns_server: AsyncMutex::new(None),
             faults: Faults::default(),
             warnings: ArcSwap::from_pointee(Vec::new()),
-            system_dns: StdMutex::new(None),
+            runtime_settings: StdMutex::default(),
             dns_update_seq: AtomicU64::new(0),
             mitm,
+            ordered_events,
+            lifetime,
+            pressure,
+            watchdog,
+            cli_watchdog: ArcSwap::from_pointee(CoreOptions::default()),
+            #[cfg(test)]
+            pause_after_setup_read_before_prepare: StdMutex::new(None),
             own,
             prober,
             tasks,
             intent: Arc::new(AsyncMutex::new(0)),
             profile_controller: AtomicBool::new(false),
+            selected_file: Default::default(),
+            usage: Default::default(),
             host_credential: StdMutex::new(None),
             answered: StdMutex::new(released()),
         })
     }
 
+    /// Reads a regular file of at most `limit` bytes inside the home directory for
+    /// [`ProfileSource::File`]. The apply waits for no file under the config guard, and refuses
+    /// the file if the home has changed since.
+    pub async fn read_profile_file(
+        &self,
+        path: String,
+        limit: u64,
+    ) -> Result<ProfileFile, Failure> {
+        let home = self
+            .home()
+            .ok_or_else(|| Failure::core("the engine is not initialized"))?;
+        let reader = home.clone();
+        let bytes = self
+            .shared
+            .proxy_tasks
+            .tasks()
+            .spawn_blocking_independent(move || {
+                reader
+                    .read_bounded(&path, limit)
+                    .map_err(|source| (path, source))
+            })
+            .await
+            .map_err(|err| Failure::core(err.to_string()))?
+            .map_err(|(path, source)| Failure::Open { path, source })?;
+        Ok(ProfileFile { bytes, home })
+    }
+
     pub fn home(&self) -> Option<Arc<HomeDir>> {
-        self.home.load_full()
+        #[cfg(feature = "mitm")]
+        {
+            self.mitm.current_home()
+        }
+        #[cfg(not(feature = "mitm"))]
+        {
+            self.home.load_full()
+        }
     }
 
     pub fn is_android(&self) -> bool {
         self.shared.android
     }
 
+    /// The context a profile this engine applies is loaded in.
+    pub fn load_context(&self) -> crate::ops::LoadContext {
+        crate::ops::LoadContext {
+            home: self.home(),
+            android: self.is_android(),
+        }
+    }
+
     fn runtime(&self) -> Option<Arc<concord_tunnel::Runtime>> {
         self.shared.tunnel.runtime()
     }
 
-    fn outbounds(&self) -> Option<Arc<Outbounds>> {
+    pub(crate) fn outbounds(&self) -> Option<Arc<Outbounds>> {
         self.runtime().map(|runtime| runtime.outbounds.clone())
-    }
-
-    pub fn init(&self, home_dir: &str, sdk_version: i32) -> Result<(), Failure> {
-        let mut home = HomeDir::new(home_dir);
-        home.validate_root()?;
-        let home = Arc::new(home);
-        self.sdk_version.store(sdk_version, Ordering::SeqCst);
-        self.shared.geo.set_home(home.clone());
-        self.shared.geo.reopen();
-        self.shared.geo.store.set_dir(home.root());
-        home.reclaim();
-        self.start_mitm(&home);
-        self.home.store(Some(home));
-        self.initialized.store(true, Ordering::SeqCst);
-        Ok(())
-    }
-
-    /// The CA and the script store live under the home directory, so this waits for
-    /// `core.init`; a repeat with the same directory keeps the engine and its captures.
-    fn start_mitm(&self, home: &Arc<HomeDir>) {
-        let same_home = self
-            .home
-            .load()
-            .as_ref()
-            .is_some_and(|current| current.root() == home.root());
-        if same_home && self.mitm.is_started() {
-            return;
-        }
-        self.mitm.start(
-            home,
-            &self.shared.tunnel,
-            self.is_running(),
-            self.shared.proxy_tasks.tasks(),
-        );
-        if let Some(hooks) = self.mitm.script_hooks() {
-            self.shared.scripts.set(hooks);
-        }
     }
 
     pub fn mitm(&self) -> &MitmService {
         &self.mitm
     }
-
-    fn set_running(&self, running: bool) {
-        self.running.store(running, Ordering::SeqCst);
-        self.mitm.set_running(running);
+    #[cfg(test)]
+    pub(crate) fn task_count(&self) -> usize {
+        self.tasks.len()
     }
-
     pub fn is_initialized(&self) -> bool {
         self.initialized.load(Ordering::SeqCst)
     }
 
+    /// Whether a config, the one applied or the fallback for one rejected, is in force.
+    pub fn is_configured(&self) -> bool {
+        self.configured.load(Ordering::SeqCst)
+    }
+
+    fn set_applied(&self, state: &mut Option<Applied>, applied: Option<Applied>) {
+        *state = applied;
+        self.configured.store(state.is_some(), Ordering::SeqCst);
+    }
+
     pub fn sdk_version(&self) -> i32 {
         self.sdk_version.load(Ordering::SeqCst)
-    }
-
-    pub fn release_memory(&self) {
-        if let Some(outbounds) = self.outbounds() {
-            outbounds.reset_sessions();
-        }
-        concord_platform::release_free_memory();
-    }
-
-    fn apply_options(&self, options: &CoreOptions) {
-        let mut current = (**self.shared.options.current.load()).clone();
-        if !options.test_url.is_empty() {
-            current.test_url.clone_from(&options.test_url);
-        }
-        if options.delay_test_timeout != 0 {
-            current.delay_test_timeout = options.delay_test_timeout;
-        }
-        current.skip_cert_verify = options.skip_cert_verify;
-        current.mitm_capture = options.mitm_capture;
-        self.mitm.set_capture(options.mitm_capture);
-        current.mitm_trusted_ca.clone_from(&options.mitm_trusted_ca);
-        self.mitm.set_trusted_ca(options.mitm_trusted_ca.clone());
-        self.shared.options.current.store(Arc::new(current));
     }
 
     /// The first download a config needs goes through the tunnel, so there must be
@@ -353,6 +457,7 @@ impl Engine {
             home,
             Profile::rejected_empty(),
             Arc::new(SelectionStore::new()),
+            &CoreOptions::default(),
         )
         .await
         .map_err(|err| Failure::core(err.to_string()))?;
@@ -371,21 +476,54 @@ impl Engine {
         origin: Origin,
         request: SetupRequest,
     ) -> Result<(), Failure> {
-        if !self.is_initialized() {
-            return Err(Failure::core(NOT_INITIALIZED));
-        }
-        let mut state = self.state.lock().await;
-        let home = self.home().ok_or_else(|| Failure::core(NOT_INITIALIZED))?;
-        self.apply_options(&request.options);
-        self.ensure_bootstrap(&home).await?;
+        let ticket = self.life_ticket()?;
+        self.setup_with(ticket, origin, request, None, None)
+            .await
+            .map(drop)
+    }
 
+    /// Returns the warnings of the profile it installed. `host_credential` takes effect with
+    /// the request's own profile, before its listeners start.
+    pub async fn setup_with(
+        self: &Arc<Self>,
+        ticket: LifeTicket,
+        origin: Origin,
+        request: SetupRequest,
+        host_credential: Option<String>,
+        on_committed: Option<OnCommitted>,
+    ) -> Result<Vec<crate::views::WarningView>, Failure> {
+        let state = self.admitted(ticket).await?;
+        let (home, mitm_term) = self.snapshot_setup_target()?;
         let selections = Arc::new(SelectionStore::new());
-        selections.replace_all(request.selected);
-        let built = match apply::load_profile(&self.shared, &home, request.base).await {
-            Ok(profile) => apply::build(&self.shared, &home, profile, selections.clone()).await,
-            Err(err) => Err(err),
+        let standalone = self.profile_controller.load(Ordering::Relaxed);
+        if !standalone {
+            selections.replace_all(request.selected);
+        }
+        let options = self.merge_options(&request.options);
+        let candidate = self
+            .load_and_build(&home, request.source, &selections, &options)
+            .await?;
+        let keep_running = standalone && state.is_some();
+        let chosen = self
+            .built_or_default(&home, candidate, &selections, &options, keep_running)
+            .await?;
+        let (built, mitm_limits, save, host_credential, result) = match chosen {
+            BuiltProfile::Candidate((mut built, limits, save)) => {
+                built.applied.store_selected &= standalone;
+                (built, limits, save, host_credential, Ok(()))
+            }
+            BuiltProfile::Default(mut built, err) => {
+                built.applied.fell_back = true;
+                built.applied.store_selected = false;
+                (
+                    built,
+                    self.mitm.default_limits(),
+                    None,
+                    None,
+                    Err(Failure::config_rejected(err)),
+                )
+            }
         };
-        let (built, rejected) = self.built_or_default(&home, built, &selections).await?;
         let apply::Built {
             runtime,
             mut applied,
@@ -398,88 +536,96 @@ impl Engine {
             trust,
             globals,
         } = built;
-        applied.fell_back = rejected.is_some();
-        if !self.profile_controller.load(Ordering::Relaxed) {
-            host_owns_controller(&mut applied.general, &mut warnings);
+        applied.inbound_tls = reconcile::InboundTls::from_trust(trust.clone());
+        if !standalone {
+            crate::views::host_owns_controller(&mut applied.general, &mut warnings);
         }
+        #[cfg(test)]
+        self.pause_after_setup_read().await;
+        let prepared_mitm = self
+            .mitm
+            .prepare_apply(
+                mitm_term,
+                &mitm,
+                modules,
+                mitm_limits,
+                trust,
+                self.shared.proxy_tasks.tasks(),
+            )
+            .await?;
 
-        if let Some(old) = state.take() {
-            old.stop.cancel();
-        }
-        globals.put_in_force(&self.shared);
-        self.warnings.store(Arc::new(warnings));
-        self.shared.tunnel.set_live(LiveOptions {
-            mode: applied.general.mode,
-            find_process_mode: applied.general.find_process_mode,
-            ..LiveOptions::default()
-        });
-        let resolver = runtime.dns.clone();
-        let system_dns = lock(&self.system_dns).clone();
-        if let Some(servers) = system_dns {
-            resolver.set_system_servers(servers);
-        }
-        {
-            let mut seq = self.intent.lock().await;
-            self.shared.tunnel.install(runtime);
-            self.publish_change(&mut seq, origin, Change::Applied);
-        }
-        self.shared.tunnel.set_status(TunnelStatus::Running);
-        self.mitm
-            .apply(&mitm, modules, trust, self.shared.proxy_tasks.tasks());
-        if applied.store_fake_ip {
-            fake_ip_store::start(
-                self.shared.fake_ip_store.clone(),
-                &self.own,
-                home.clone(),
-                resolver,
-                applied.stop.clone(),
-            );
-        }
-        self.sync_dns_server(&applied).await;
-        self.start_ntp(&applied, &outbounds);
-        let answered = lock(&self.answered).clone();
-        outbounds.start_background(applied.stop.clone(), answered.clone());
-        self.own.spawn_to_end(report_revoked(
-            selections,
-            self.intent.clone(),
-            self.shared.events.clone(),
-            applied.stop.clone(),
-        ));
-        self.shared.geo.fetch_deferred(
-            &deferred_geo,
-            self.shared.fetcher.clone(),
-            &applied.stop,
-            &answered,
-            &self.tasks,
-        );
-        rule_providers.start(applied.stop.clone(), answered, &self.tasks);
-        self.shared.rule_providers.store(Some(rule_providers));
-        self.reconcile_listeners(&applied).await;
-        self.route.reset(self.is_running());
-        self.shared.geo.sync_auto(
-            applied.general.geo_auto_update,
-            applied.general.geo_update_interval,
-            self.shared.fetcher.clone(),
-            &self.tasks,
-        );
-        *state = Some(applied);
-        drop(state);
-        self.own
-            .spawn_blocking(concord_platform::release_free_memory);
-        match rejected {
-            Some(message) => Err(Failure::ConfigRejected(message)),
-            None => Ok(()),
-        }
+        let engine = Arc::clone(self);
+        let returned = warnings.clone();
+        self.hand_over(async move {
+            let committed = Arc::clone(&engine)
+                .commit_prepared_setup(
+                    state,
+                    home,
+                    origin,
+                    options,
+                    globals,
+                    warnings,
+                    outbounds,
+                    runtime,
+                    selections,
+                    deferred_geo,
+                    rule_providers,
+                    prepared_mitm,
+                    applied,
+                    save,
+                    host_credential,
+                    on_committed,
+                )
+                .await;
+            engine.lifecycle_changed();
+            committed
+        })
+        .await?;
+        result.map(|()| returned)
     }
 
+    /// Reads and builds the request's profile in `home`, which a file it names must have been
+    /// read in.
+    async fn load_and_build(
+        &self,
+        home: &Arc<HomeDir>,
+        source: ProfileSource,
+        selections: &Arc<SelectionStore>,
+        options: &CoreOptions,
+    ) -> Result<Result<BuiltCandidate, apply::ApplyError>, Failure> {
+        if let ProfileSource::File(file) = &source
+            && !Arc::ptr_eq(&file.home, home)
+        {
+            return Err(Failure::core("the home changed after the profile was read"));
+        }
+        let loaded = apply::load_profile_checked(&self.shared, home, source, |section| {
+            self.mitm.resolve_limits(section)
+        })
+        .await?;
+        self.ensure_bootstrap(home).await?;
+        Ok(match loaded {
+            Ok((profile, limits, save)) => {
+                apply::build(&self.shared, home, profile, selections.clone(), options)
+                    .await
+                    .map(|built| (built, limits, save))
+            }
+            Err(err) => Err(err),
+        })
+    }
+
+    /// A core that owns its profile keeps the config it runs, as mihomo does; a host, or a core
+    /// running nothing, gets the built-in default.
     async fn built_or_default(
         &self,
         home: &Arc<HomeDir>,
-        built: Result<apply::Built, apply::ApplyError>,
+        built: Result<BuiltCandidate, apply::ApplyError>,
         selections: &Arc<SelectionStore>,
-    ) -> Result<(apply::Built, Option<String>), Failure> {
+        options: &CoreOptions,
+        keep_running: bool,
+    ) -> Result<BuiltProfile, Failure> {
         match built {
-            Ok(built) => Ok((built, None)),
+            Ok(built) => Ok(BuiltProfile::Candidate(built)),
+            Err(err) if keep_running => Err(Failure::config_kept(err)),
             Err(err) => {
                 tracing::error!(
                     "config apply failed, falling back to the built-in default - no proxies will be available: {err}"
@@ -489,41 +635,15 @@ impl Engine {
                     home,
                     Profile::rejected_empty(),
                     selections.clone(),
+                    options,
                 )
                 .await
                 {
-                    Ok(built) => Ok((built, Some(err.to_string()))),
-                    Err(_) => Err(Failure::core(err.to_string())),
+                    Ok(built) => Ok(BuiltProfile::Default(built, err)),
+                    Err(_) => Err(Failure::config_rejected(err)),
                 }
             }
         }
-    }
-
-    fn start_ntp(&self, applied: &Applied, outbounds: &Outbounds) {
-        let ntp = &applied.ntp;
-        if !ntp.enable || ntp.server.is_empty() || ntp.interval == 0 {
-            return;
-        }
-        let mut write_to_system = ntp.write_to_system;
-        if write_to_system && self.shared.android {
-            tracing::warn!(
-                "ntp write-to-system ignored: Android does not let apps set the system time"
-            );
-            write_to_system = false;
-        }
-        ntp::start(
-            &self.own,
-            NtpSettings {
-                server: ntp.server.clone(),
-                port: ntp.port,
-                interval: Duration::from_secs(u64::from(ntp.interval) * 60),
-                dialer_proxy: ntp.dialer_proxy.clone(),
-                write_to_system,
-            },
-            outbounds.env(),
-            self.shared.clock.clone(),
-            applied.stop.clone(),
-        );
     }
 
     /// Where work the host starts for the engine runs, such as a delay run; shutdown stops it.
@@ -535,15 +655,12 @@ impl Engine {
         self.running.load(Ordering::SeqCst)
     }
 
-    /// `handleUpdateDns`: the newest value wins however the tasks interleave.
+    /// `handleUpdateDns`: the newest value wins however the tasks interleave, and a config
+    /// installed meanwhile starts with it.
     pub fn update_system_dns(self: &Arc<Self>, value: String) {
         let seq = self.dns_update_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let engine = self.clone();
         let update = async move {
-            if engine.dns_update_seq.load(Ordering::SeqCst) != seq {
-                return;
-            }
-            tracing::info!("[DNS] updateDns {value}");
             let servers: Vec<SocketAddr> = value
                 .split(',')
                 .filter(|server| !server.is_empty())
@@ -555,10 +672,12 @@ impl Engine {
                     parsed
                 })
                 .collect();
-            {
-                let mut held = lock(&engine.system_dns);
-                *held = Some(servers.clone());
+            let mut held = lock(&engine.runtime_settings);
+            if engine.dns_update_seq.load(Ordering::SeqCst) != seq {
+                return;
             }
+            tracing::info!("[DNS] updateDns {value}");
+            held.system_dns = Some(servers.clone());
             if let Some(runtime) = engine.runtime() {
                 runtime.dns.set_system_servers(servers);
             }
@@ -567,7 +686,7 @@ impl Engine {
     }
 
     fn publish_change(&self, seq: &mut u64, origin: Origin, change: Change) {
-        publish_change(&*self.shared.events, seq, origin, change);
+        self.ordered_events.enqueue_state(seq, origin, change);
     }
 
     /// Holds back the outcome of the first load of every provider the next
@@ -654,126 +773,6 @@ impl Engine {
 
     pub fn watch_route(&self, watched: bool) -> RouteView {
         self.route.watch(watched)
-    }
-
-    pub async fn check_routes(&self, routes: Vec<Vec<RouteHit>>) -> (RouteStamp, Vec<bool>) {
-        self.prober.check_routes(&routes).await
-    }
-
-    pub async fn probe_outbound_ip(
-        &self,
-        proxy: String,
-        urls: Vec<String>,
-        timeout: i64,
-    ) -> OutboundIpResult {
-        self.prober.outbound_ip(&proxy, &urls, timeout).await
-    }
-
-    pub async fn probe_services(
-        &self,
-        proxy: String,
-        names: Vec<String>,
-        timeout: i64,
-    ) -> Vec<ServiceItem> {
-        self.prober.services(&proxy, &names, timeout).await
-    }
-
-    pub async fn shutdown(&self) {
-        let mut state = self.state.lock().await;
-        self.set_running(false);
-        self.mitm.shutdown();
-        self.route.watch(false);
-        self.listeners.stop_all().await;
-        {
-            let mut slot = self.tun.lock().await;
-            self.close_tun(&mut slot).await;
-        }
-        *self.dns_server.lock().await = None;
-        self.shared.geo.close();
-        self.shared.rule_providers.store(None);
-        if let Some(applied) = state.take() {
-            applied.stop.cancel();
-        }
-        self.shared.proxy_tasks.stop();
-        self.table.close_all();
-        self.shared.tunnel.set_status(TunnelStatus::Suspended);
-        self.shared.tunnel.clear();
-        self.tasks.close();
-        if tokio::time::timeout(SHUTDOWN_GRACE, self.tasks.wait())
-            .await
-            .is_err()
-        {
-            tracing::warn!(
-                "[Engine] {} background tasks still running {SHUTDOWN_GRACE:?} into shutdown",
-                self.tasks.len()
-            );
-        }
-        self.tasks.reopen();
-        self.initialized.store(false, Ordering::SeqCst);
-    }
-}
-
-fn host_owns_controller(
-    general: &mut concord_config::general::General,
-    warnings: &mut Vec<WarningView>,
-) {
-    const MESSAGE: &str = "the host sets this; the profile's value is ignored";
-    let written = [
-        (
-            "external-controller",
-            !take(&mut general.external_controller).is_empty(),
-        ),
-        ("secret", !take(&mut general.secret).is_empty()),
-        (
-            "external-controller-cors",
-            take(&mut general.external_controller_cors) != ControllerCors::default(),
-        ),
-    ];
-    for (key, _) in written.into_iter().filter(|(_, written)| *written) {
-        tracing::warn!("[Config] {key}: {MESSAGE}");
-        warnings.push(WarningView {
-            level: "warning",
-            code: "host_owned_key",
-            path: key.to_string(),
-            message: MESSAGE.to_string(),
-        });
-    }
-}
-
-fn publish_change(events: &dyn EventSink, seq: &mut u64, origin: Origin, change: Change) {
-    *seq += 1;
-    if events.enabled() {
-        events.publish(CoreEvent::State(StateChange {
-            seq: *seq,
-            origin,
-            change,
-        }));
-    }
-}
-
-/// Reports each pick a fallback group dropped because its node died. A pick
-/// set again before the report is taken was already reported by its caller.
-async fn report_revoked(
-    selections: Arc<SelectionStore>,
-    intent: Arc<AsyncMutex<u64>>,
-    events: Arc<dyn EventSink>,
-    stop: CancellationToken,
-) {
-    loop {
-        let groups = tokio::select! {
-            () = stop.cancelled() => return,
-            groups = selections.take_revoked() => groups,
-        };
-        let mut seq = intent.lock().await;
-        for group in groups {
-            if selections.get(&group).is_none() {
-                let change = Change::Selected {
-                    group: group.to_string(),
-                    proxy: String::new(),
-                };
-                publish_change(&*events, &mut seq, Origin::Core, change);
-            }
-        }
     }
 }
 
