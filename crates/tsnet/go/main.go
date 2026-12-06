@@ -23,9 +23,13 @@ import (
 	"unsafe"
 
 	"github.com/metacubex/tailscale/envknob"
+	"github.com/metacubex/tailscale/hostinfo"
 	"github.com/metacubex/tailscale/ipn"
+	"github.com/metacubex/tailscale/ipn/ipnstate"
 	"github.com/metacubex/tailscale/ipn/store/mem"
+	"github.com/metacubex/tailscale/net/dns"
 	"github.com/metacubex/tailscale/tsnet"
+	"github.com/metacubex/tailscale/util/dnsname"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -67,7 +71,11 @@ type node struct {
 	pendingLinkChange bool
 	stopping          bool
 	links             sync.WaitGroup
-	linkChanges       atomic.Int64
+	// digestDue holds at most one request to read the tailnet again; see netmap.go.
+	digestDue chan struct{}
+	// effectiveDNS is the last DNS configuration installed on dns.Manager.
+	effectiveDNS atomic.Pointer[dns.Config]
+	backend      localBackend
 }
 
 var (
@@ -199,9 +207,43 @@ func (n *node) exitNodeByIP() bool {
 	return !auto
 }
 
-func (n *node) applyExitNodeIP() error {
-	ctx, cancel := context.WithTimeout(n.ctx, 30*time.Second)
-	defer cancel()
+// localBackend is what a node asks of the tailscale server behind it.
+type localBackend interface {
+	status(context.Context) (*ipnstate.Status, error)
+	prefs(context.Context) (*ipn.Prefs, error)
+	setExitNode(context.Context, string) error
+	setExitNodeIP(context.Context, string) error
+	logout(context.Context) error
+	linkChanged()
+	dnsManager() (*dns.Manager, bool)
+	close()
+}
+
+type serverBackend struct{ n *node }
+
+func (b serverBackend) dnsManager() (*dns.Manager, bool) {
+	return b.n.server.Sys().DNSManager.GetOK()
+}
+
+func (b serverBackend) linkChanged() {
+	sys := b.n.server.Sys()
+	if monitor, ok := sys.NetMon.GetOK(); ok {
+		monitor.InjectEvent()
+	}
+	if conn, ok := sys.MagicSock.GetOK(); ok {
+		conn.Rebind()
+		conn.ReSTUN("concord-link-change")
+	}
+}
+
+func (b serverBackend) close() {
+	if b.n.started {
+		_ = b.n.server.Close()
+	}
+}
+
+func (b serverBackend) setExitNodeIP(ctx context.Context, exitNode string) error {
+	n := b.n
 	lc, err := n.server.LocalClient()
 	if err != nil {
 		return err
@@ -215,7 +257,7 @@ func (n *node) applyExitNodeIP() error {
 		mp.ExitNodeAllowLANAccess = *n.cfg.ExitNodeAllowLANAccess
 		mp.ExitNodeAllowLANAccessSet = true
 	}
-	if err := mp.SetExitNodeIP(n.cfg.ExitNode, status); err != nil {
+	if err := mp.SetExitNodeIP(exitNode, status); err != nil {
 		return err
 	}
 	_, err = lc.EditPrefs(ctx, mp)
@@ -349,6 +391,18 @@ func (n *node) finishStart(ok bool) {
 	close(n.startDone)
 }
 
+func resolveHostname(configured string) string {
+	if configured != "" {
+		return configured
+	}
+	if host, err := hostinfo.Hostname(); err == nil {
+		if label := dnsname.FirstLabel(host); label != "" {
+			return label
+		}
+	}
+	return ""
+}
+
 func (n *node) run() {
 	defer n.wg.Done()
 	if n.ctx.Err() != nil {
@@ -356,6 +410,11 @@ func (n *node) run() {
 		return
 	}
 	err := n.server.Start()
+	if err == nil {
+		if manager, ok := n.server.Sys().DNSManager.GetOK(); ok {
+			n.attachDNSConfigHook(manager)
+		}
+	}
 	n.finishStart(err == nil)
 	if err != nil {
 		n.emit(C.CTS_EVENT_FAILED, "start: "+err.Error())
@@ -378,13 +437,14 @@ func (n *node) run() {
 		n.emit(C.CTS_EVENT_FAILED, "local client: "+err.Error())
 		return
 	}
-	watcher, err := lc.WatchIPNBus(n.ctx, ipn.NotifyInitialState)
+	watcher, err := lc.WatchIPNBus(n.ctx, ipn.NotifyInitialState|ipn.NotifyPeerChanges)
 	if err != nil {
 		n.emit(C.CTS_EVENT_FAILED, "watch: "+err.Error())
 		return
 	}
 	defer watcher.Close()
-	exitPending := n.exitNodeByIP()
+	n.wg.Add(1)
+	go n.digestLoop(n.startExit())
 	var tracker addrsTracker
 	for {
 		msg, err := watcher.Next()
@@ -408,20 +468,14 @@ func (n *node) run() {
 		if act.startLogin {
 			n.startLoginInteractive(lc.StartLoginInteractive)
 		}
-		if !act.checkAddrs {
-			continue
-		}
-		v4, v6 := n.server.TailscaleIPs()
-		if addrs, emit := tracker.onAddrs(v4, v6); emit {
-			text, _ := json.Marshal(addrs)
-			n.emit(C.CTS_EVENT_ADDRS, string(text))
-		}
-		if exitPending {
-			exitPending = false
-			if err := n.applyExitNodeIP(); err != nil {
-				n.emit(C.CTS_EVENT_ERROR, "exit node: "+err.Error())
+		if act.checkAddrs {
+			v4, v6 := n.server.TailscaleIPs()
+			if addrs, emit := tracker.onAddrs(v4, v6); emit {
+				text, _ := json.Marshal(addrs)
+				n.emit(C.CTS_EVENT_ADDRS, string(text))
 			}
 		}
+		n.digestChanged()
 	}
 }
 
@@ -433,6 +487,13 @@ func lookup(h C.int64_t) *node {
 
 //export cts_abi_version
 func cts_abi_version() C.int32_t { return C.CTS_ABI_VERSION }
+
+//export cts_rx_ring_layout
+func cts_rx_ring_layout(out *C.cts_rx_layout) {
+	if out != nil {
+		C.cts_fill_rx_layout(out)
+	}
+}
 
 func refuse(why string, out *C.char, outLen *C.size_t) C.int64_t {
 	buf := unsafe.Slice((*byte)(unsafe.Pointer(out)), int(*outLen))
@@ -456,8 +517,15 @@ func cts_start(config *C.char, length C.size_t, cb *C.cts_callbacks, why *C.char
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	g := newGate()
-	n := &node{cb: cb, gate: g, cfg: cfg, ctx: ctx, cancel: cancel, tun: newPacketTun(cb, g),
-		startDone: make(chan struct{})}
+	n := &node{cb: cb, gate: g, cfg: cfg, ctx: ctx, cancel: cancel,
+		startDone: make(chan struct{}), digestDue: make(chan struct{}, 1)}
+	n.tun = newPacketTun(cb, g, func(msg string) {
+		n.emit(C.CTS_EVENT_LOG, msg)
+	})
+	if n.tun == nil {
+		cancel()
+		return refuse("allocating RX ring failed", why, whyLen)
+	}
 	dial, listenPacket := n.dial, n.listenPacket
 	if cfg.Via {
 		n.via = newVia(cb, g)
@@ -465,7 +533,7 @@ func cts_start(config *C.char, length C.size_t, cb *C.cts_callbacks, why *C.char
 	}
 	n.server = &tsnet.Server{
 		Dir:                  cfg.StateDir,
-		Hostname:             cfg.Hostname,
+		Hostname:             resolveHostname(cfg.Hostname),
 		AuthKey:              cfg.AuthKey,
 		ControlURL:           cfg.ControlURL,
 		Ephemeral:            cfg.Ephemeral,
@@ -486,25 +554,61 @@ func cts_start(config *C.char, length C.size_t, cb *C.cts_callbacks, why *C.char
 	if cfg.StateInMemory {
 		n.server.Store = new(mem.Store)
 	}
+	n.backend = serverBackend{n}
 	id := nextID.Add(1)
 	nodesMu.Lock()
 	nodes[id] = n
 	nodesMu.Unlock()
-	n.wg.Add(1)
-	go n.run()
+	launchNode(n)
 	return C.int64_t(id)
 }
 
-// cts_send queues packets from Concord's stack for the tailnet and returns how many it took;
-// after a short count it calls `writable` once there is room again.
+// cts_rx_ring_acquire acquires a second reference to the node's SPSC RX ring; Concord releases it
+// with cts_rx_ring_release when its consumer handle drops.
 //
-//export cts_send
-func cts_send(h C.int64_t, packets *unsafe.Pointer, lens *C.size_t, count C.size_t) C.size_t {
+//export cts_rx_ring_acquire
+func cts_rx_ring_acquire(h C.int64_t) *C.cts_rx_ring {
 	n := lookup(h)
 	if n == nil {
+		return nil
+	}
+	return n.tun.acquireRxRing()
+}
+
+// cts_rx_ring_release drops one owner's reference to the ring, freeing its lazily allocated C
+// slot buffers once both Go and Rust have released it.
+//
+//export cts_rx_ring_release
+func cts_rx_ring_release(ring *C.cts_rx_ring) {
+	releaseRxRing(ring)
+}
+
+// cts_rx_space wakes a Go Write waiting for space in the RX ring.
+//
+//export cts_rx_space
+func cts_rx_space(h C.int64_t) {
+	n := lookup(h)
+	if n == nil {
+		return
+	}
+	n.tun.signalRxSpace()
+}
+
+// cts_send queues packets from Concord's stack for the tailnet and returns how many input packets
+// it took; after a short count it calls `writable` once there is room again. `gsoSizes` may be
+// NULL, or hold one TCP GSO segment payload size per packet (0 for a plain packet).
+//
+//export cts_send
+func cts_send(h C.int64_t, packets *unsafe.Pointer, lens *C.size_t, gsoSizes *C.uint16_t, count C.size_t) C.size_t {
+	n := lookup(h)
+	if n == nil || count == 0 {
 		return 0
 	}
-	return C.size_t(n.tun.send(unsafe.Slice(packets, int(count)), unsafe.Slice(lens, int(count))))
+	var gso []C.uint16_t
+	if gsoSizes != nil {
+		gso = unsafe.Slice(gsoSizes, int(count))
+	}
+	return C.size_t(n.tun.send(unsafe.Slice(packets, int(count)), unsafe.Slice(lens, int(count)), gso))
 }
 
 // cts_query_dns asks the node's resolver (MagicDNS, then the tailnet's upstreams) and answers
@@ -530,11 +634,24 @@ func cts_query_dns(h C.int64_t, id C.uint64_t, query *C.uint8_t, length C.size_t
 	return 0
 }
 
+type queryFunc func(ctx context.Context, bs []byte, family string, from netip.AddrPort) ([]byte, error)
+
 func (n *node) queryDNS(raw []byte) ([]byte, error) {
 	<-n.startDone
 	if !n.started {
 		return nil, net.ErrClosed
 	}
+	manager, ok := n.backend.dnsManager()
+	if !ok {
+		return nil, errors.New("DNS manager not available")
+	}
+	ctx, cancel := context.WithTimeout(n.ctx, dnsTimeout)
+	defer cancel()
+	return askResolver(ctx, manager.QueryTailnet, raw)
+}
+
+// askResolver forwards raw's first question to queryFn and restores the caller's transaction ID.
+func askResolver(ctx context.Context, queryFn queryFunc, raw []byte) ([]byte, error) {
 	var parser dnsmessage.Parser
 	if _, err := parser.Start(raw); err != nil {
 		return nil, err
@@ -543,18 +660,22 @@ func (n *node) queryDNS(raw []byte) ([]byte, error) {
 	if err != nil {
 		return nil, errors.New("should have one question at least")
 	}
-	qtype := strings.TrimPrefix(q.Type.String(), "Type")
-	lc, err := n.server.LocalClient()
+	builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{RecursionDesired: true, ID: 1})
+	if err := builder.StartQuestions(); err != nil {
+		return nil, err
+	}
+	if err := builder.Question(q); err != nil {
+		return nil, err
+	}
+	query, err := builder.Finish()
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(n.ctx, dnsTimeout)
-	defer cancel()
-	answer, _, err := lc.QueryDNS(ctx, q.Name.String(), qtype)
+	answer, err := queryFn(ctx, query, "tcp", netip.MustParseAddrPort("127.0.0.1:0"))
 	if err != nil {
 		return nil, err
 	}
-	if len(answer) < 2 || len(raw) < 2 {
+	if len(answer) < 2 {
 		return nil, errors.New("short DNS message")
 	}
 	copy(answer[:2], raw[:2])
@@ -591,15 +712,7 @@ func (n *node) spawnLinkChangeLocked() {
 	n.links.Add(1)
 	go func() {
 		defer n.links.Done()
-		n.linkChanges.Add(1)
-		sys := n.server.Sys()
-		if monitor, ok := sys.NetMon.GetOK(); ok {
-			monitor.InjectEvent()
-		}
-		if conn, ok := sys.MagicSock.GetOK(); ok {
-			conn.Rebind()
-			conn.ReSTUN("concord-link-change")
-		}
+		n.backend.linkChanged()
 	}()
 }
 
@@ -621,9 +734,7 @@ func cts_stop(h C.int64_t) {
 	n.cancel()
 	<-n.startDone
 	n.links.Wait()
-	if n.started {
-		_ = n.server.Close()
-	}
+	n.backend.close()
 	n.tun.Close()
 	n.wg.Wait()
 	n.gate.close()
