@@ -1,3 +1,4 @@
+use crate::leave::{AuthorityState, Authorization, CaState, HostPin, Section};
 use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
@@ -30,8 +31,8 @@ pub const KEY_FILE_NAME: &str = "ca.key";
 pub const AUTHORITY_DIR: &str = "mitm";
 
 const CA_VALIDITY: Duration = Duration::days(10 * 365);
-const LEAF_VALIDITY: Duration = Duration::hours(1);
-const LEAF_RENEWAL: Duration = Duration::minutes(20);
+const LEAF_VALIDITY: Duration = Duration::days(365);
+const LEAF_RENEWAL: Duration = Duration::days(30);
 const BACKDATE: Duration = Duration::hours(1);
 const MAX_COMMON_NAME: usize = 64;
 
@@ -73,6 +74,7 @@ pub struct CertificateInfo {
 struct Leaf {
     certified: Arc<CertifiedKey>,
     der: CertificateDer<'static>,
+    issued: OffsetDateTime,
     expires: OffsetDateTime,
 }
 
@@ -87,7 +89,8 @@ impl LeafCache {
         self.tick += 1;
         let tick = self.tick;
         let (leaf, used) = self.leaves.get_mut(host)?;
-        if now + LEAF_RENEWAL > leaf.expires {
+        let age = now - leaf.issued;
+        if age.is_negative() || age >= LEAF_RENEWAL || now >= leaf.expires {
             return None;
         }
         *used = tick;
@@ -211,22 +214,13 @@ impl Ca {
         Ok(encode_certificate(&self.leaf(host)?.der))
     }
 
-    #[cfg(test)]
-    pub(crate) fn server_config(
-        &self,
-        host: &str,
-        alpn: &[&str],
-    ) -> Result<Arc<ServerConfig>, CaError> {
-        let leaf = self.leaf(host)?;
-        self.build_server_config(&leaf, alpn)
-    }
-
     pub async fn server_config_async(
         self: &Arc<Self>,
         host: &str,
         alpn: &[&str],
+        tasks: &concord_common::Tasks,
     ) -> Result<Arc<ServerConfig>, CaError> {
-        let leaf = self.leaf_async(host).await?;
+        let leaf = self.leaf_async(host, tasks).await?;
         self.build_server_config(&leaf, alpn)
     }
 
@@ -250,7 +244,7 @@ impl Ca {
 
     fn cache_leaf(&self, host: String, leaf: Arc<Leaf>) {
         let size = match self.cache_size.load(Ordering::Relaxed) {
-            0 => crate::limits::DEFAULT_CERTIFICATE_CACHE as usize,
+            0 => crate::limits::DESKTOP_CERTIFICATE_CACHE as usize,
             size => size,
         };
         lock(&self.leaves).insert(host, leaf, size);
@@ -267,7 +261,11 @@ impl Ca {
         Ok(leaf)
     }
 
-    async fn leaf_async(self: &Arc<Self>, host: &str) -> Result<Arc<Leaf>, CaError> {
+    async fn leaf_async(
+        self: &Arc<Self>,
+        host: &str,
+        tasks: &concord_common::Tasks,
+    ) -> Result<Arc<Leaf>, CaError> {
         let host = host.to_ascii_lowercase();
         let now = OffsetDateTime::now_utc();
         if let Some(leaf) = lock(&self.leaves).get(&host, now) {
@@ -292,7 +290,7 @@ impl Ca {
                 host: host.clone(),
             };
             let ca = self.clone();
-            tokio::task::spawn_blocking(move || {
+            tasks.spawn_blocking(move || {
                 let outcome = match ca.issue(&host, now) {
                     Ok(leaf) => {
                         let leaf = Arc::new(leaf);
@@ -349,6 +347,7 @@ impl Ca {
                 self.leaf_key.signing.clone(),
             )),
             der,
+            issued: now,
             expires: params.not_after,
         })
     }
@@ -442,7 +441,7 @@ fn parse_ca(cert_pem: &str, key_pem: &str) -> Result<Ca, CaError> {
         },
         leaves: Mutex::default(),
         inflight: Mutex::default(),
-        cache_size: AtomicUsize::new(crate::limits::DEFAULT_CERTIFICATE_CACHE as usize),
+        cache_size: AtomicUsize::new(crate::limits::DESKTOP_CERTIFICATE_CACHE as usize),
         retired: CancellationToken::new(),
         #[cfg(test)]
         issue_count: AtomicUsize::new(0),
@@ -508,9 +507,11 @@ pub fn generate_ca(home: &HomeDir) -> Result<Ca, CaError> {
     parse_ca(&cert_pem, &key_pem)
 }
 
-struct AuthorityState {
-    ca: Option<Arc<Ca>>,
-    error: Option<Arc<str>>,
+/// Pre-loaded CA data produced on a blocking prepare thread and installed without file I/O during
+/// [`crate::Mitm::commit`].
+pub(crate) struct PreparedCa {
+    observed_version: u64,
+    next: Result<Ca, CaError>,
 }
 
 /// The CA of a home directory. A missing CA is remembered too, because the
@@ -518,29 +519,31 @@ struct AuthorityState {
 pub struct Authority {
     home: Arc<HomeDir>,
     state: ArcSwap<AuthorityState>,
-    loaded: std::sync::atomic::AtomicBool,
-    load_lock: Mutex<()>,
+    state_lock: Mutex<u64>,
     cache_size: AtomicUsize,
 }
 
 impl Authority {
     pub fn new(home: Arc<HomeDir>) -> Authority {
+        let leave = CancellationToken::new();
         Authority {
             home,
             state: ArcSwap::from_pointee(AuthorityState {
-                ca: None,
-                error: None,
+                ca: CaState::Unread,
+                host: None,
+                section: Section::Off,
+                leave: leave.clone(),
+                pinned: leave.child_token(),
             }),
-            loaded: std::sync::atomic::AtomicBool::new(false),
-            load_lock: Mutex::new(()),
-            cache_size: AtomicUsize::new(crate::limits::DEFAULT_CERTIFICATE_CACHE as usize),
+            state_lock: Mutex::new(0),
+            cache_size: AtomicUsize::new(crate::limits::DESKTOP_CERTIFICATE_CACHE as usize),
         }
     }
 
     /// Sizes the leaf cache of the CA in use and of every one read or made after it.
     pub fn set_cache_size(&self, size: usize) {
         self.cache_size.store(size, Ordering::Relaxed);
-        if let Some(ca) = &self.state.load().ca {
+        if let Some(ca) = self.state.load().ca.ready() {
             ca.set_cache_size(size);
         }
     }
@@ -563,78 +566,173 @@ impl Authority {
 
     /// `Err(CaError::Missing)` while none has been generated.
     pub fn current(&self) -> Result<Arc<Ca>, CaError> {
-        if !self.loaded.load(Ordering::Acquire) {
-            let _guard = lock(&self.load_lock);
-            if !self.loaded.load(Ordering::Acquire) {
-                self.replace(load_ca(&self.home));
+        match &self.loaded_state().ca {
+            CaState::Ready(ca) => Ok(ca.clone()),
+            CaState::Unread | CaState::Missing => Err(CaError::Missing),
+            CaState::Failed(message) => Err(CaError::invalid(message.to_string())),
+        }
+    }
+
+    /// The CA to sign with and the leave to use it, if there is one that `selected`, the
+    /// section that chose the host, allows too.
+    pub(crate) fn authorize(&self, selected: &Section) -> Option<Authorization> {
+        let state = self.state_for(selected)?;
+        let (ca, revoked) = state.signer_for(selected)?;
+        Some(Authorization {
+            ca: ca.clone(),
+            revoked: revoked.clone(),
+        })
+    }
+
+    /// `authorize(selected).is_some()` without cloning anything.
+    pub(crate) fn may_decrypt(&self, selected: &Section) -> bool {
+        self.state_for(selected)
+            .is_some_and(|state| state.signer_for(selected).is_some())
+    }
+
+    fn state_for(&self, selected: &Section) -> Option<arc_swap::Guard<Arc<AuthorityState>>> {
+        (!matches!(selected, Section::Off)).then(|| self.loaded_state())
+    }
+
+    /// The state once the CA has been looked for on disk.
+    fn loaded_state(&self) -> arc_swap::Guard<Arc<AuthorityState>> {
+        if matches!(self.state.load().ca, CaState::Unread) {
+            let mut version = lock(&self.state_lock);
+            if matches!(self.state.load().ca, CaState::Unread) {
+                let next = load_ca(&self.home);
+                self.keep_policy_locked(&mut version, next);
             }
         }
-        let state = self.state.load();
-        match (&state.ca, &state.error) {
-            (Some(ca), _) => Ok(ca.clone()),
-            (None, Some(message)) if message.as_ref() == "missing" => Err(CaError::Missing),
-            (None, Some(message)) => Err(CaError::invalid(message.to_string())),
-            (None, None) => Err(CaError::Missing),
+        self.state.load()
+    }
+
+    /// Publishes what a section commit brings; `None` keeps the host's word in force.
+    pub(crate) fn commit_section(
+        &self,
+        prepared: Option<PreparedCa>,
+        section: Section,
+        host: Option<HostPin>,
+    ) {
+        self.put_in_force(prepared, Some(section), host);
+    }
+
+    pub(crate) fn set_host(&self, host: HostPin) {
+        self.put_in_force(None, None, Some(host));
+    }
+
+    /// One publication, so that no combination a change never asked for can be read.
+    fn put_in_force(
+        &self,
+        prepared: Option<PreparedCa>,
+        section: Option<Section>,
+        host: Option<HostPin>,
+    ) {
+        let mut version = lock(&self.state_lock);
+        let state = self.state.load_full();
+        let section = section.unwrap_or_else(|| state.section.clone());
+        let host = host.map_or_else(|| state.host.clone(), HostPin::into_inner);
+        match prepared.filter(|prepared| prepared.observed_version == *version) {
+            Some(PreparedCa { next, .. }) => {
+                if let Err(err) = &next {
+                    tracing::warn!("[MITM] reading the CA again: {err}");
+                }
+                self.replace_locked(&mut version, next, section, host);
+            }
+            None => self.publish_locked(state.ca.clone(), section, host),
         }
     }
 
-    pub fn available(&self) -> Option<Arc<Ca>> {
-        self.current().ok()
-    }
-
-    /// Fast check for whether a CA is available without cloning `Arc<Ca>`.
-    pub fn has_available(&self) -> bool {
-        if !self.loaded.load(Ordering::Acquire) {
-            return self.available().is_some();
-        }
-        self.state.load().ca.is_some()
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn host_pin(&self) -> Option<Arc<str>> {
+        self.state.load().host.clone()
     }
 
     pub fn renew(&self) -> Result<Arc<Ca>, CaError> {
+        let mut version = lock(&self.state_lock);
         let ca = generate_ca(&self.home)?;
-        self.replace(Ok(ca));
+        self.keep_policy_locked(&mut version, Ok(ca));
+        drop(version);
         self.current()
+    }
+
+    /// Reads the CA from disk off-runtime during `Mitm::prepare` whenever the expected
+    /// fingerprint does not match the currently loaded CA (or nothing is loaded yet).
+    pub(crate) fn prepare_ca_for(&self, expected_fingerprint: &str) -> Option<PreparedCa> {
+        if expected_fingerprint.is_empty() {
+            return None;
+        }
+        let observed_version = {
+            let version = lock(&self.state_lock);
+            let matches_loaded = self
+                .state
+                .load()
+                .ca
+                .ready()
+                .is_some_and(|ca| ca.fingerprint == expected_fingerprint);
+            if matches_loaded {
+                return None;
+            }
+            *version
+        };
+        let next = load_ca(&self.home);
+        Some(PreparedCa {
+            observed_version,
+            next,
+        })
     }
 
     /// Reads the CA from disk again, for one another process wrote.
     pub fn reload(&self) -> Result<Arc<Ca>, CaError> {
-        self.replace(load_ca(&self.home));
+        let mut version = lock(&self.state_lock);
+        let next = load_ca(&self.home);
+        self.keep_policy_locked(&mut version, next);
+        drop(version);
         self.current()
+    }
+
+    fn keep_policy_locked(&self, version: &mut u64, next: Result<Ca, CaError>) {
+        let state = self.state.load_full();
+        self.replace_locked(version, next, state.section.clone(), state.host.clone());
     }
 
     /// Ends the decrypted connections of a CA that is no longer the one in use;
     /// the same CA read again keeps serving them.
-    fn replace(&self, next: Result<Ca, CaError>) {
+    fn replace_locked(
+        &self,
+        version: &mut u64,
+        next: Result<Ca, CaError>,
+        section: Section,
+        host: Option<Arc<str>>,
+    ) {
+        *version = version.wrapping_add(1);
         let previous = self.state.load_full();
-        let state = match next {
-            Ok(ca) => match &previous.ca {
-                Some(current) if current.fingerprint == ca.fingerprint => AuthorityState {
-                    ca: Some(current.clone()),
-                    error: None,
-                },
-                _ => AuthorityState {
-                    ca: Some(Arc::new(ca)),
-                    error: None,
-                },
-            },
-            Err(CaError::Missing) => AuthorityState {
-                ca: None,
-                error: Some(Arc::from("missing")),
-            },
-            Err(err) => AuthorityState {
-                ca: None,
-                error: Some(Arc::from(err.to_string())),
-            },
+        let ca = match next {
+            Ok(ca) => {
+                let ca = match previous.ca.ready() {
+                    Some(current) if current.fingerprint == ca.fingerprint => current.clone(),
+                    _ => Arc::new(ca),
+                };
+                ca.set_cache_size(self.cache_size.load(Ordering::Relaxed));
+                CaState::Ready(ca)
+            }
+            Err(CaError::Missing) => CaState::Missing,
+            Err(err) => CaState::Failed(Arc::from(err.to_string())),
         };
-        if let Some(ca) = &state.ca {
-            ca.set_cache_size(self.cache_size.load(Ordering::Relaxed));
-        }
-        let kept = matches!((&previous.ca, &state.ca), (Some(a), Some(b)) if Arc::ptr_eq(a, b));
-        self.state.store(Arc::new(state));
-        self.loaded.store(true, Ordering::Release);
-        if let (Some(old), false) = (&previous.ca, kept) {
-            old.retire();
-        }
+        self.publish_locked(ca, section, host);
+    }
+
+    /// The only writer of the state, under `state_lock`. What no longer holds is revoked
+    /// before the next state can be read.
+    fn publish_locked(&self, ca: CaState, section: Section, host: Option<Arc<str>>) {
+        let previous = self.state.load_full();
+        let (leave, pinned) = previous.leaves(ca.ready(), &section, host.as_deref());
+        self.state.store(Arc::new(AuthorityState {
+            ca,
+            host,
+            section,
+            leave,
+            pinned,
+        }));
     }
 }
 
@@ -650,6 +748,36 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = Arc::new(HomeDir::new(dir.path()));
         (dir, home)
+    }
+
+    fn unread(authority: &Authority) -> bool {
+        matches!(authority.state.load().ca, CaState::Unread)
+    }
+
+    #[test]
+    fn an_off_section_does_not_load_the_ca_on_authorization_queries() {
+        let (_dir, home) = home();
+        let authority = Authority::new(home);
+        assert!(!authority.may_decrypt(&Section::Off));
+        assert!(unread(&authority));
+        assert!(authority.authorize(&Section::Off).is_none());
+        assert!(unread(&authority));
+    }
+
+    #[test]
+    fn a_policy_set_before_the_ca_is_read_binds_it_and_keeps_a_prepared_read() {
+        let (_dir, home) = home();
+        let ca = generate_ca(&home).unwrap();
+        let authority = Authority::new(home);
+        let prepared = authority.prepare_ca_for(ca.fingerprint());
+        let pinned = Section::Pinned(Arc::from(ca.fingerprint()));
+        let host = Some(HostPin::new(Some(String::new())));
+        authority.put_in_force(None, Some(pinned), host);
+        authority.put_in_force(prepared, None, None);
+        assert!(!unread(&authority), "the read was dropped as stale");
+        assert!(authority.authorize(&Section::Open).is_none());
+        authority.put_in_force(None, Some(Section::Open), None);
+        assert!(authority.authorize(&Section::Open).is_some());
     }
 
     #[test]
@@ -675,14 +803,6 @@ mod tests {
                 && info.fingerprint.len() == 95
         );
         assert!(info.pem.starts_with("-----BEGIN CERTIFICATE-----"));
-    }
-
-    #[test]
-    fn regenerating_replaces_the_ca() {
-        let (_dir, home) = home();
-        let first = generate_ca(&home).unwrap();
-        let second = generate_ca(&home).unwrap();
-        assert_ne!(first.fingerprint(), second.fingerprint());
     }
 
     #[test]
@@ -805,7 +925,7 @@ mod tests {
         assert_eq!(ca.cached_leaves(), 1);
 
         let authority = Authority::new(home);
-        concord_test_support::poison(&authority.load_lock);
+        concord_test_support::poison(&authority.state_lock);
         assert_eq!(
             authority.current().unwrap().info().fingerprint,
             ca.info().fingerprint
@@ -825,19 +945,6 @@ mod tests {
         assert!(first.retired().is_cancelled());
         assert!(!second.retired().is_cancelled());
         assert!(Arc::ptr_eq(&authority.current().unwrap(), &second));
-    }
-
-    #[test]
-    fn a_server_config_serves_the_leaf_over_the_wire() {
-        let (_dir, home) = home();
-        let ca = generate_ca(&home).unwrap();
-        let config = ca
-            .server_config("a.example.com", &["h2", "http/1.1"])
-            .unwrap();
-        assert_eq!(
-            config.alpn_protocols,
-            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
-        );
     }
 
     #[test]
@@ -874,15 +981,20 @@ mod tests {
     async fn async_leaf_coalesces_same_sni_handles_errors_renewal_and_cancellation() {
         let (_dir, home) = home();
         let ca = Arc::new(generate_ca(&home).unwrap());
+        let own = concord_common::Tasks::current(
+            tokio_util::task::TaskTracker::new(),
+            tokio_util::sync::CancellationToken::new(),
+        );
 
         let barrier = Arc::new(tokio::sync::Barrier::new(16));
         let mut tasks = Vec::new();
         for _ in 0..16 {
             let ca = ca.clone();
             let barrier = barrier.clone();
+            let own = own.clone();
             tasks.push(tokio::spawn(async move {
                 barrier.wait().await;
-                ca.leaf_async("Coalesce.Example.Test").await.unwrap()
+                ca.leaf_async("Coalesce.Example.Test", &own).await.unwrap()
             }));
         }
         let mut results = Vec::new();
@@ -905,8 +1017,12 @@ mod tests {
         let mut handles = Vec::new();
         for host in distinct {
             let ca = ca.clone();
+            let own = own.clone();
             handles.push(tokio::spawn(async move {
-                (host, ca.server_config_async(host, &["h2"]).await.unwrap())
+                (
+                    host,
+                    ca.server_config_async(host, &["h2"], &own).await.unwrap(),
+                )
             }));
         }
         for handle in handles {
@@ -914,9 +1030,17 @@ mod tests {
             assert_eq!(cfg.alpn_protocols, vec![b"h2".to_vec()]);
             verifies(&ca, host);
         }
+        let both = ca
+            .server_config_async("a.example.test", &["h2", "http/1.1"], &own)
+            .await
+            .unwrap();
+        assert_eq!(
+            both.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
 
         assert!(matches!(
-            ca.leaf_async("bad\u{00ff}.test").await,
+            ca.leaf_async("bad\u{00ff}.test", &own).await,
             Err(CaError::Invalid(_))
         ));
         assert!(lock(&ca.inflight).is_empty());
@@ -924,22 +1048,152 @@ mod tests {
         let expired = Arc::new(Leaf {
             certified: results[0].certified.clone(),
             der: results[0].der.clone(),
+            issued: OffsetDateTime::now_utc(),
             expires: OffsetDateTime::now_utc(),
         });
         ca.cache_leaf("renew.example.test".into(), expired.clone());
-        let renewed = ca.leaf_async("renew.example.test").await.unwrap();
+        let renewed = ca.leaf_async("renew.example.test", &own).await.unwrap();
         assert!(!Arc::ptr_eq(&expired, &renewed));
         assert!(lock(&ca.inflight).is_empty());
 
         let ca2 = ca.clone();
-        let leader = tokio::spawn(async move { ca2.leaf_async("cancel.example.test").await });
+        let own2 = own.clone();
+        let leader =
+            tokio::spawn(async move { ca2.leaf_async("cancel.example.test", &own2).await });
         let follower = {
             let ca = ca.clone();
-            tokio::spawn(async move { ca.leaf_async("cancel.example.test").await })
+            let own = own.clone();
+            tokio::spawn(async move { ca.leaf_async("cancel.example.test", &own).await })
         };
         leader.abort();
         let got = follower.await.unwrap().unwrap();
         verifies_leaf(&ca, "cancel.example.test", &got.der);
         assert!(lock(&ca.inflight).is_empty());
+    }
+
+    #[test]
+    fn a_cached_leaf_is_reissued_once_it_is_thirty_days_old() {
+        let (_dir, home) = home();
+        let ca = generate_ca(&home).unwrap();
+        let base = OffsetDateTime::now_utc();
+        let issued = Arc::new(ca.issue("renew-boundary.test", base).unwrap());
+        let mut cache = LeafCache::default();
+        cache.insert("renew-boundary.test".into(), issued.clone(), 4);
+
+        let almost = base + Duration::days(30) - Duration::seconds(1);
+        assert!(cache.get("renew-boundary.test", almost).is_some());
+        assert!(
+            cache
+                .get("renew-boundary.test", base + Duration::days(30))
+                .is_none()
+        );
+        let clock_set_back = base - Duration::seconds(1);
+        assert!(cache.get("renew-boundary.test", clock_set_back).is_none());
+    }
+
+    #[test]
+    fn a_leaf_stays_valid_for_a_year_and_accepts_a_client_clock_an_hour_slow() {
+        let (_dir, home) = home();
+        let ca = generate_ca(&home).unwrap();
+        let der = ca.leaf_der("year.example.test").unwrap();
+        let (_, cert) = x509_parser::certificate::X509Certificate::from_der(&der).unwrap();
+        let validity = cert.validity();
+        let lifetime = validity.not_after.timestamp() - validity.not_before.timestamp();
+        assert_eq!(
+            lifetime,
+            (Duration::days(365) + Duration::hours(1)).whole_seconds()
+        );
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        assert!(validity.not_before.timestamp() <= now - 3599);
+        assert!(validity.not_after.timestamp() >= now + Duration::days(365).whole_seconds() - 60);
+    }
+
+    #[test]
+    fn prepared_ca_install_is_versioned_and_performs_no_disk_io() {
+        let (dir, home) = home();
+        let remove_files = || {
+            for name in ["ca.crt", "ca.key"] {
+                std::fs::remove_file(dir.path().join("mitm").join(name)).unwrap();
+            }
+        };
+        let authority = Authority::new(home.clone());
+        let ca_a = authority.renew().unwrap();
+
+        // Prepare captures CA A at pre-rotation version when expected fingerprint differs.
+        let stale = authority.prepare_ca_for("00:00");
+        assert!(stale.is_some());
+
+        // Concurrent renew rotates CA A -> CA B and bumps Authority version.
+        let ca_b = authority.renew().unwrap();
+        assert_ne!(ca_a.fingerprint(), ca_b.fingerprint());
+
+        // Installing stale PreparedCa(A) keeps CA B live and unretired.
+        authority.put_in_force(stale, None, None);
+        assert_eq!(
+            authority.current().unwrap().fingerprint(),
+            ca_b.fingerprint()
+        );
+        assert!(!ca_b.retired().is_cancelled());
+
+        // A fresh prepare installs an externally written CA C without reading the disk again.
+        let external = generate_ca(&home).unwrap();
+        assert_ne!(external.fingerprint(), ca_b.fingerprint());
+        let fresh = authority.prepare_ca_for(external.fingerprint());
+        assert!(fresh.is_some());
+        remove_files();
+        authority.put_in_force(fresh, None, None);
+        assert_eq!(
+            authority.current().unwrap().fingerprint(),
+            external.fingerprint()
+        );
+        assert!(ca_b.retired().is_cancelled());
+    }
+
+    #[test]
+    fn leaf_async_tracks_blocking_signing_in_tasks_tracker() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (_dir, home) = home();
+            let ca = Authority::new(home).renew().unwrap();
+
+            // Occupy the sole blocking worker so leaf_async's Tasks::spawn_blocking call stays
+            // deterministically queued in the tracker until released.
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            });
+            entered_rx.await.unwrap();
+
+            let tracker = tokio_util::task::TaskTracker::new();
+            let tasks = concord_common::Tasks::current(
+                tracker.clone(),
+                tokio_util::sync::CancellationToken::new(),
+            );
+            let ca_task = ca.clone();
+            let fut =
+                tokio::spawn(
+                    async move { ca_task.leaf_async("tracked.example.test", &tasks).await },
+                );
+            tokio::task::yield_now().await;
+            assert_eq!(
+                tracker.len(),
+                1,
+                "leaf_async must register its blocking leaf signing in Tasks::tracker"
+            );
+
+            drop(release_tx);
+            blocker.await.unwrap();
+            let leaf = fut.await.unwrap().unwrap();
+            assert!(!leaf.der.is_empty());
+            tracker.close();
+            tracker.wait().await;
+            assert_eq!(tracker.len(), 0);
+        });
     }
 }

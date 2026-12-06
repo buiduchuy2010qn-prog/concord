@@ -1,22 +1,31 @@
+use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use concord_common::HttpFacts;
 use concord_common::intercept::{Reject, Route, RuleLabel, UpstreamRequest};
 use concord_config::builtin::Reject as RejectPolicy;
-use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, UPGRADE, USER_AGENT};
+use http::header::{
+    CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, TRAILER, TRANSFER_ENCODING, UPGRADE, USER_AGENT,
+};
 use http::{Extensions, HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Version};
 use http_body_util::BodyExt;
 use hyper::body::{Body as HttpBody, Incoming};
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use rand::Rng;
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
-use crate::body::{Body, DataHook, EndHook, Tap, empty, file_body, from_incoming, full};
+use crate::body::{
+    Body, DataHook, EndHook, ExchangeBody, Tap, empty, file_body, from_incoming, full,
+};
+use crate::body_pool::BodyLease;
 use crate::capture::{AnsweredBy, Cap};
 use crate::forward::request_text;
-use crate::headers::{remove_hop_by_hop, text, to_list, version_text, with_host};
+use crate::headers::{
+    is_streamed_request, remove_hop_by_hop, text, to_list, version_text, with_host,
+};
 use crate::heads::Heads;
 use crate::rules::{LocalBody, RequestScan, UrlAction, tiny_gif};
 use crate::session::{ActivityGuard, Routed, Session};
@@ -57,6 +66,8 @@ pub(crate) struct Answer {
 
 /// One exchange as it passes the rules.
 pub(crate) struct Target {
+    /// As the client asked, whatever the rules make of the request that is sent.
+    pub method: Method,
     pub url: TargetUrl,
     pub rewritten: bool,
     /// An upgrade, a WebSocket, which HTTP/2 cannot carry upstream.
@@ -66,12 +77,17 @@ pub(crate) struct Target {
     pub id: String,
     pub answer: Option<Answer>,
     pub abort: bool,
-    /// Room in the body buffer, held until the exchange ends.
-    pub reserved: Vec<OwnedSemaphorePermit>,
+    /// Set once a request body a rewrite limits proves longer than the limit.
+    pub over_limit: Option<Arc<AtomicBool>>,
     pub cap: Cap,
 }
 
 impl Target {
+    fn past_limit(&self) -> bool {
+        let over = self.over_limit.as_ref();
+        over.is_some_and(|over| over.load(Ordering::Relaxed))
+    }
+
     pub(crate) fn request_id(&mut self) -> String {
         if self.id.is_empty() {
             self.id = new_request_id();
@@ -86,9 +102,9 @@ pub(crate) struct OutRequest {
     pub headers: HeaderMap,
     pub host: Option<String>,
     pub url: TargetUrl,
-    pub body: Body,
-    pub has_body: bool,
-    pub length: Option<u64>,
+    pub body: ExchangeBody,
+    /// Chunked or awaiting 100 Continue as it arrived: never overwritten, whatever the head says since.
+    pub streamed: bool,
 }
 
 impl OutRequest {
@@ -96,12 +112,6 @@ impl OutRequest {
         self.host
             .clone()
             .unwrap_or_else(|| self.url.authority.clone())
-    }
-
-    pub fn set_body(&mut self, body: Body, length: Option<u64>) {
-        self.body = body;
-        self.length = length;
-        set_length(&mut self.headers, length);
     }
 }
 
@@ -111,24 +121,18 @@ pub(crate) struct Sent {
     pub url: TargetUrl,
     pub headers: HeaderMap,
     pub host: String,
+    pub version: &'static str,
 }
 
 impl Sent {
-    /// The request as sent, with its headers only when a response rule reads them.
-    fn of(out: &OutRequest, with_headers: bool) -> Sent {
+    /// The request about to go out; sending it fills in the head its connection takes.
+    fn of(out: &OutRequest) -> Sent {
         Sent {
             method: out.method.clone(),
             url: out.url.clone(),
-            headers: if with_headers {
-                out.headers.clone()
-            } else {
-                HeaderMap::new()
-            },
-            host: if with_headers {
-                out.host_header()
-            } else {
-                String::new()
-            },
+            headers: HeaderMap::new(),
+            host: String::new(),
+            version: "",
         }
     }
 }
@@ -174,35 +178,50 @@ fn request_host(parts: &http::request::Parts) -> String {
 /// A local answer whose body may be a file, sent as it is read.
 async fn answer_local(
     cap: &Cap,
+    method: &Method,
     status: StatusCode,
-    mut headers: HeaderMap,
+    headers: HeaderMap,
     body: LocalBody,
     guard: ActivityGuard,
+    tasks: &concord_common::Tasks,
 ) -> Response<Body> {
-    let path = match body {
-        LocalBody::Bytes(bytes) => return local(cap, status, headers, bytes, guard),
-        LocalBody::File(path) => path,
+    let (home, path) = match body {
+        LocalBody::Bytes(bytes) => return local(cap, method, status, headers, full(bytes), guard),
+        LocalBody::File { home, path } => (home, path),
     };
-    let (body, len) = match file_body(&path).await {
-        Ok(opened) => opened,
+    match file_body(home, path.clone(), tasks).await {
+        Ok(opened) => local(cap, method, status, headers, opened, guard),
         Err(err) => {
             let message = format!("map-local {} cannot be read: {err}", path.display());
             tracing::warn!("[MITM] {message}");
             cap.fail(&message);
-            return local(
-                cap,
-                StatusCode::BAD_GATEWAY,
-                HeaderMap::new(),
-                Bytes::new(),
-                guard,
-            );
+            let status = StatusCode::BAD_GATEWAY;
+            local(cap, method, status, HeaderMap::new(), empty(), guard)
         }
-    };
-    headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
-    let mut response = Response::new(body);
+    }
+}
+
+/// A response made here, framed by its body alone, whatever framing its head came with. `None` is
+/// a body not carried by an answer that stands for a representation of a length not known here.
+fn local_response(
+    status: StatusCode,
+    mut headers: HeaderMap,
+    body: Option<Body>,
+) -> Response<Body> {
+    headers.remove(TRANSFER_ENCODING);
+    headers.remove(TRAILER);
+    // What is made here for a 304 says nothing of the representation it stands for.
+    let length = body
+        .as_ref()
+        .and_then(|body| HttpBody::size_hint(body).exact());
+    set_length(
+        &mut headers,
+        length.filter(|_| status != StatusCode::NOT_MODIFIED),
+    );
+    let mut response = Response::new(body.unwrap_or_else(empty));
     *response.status_mut() = status;
     *response.headers_mut() = headers;
-    tap_response(cap, response, move || drop(guard))
+    response
 }
 
 /// Records the answer's head and counts and keeps its body as it passes; `done` runs after the
@@ -242,24 +261,31 @@ fn aborted(cap: &Cap, error: &str) -> Abort {
     Abort
 }
 
+/// What of `body` an answer to `method` with `status` carries: none for HEAD, 1xx, 204 and 304,
+/// of which 1xx and 204 state no length either, and none of them a trailer.
+fn content_of(method: &Method, status: StatusCode, headers: &mut HeaderMap, body: Body) -> Body {
+    if has_response_body(method, status) {
+        return body;
+    }
+    headers.remove(TRAILER);
+    if status == StatusCode::NO_CONTENT || status.is_informational() {
+        headers.remove(CONTENT_LENGTH);
+    }
+    empty()
+}
+
 fn local(
     cap: &Cap,
+    method: &Method,
     status: StatusCode,
-    mut headers: HeaderMap,
-    body: impl Into<Bytes>,
+    headers: HeaderMap,
+    body: Body,
     guard: ActivityGuard,
 ) -> Response<Body> {
-    let body = body.into();
-    headers.insert(CONTENT_LENGTH, HeaderValue::from(body.len()));
-    cap.responded(status.as_u16(), || to_list(&headers));
-    cap.add_response_size(body.len());
-    cap.keep_response(&body);
-    cap.finish();
-    drop(guard);
-    let mut response = Response::new(full(body));
-    *response.status_mut() = status;
-    *response.headers_mut() = headers;
-    response
+    let (mut head, body) = local_response(status, headers, Some(body)).into_parts();
+    let body = content_of(method, status, &mut head.headers, body);
+    let response = Response::from_parts(head, body);
+    tap_response(cap, response, move || drop(guard))
 }
 
 /// The reply a REJECT variant asks for, by the name it leaves in the chain.
@@ -401,7 +427,7 @@ impl Session {
                 return Err(Unsent::Failed(failure.error.to_string()));
             }
         };
-        let Some(reject) = route.reject else {
+        let Some(reject) = route.reject_kind() else {
             return Ok(Some(Routed {
                 route: Some(route),
                 http,
@@ -416,11 +442,11 @@ impl Session {
         match &route.rule {
             Some(rule) => tracing::info!(
                 "[MITM] {exit} {} (match {}/{})",
-                url.raw,
+                url.host,
                 rule.name,
                 rule.payload
             ),
-            None => tracing::info!("[MITM] {exit} {}", url.raw),
+            None => tracing::info!("[MITM] {exit} {}", url.host),
         }
         if reject == Reject::Drop {
             return Err(Unsent::Drop);
@@ -436,13 +462,16 @@ impl Session {
     fn unsent(
         &self,
         unsent: Unsent,
+        method: &Method,
         cap: &Cap,
         guard: ActivityGuard,
     ) -> Result<Response<Body>, Abort> {
         match unsent {
-            Unsent::Answer(status, headers, data) => Ok(local(cap, status, headers, data, guard)),
+            Unsent::Answer(status, headers, data) => {
+                Ok(local(cap, method, status, headers, full(data), guard))
+            }
             Unsent::Drop => Err(aborted(cap, "rejected by the rules")),
-            Unsent::Failed(message) => self.proxy_error(cap, &message, guard),
+            Unsent::Failed(message) => self.proxy_error(method, cap, &message, guard),
         }
     }
 
@@ -496,11 +525,7 @@ impl Session {
                         RULE_URL_REWRITE,
                         rule.source(),
                     );
-                    tracing::info!(
-                        "[MITM] {} {} --> {replaced}",
-                        rule.action.name(),
-                        target.url.raw
-                    );
+                    tracing::info!("[MITM] {} {}", rule.action.name(), target.url.host);
                     let mut headers = HeaderMap::new();
                     if let Ok(location) = HeaderValue::from_str(&replaced) {
                         headers.insert(LOCATION, location);
@@ -520,14 +545,14 @@ impl Session {
                             rule.action.name(),
                             rule.module.as_deref(),
                         );
-                        tracing::info!("[MITM] rewrite {} --> {}", target.url.raw, rewritten.raw);
+                        tracing::info!("[MITM] rewrite {} --> {}", target.url.host, rewritten.host);
                         target.url = rewritten;
                         target.rewritten = true;
                         *scan = rules.scan_request(&target.url.raw);
                     }
                     None => tracing::warn!(
-                        "[MITM] rewrite of {} gave {replaced:?}, which is not an http or https URL",
-                        target.url.raw
+                        "[MITM] a rewrite for {} gave what is not an http or https URL",
+                        target.url.host
                     ),
                 },
                 action => {
@@ -535,7 +560,7 @@ impl Session {
                         .cap
                         .note("url-rewrite", "", action.name(), rule.module.as_deref());
                     self.answered(target, AnsweredBy::Reject, RULE_URL_REWRITE, rule.source());
-                    tracing::info!("[MITM] {} {}", action.name(), target.url.raw);
+                    tracing::info!("[MITM] {} {}", action.name(), target.url.host);
                     let (status, content_type, data) = reject_response(action);
                     let mut headers = HeaderMap::new();
                     if let Some(content_type) = content_type {
@@ -548,15 +573,15 @@ impl Session {
         let rule = rules.map_local_from(scan, &target.url.raw, heads)?;
         target.cap.note("map-local", "", "", rule.module.as_deref());
         self.answered(target, AnsweredBy::MapLocal, RULE_MAP_LOCAL, rule.source());
-        tracing::info!("[MITM] map local {}", target.url.raw);
+        tracing::info!("[MITM] map local {}", target.url.host);
         Some((rule.status, rule.header.clone(), rule.body.clone()))
     }
 
     pub(crate) async fn handle(
         self: Arc<Self>,
         mut request: Request<Incoming>,
+        guard: ActivityGuard,
     ) -> Result<Response<Body>, Abort> {
-        let guard = self.begin_request();
         if request.method() == Method::CONNECT {
             return Ok(bare(StatusCode::METHOD_NOT_ALLOWED));
         }
@@ -587,6 +612,7 @@ impl Session {
         }
         parts.headers.remove(HOST);
         let mut target = Target {
+            method: parts.method.clone(),
             url,
             rewritten: false,
             http1: upgrading,
@@ -594,90 +620,131 @@ impl Session {
             id: String::new(),
             answer: None,
             abort: false,
-            reserved: Vec::new(),
+            over_limit: None,
             cap: cap.clone(),
         };
         let mut out = OutRequest {
             method: parts.method.clone(),
+            streamed: is_streamed_request(&parts.headers),
             headers: std::mem::take(&mut parts.headers),
             host: Some(in_host),
             url: target.url.clone(),
-            body,
-            has_body,
-            length,
+            body: self.exchange_body(body, length),
         };
         let mut scan = self.core.config.rules.scan_request(&out.url.raw);
         if let Some((status, headers, data)) = self.rewrite_head(&mut out, &mut target, &mut scan) {
-            return Ok(answer_local(&cap, status, headers, data, guard).await);
+            return Ok(answer_local(
+                &cap,
+                &parts.method,
+                status,
+                headers,
+                data,
+                guard,
+                &self.core.tasks,
+            )
+            .await);
         }
-        tracing::debug!("[MITM] {} {}", out.method, target.url.raw);
+        tracing::debug!("[MITM] {} {}", out.method, target.url.host);
         let resp_plan = self.rewrite_request(&mut out, &mut target, &scan).await;
-        if target.abort {
-            return Err(aborted(&cap, "aborted by a script"));
+        if target.abort || target.past_limit() {
+            return Err(aborted(&cap, "aborted while rewriting the request"));
         }
-        let sent = Sent::of(&out, resp_plan.needs_sent_headers);
-        let (mut head, body, upstream_upgrade) = match target.answer.take() {
-            Some(answer) => {
-                let mut head = Response::new(()).into_parts().0;
-                head.status = answer.status;
-                head.headers = answer.headers;
-                (head, full(answer.body), None)
-            }
-            None => {
-                let (response, upgrade) = match self.round_trip(out, &target).await {
-                    Ok(reply) => reply,
-                    Err(unsent) => return self.unsent(unsent, &cap, guard),
-                };
-                let (mut head, incoming) = response.into_parts();
-                let mut body = from_incoming(incoming);
-                match self
-                    .rewrite_response(&mut head, &mut body, &sent, &mut target, &resp_plan)
-                    .await
-                {
-                    Ok(()) => {}
-                    Err(ReplyError::Abort) => return Err(aborted(&cap, "aborted by a script")),
-                    Err(ReplyError::Failed(message)) => {
-                        return self.proxy_error(&cap, &message, guard);
-                    }
+        let (response, upgrades) = if let Some(answer) = target.answer.take() {
+            drop(out);
+            let carried =
+                has_response_body(&parts.method, answer.status).then(|| full(answer.body));
+            let res = local_response(answer.status, answer.headers, carried);
+            (res.map(|body| self.exchange_body(body, None)), None)
+        } else {
+            let mut sent = Sent::of(&out);
+            let reads = resp_plan.needs_sent_headers.then_some(&mut sent);
+            let (response, upstream_upgrade) = match self.round_trip(out, &target, reads).await {
+                Ok(reply) => reply,
+                Err(_) if target.past_limit() => {
+                    return Err(aborted(&cap, "the request body is past the limit"));
                 }
-                (head, body, upgrade)
+                Err(unsent) => return self.unsent(unsent, &parts.method, &cap, guard),
+            };
+            let (mut head, incoming) = response.into_parts();
+            // HTTP/2 gives a 304's representation length as the size of the body it lacks.
+            let (incoming, length) = if has_response_body(&sent.method, head.status) {
+                let length = incoming.size_hint().exact();
+                (from_incoming(incoming), length)
+            } else {
+                (empty(), Some(0))
+            };
+            let mut body = self.exchange_body(incoming, length);
+            match self
+                .rewrite_response(&mut head, &mut body, &sent, &mut target, &resp_plan)
+                .await
+            {
+                Ok(()) => {}
+                Err(ReplyError::Abort) => return Err(aborted(&cap, "aborted by a script")),
+                Err(ReplyError::Failed(message)) => {
+                    return self.proxy_error(&parts.method, &cap, &message, guard);
+                }
             }
+            (
+                Response::from_parts(head, body),
+                client_upgrade.zip(upstream_upgrade),
+            )
         };
-        let mut body = body;
-        if head.status == StatusCode::SWITCHING_PROTOCOLS {
-            let Some((client, upstream)) = client_upgrade.zip(upstream_upgrade) else {
-                return self.proxy_error(&cap, "unexpected 101 Switching Protocols", guard);
+        self.finalize_response(&parts.method, response, upgrades, &cap, guard)
+    }
+
+    /// One direction's body, holding no quota until something of it is buffered.
+    fn exchange_body(&self, stream: Body, length: Option<u64>) -> ExchangeBody {
+        let lease = BodyLease::empty(self.core.shared.bodies.clone());
+        ExchangeBody::open(stream, length, lease)
+    }
+
+    fn finalize_response(
+        &self,
+        method: &Method,
+        response: Response<ExchangeBody>,
+        upgrades: Option<(OnUpgrade, OnUpgrade)>,
+        cap: &Cap,
+        guard: ActivityGuard,
+    ) -> Result<Response<Body>, Abort> {
+        let (mut head, body) = response.into_parts();
+        let body = if head.status == StatusCode::SWITCHING_PROTOCOLS {
+            let Some((client, upstream)) = upgrades else {
+                return self.proxy_error(method, cap, "unexpected 101 Switching Protocols", guard);
             };
             self.spawn_relay(relay(client, upstream));
-            body = empty();
+            empty()
         } else {
-            remove_hop_by_hop(&mut head.headers, false);
-        }
+            remove_hop_by_hop(&mut head.headers);
+            crate::rewrite::finalize_outbound_headers(&mut head.headers, &body);
+            if has_response_body(method, head.status)
+                && !head.headers.contains_key(TRAILER)
+                && let Some(length) = body.length()
+            {
+                set_length(&mut head.headers, Some(length));
+            }
+            let body = body.into_body(&head.headers);
+            content_of(method, head.status, &mut head.headers, body)
+        };
         head.version = Version::HTTP_11;
         head.extensions = Extensions::new();
-        let permits = std::mem::take(&mut target.reserved);
-        let response = Response::from_parts(head, body);
-        Ok(tap_response(&cap, response, move || {
-            drop(permits);
-            drop(guard);
-        }))
+        Ok(tap_response(
+            cap,
+            Response::from_parts(head, body),
+            move || drop(guard),
+        ))
     }
 
     fn proxy_error(
         &self,
+        method: &Method,
         cap: &Cap,
         message: &str,
         guard: ActivityGuard,
     ) -> Result<Response<Body>, Abort> {
         cap.fail(message);
         tracing::warn!("[MITM] request failed: {message}");
-        Ok(local(
-            cap,
-            StatusCode::BAD_GATEWAY,
-            HeaderMap::new(),
-            Vec::new(),
-            guard,
-        ))
+        let status = StatusCode::BAD_GATEWAY;
+        Ok(local(cap, method, status, HeaderMap::new(), empty(), guard))
     }
 }
 
@@ -686,6 +753,30 @@ async fn relay(client: OnUpgrade, upstream: OnUpgrade) {
     let (Ok(client), Ok(upstream)) = (client, upstream) else {
         return;
     };
-    let (mut client, mut upstream) = (TokioIo::new(client), TokioIo::new(upstream));
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    let _ = splice(TokioIo::new(client), TokioIo::new(upstream)).await;
+}
+
+/// Copies both ways until each side has ended, or either fails to be read or written.
+pub(crate) async fn splice(
+    client: impl AsyncRead + AsyncWrite,
+    upstream: impl AsyncRead + AsyncWrite,
+) -> io::Result<()> {
+    let (mut from_client, mut to_client) = tokio::io::split(client);
+    let (mut from_upstream, mut to_upstream) = tokio::io::split(upstream);
+    tokio::try_join!(
+        forward(&mut from_client, &mut to_upstream),
+        forward(&mut from_upstream, &mut to_client),
+    )?;
+    Ok(())
+}
+
+async fn forward(
+    from: &mut (impl AsyncRead + Unpin),
+    to: &mut (impl AsyncWrite + Unpin),
+) -> io::Result<()> {
+    tokio::io::copy(from, to).await?;
+    // A peer already gone cannot be told of the end, and the other direction may still have
+    // data to deliver.
+    let _ = to.shutdown().await;
+    Ok(())
 }

@@ -2,30 +2,27 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use http::header::HOST;
-use http::{HeaderMap, StatusCode};
+use http::{HeaderMap, Method, StatusCode};
 
-use crate::body::{Body, Buffered, buffer_body, empty, failing, full_with};
+use crate::body::{BodyState, Coding, ExchangeBody, empty, failing};
 use crate::capture::{AnsweredBy, PHASE_REQUEST, PHASE_RESPONSE};
 use crate::exchange::{
     Answer, OutRequest, RULE_SCRIPT, ReplyError, Sent, Target, has_response_body, set_length,
 };
-use crate::forward::PreBuffered;
-use crate::headers::{from_list, is_grpc, script_header, to_list, with_host};
+use crate::headers::{
+    from_list, is_grpc, parse_header_list, remove_hop_by_hop, script_header, to_list, with_host,
+};
 use crate::limits::PRESSURE_NO_SCRIPTS;
+use crate::rewrite::finalize_outbound_headers;
 use crate::script::{Script, ScriptInvocation, ScriptRequest, ScriptResponse, ScriptResult};
 use crate::session::{Session, SessionDial};
 use crate::target::TargetUrl;
 
 /// A body read whole for a script, and the trailers that followed it.
+#[derive(Default)]
 struct ScriptBody {
     data: Bytes,
     trailers: Option<HeaderMap>,
-}
-
-struct ScriptBodyInput {
-    body: Body,
-    length: Option<u64>,
-    pre: Option<PreBuffered>,
 }
 
 fn non_empty(data: &Bytes) -> Option<Bytes> {
@@ -34,16 +31,10 @@ fn non_empty(data: &Bytes) -> Option<Bytes> {
 
 fn script_answer(answer: ScriptResponse) -> Answer {
     let status = StatusCode::from_u16(answer.status).unwrap_or(StatusCode::OK);
-    let mut headers = script_header(&answer.header);
-    let body = answer.body.unwrap_or_default();
-    headers.insert(
-        http::header::CONTENT_LENGTH,
-        http::HeaderValue::from(body.len()),
-    );
     Answer {
         status,
-        headers,
-        body,
+        headers: script_header(from_list(&answer.header)),
+        body: answer.body.unwrap_or_default(),
     }
 }
 
@@ -57,20 +48,16 @@ impl Session {
     async fn run_script(
         self: &Arc<Self>,
         script: &Script,
-        address: &str,
+        host: &str,
         invocation: ScriptInvocation,
     ) -> Option<ScriptResult> {
         let dial = Arc::new(SessionDial {
             session: self.clone(),
         });
-        match self
-            .core
-            .invoke(&self.core.session_gate, script, invocation, dial)
-            .await
-        {
+        match self.core.invoke(script, invocation, dial).await {
             Ok(result) => Some(result),
             Err(err) => {
-                tracing::warn!("[MITM] script {} on {address}: {err}", script.name);
+                tracing::warn!("[MITM] script {} on {host}: {err}", script.name);
                 None
             }
         }
@@ -93,44 +80,35 @@ impl Session {
         out: &mut OutRequest,
         target: &mut Target,
         script: &Arc<Script>,
-        pre: Option<PreBuffered>,
     ) {
         if target.http1 || self.scripts_paused() {
             return;
         }
-        let address = out.url.raw.clone();
+        let host = out.url.host.clone();
+        let wants_body = script.requires_body && !out.streamed;
+        let read = if wants_body {
+            self.buffer_for_script(script, &host, &mut out.headers, &mut out.body)
+                .await
+        } else {
+            None
+        };
+        finalize_outbound_headers(&mut out.headers, &out.body);
         let mut request = ScriptRequest {
             id: target.request_id(),
-            url: address.clone(),
+            url: out.url.raw.clone(),
             method: out.method.to_string(),
             header: with_host(&out.headers, &out.host_header()),
             body: None,
         };
         let mut buffered = None;
-        if script.requires_body && out.has_body {
-            let body = std::mem::replace(&mut out.body, empty());
-            let (body, length, data) = self
-                .buffer_for_script(
-                    target,
-                    script,
-                    &address,
-                    &mut out.headers,
-                    ScriptBodyInput {
-                        body,
-                        length: out.length,
-                        pre,
-                    },
-                )
-                .await;
-            out.set_body(body, length);
-            let Some(read) = data else { return };
-            request.header = with_host(&out.headers, &out.host_header());
+        if wants_body {
+            let Some(read) = read else { return };
             request.body = non_empty(&read.data);
             buffered = Some(read.trailers);
         }
         let mut invocation = self.base_invocation(target);
         invocation.request = Some(request);
-        let Some(result) = self.run_script(script, &address, invocation).await else {
+        let Some(result) = self.run_script(script, &host, invocation).await else {
             return;
         };
         target.cap.note(
@@ -142,103 +120,47 @@ impl Session {
         if result.abort {
             target.abort = true;
             self.answered(target, AnsweredBy::Script, RULE_SCRIPT, &script.name);
-            tracing::info!("[MITM] script {} aborted {address}", script.name);
+            tracing::info!("[MITM] script {} aborted a request to {host}", script.name);
             return;
         }
         if let Some(response) = result.response {
             target.answer = Some(script_answer(response));
             self.answered(target, AnsweredBy::Script, RULE_SCRIPT, &script.name);
-            tracing::info!("[MITM] script {} answered {address}", script.name);
+            tracing::info!("[MITM] script {} answered a request to {host}", script.name);
             return;
         }
-        let mut changed = false;
-        if !result.url.is_empty() {
-            match TargetUrl::parse_http(&result.url) {
-                Some(rewritten) => {
-                    out.url = rewritten;
-                    changed = true;
-                }
-                None => tracing::warn!(
-                    "[MITM] script {} gave {:?} for {address}, which is not an http or https URL",
-                    script.name,
-                    result.url
-                ),
-            }
-        }
-        if let Some(list) = &result.header {
-            let mut header = script_header(list);
-            let script_host = header
-                .remove(HOST)
-                .and_then(|value| value.to_str().ok().map(str::to_string))
-                .filter(|host| !host.is_empty());
-            if script_host.is_some() {
-                out.host = script_host;
-            }
-            out.headers = header;
-            changed = true;
-            if let Some(length) = out.length {
-                set_length(&mut out.headers, Some(length));
-            }
-        }
-        if let Some(trailers) = buffered
-            && let Some(data) = result.body
-        {
-            let length = data.len() as u64;
-            out.set_body(full_with(data, trailers), Some(length));
-            changed = true;
-        }
-        if changed {
-            tracing::info!(
-                "[MITM] script {} rewrote the request of {address}",
-                script.name
-            );
-        }
+        apply_request_script_result(out, target, script, &host, buffered, result);
     }
 
     pub(crate) async fn run_response_script(
         self: &Arc<Self>,
         head: &mut http::response::Parts,
-        body: &mut Body,
+        body: &mut ExchangeBody,
         sent: &Sent,
         target: &mut Target,
         script: &Arc<Script>,
-        pre: Option<PreBuffered>,
     ) -> Result<(), ReplyError> {
         if self.scripts_paused() {
             return Ok(());
         }
-        let address = sent.url.raw.clone();
+        let host = &sent.url.host;
+        let data_seen = if script.requires_body {
+            let read = self.buffer_for_script(script, host, &mut head.headers, body);
+            let Some(read) = read.await else {
+                return Ok(());
+            };
+            Some(read)
+        } else {
+            None
+        };
+        finalize_outbound_headers(&mut head.headers, body);
         let request = ScriptRequest {
             id: target.request_id(),
-            url: address.clone(),
+            url: sent.url.raw.clone(),
             method: sent.method.to_string(),
             header: with_host(&sent.headers, &sent.host),
             body: None,
         };
-        let length = hyper::body::Body::size_hint(body).exact();
-        let mut data_seen = None;
-        if script.requires_body && has_response_body(&sent.method, head.status) {
-            let source = std::mem::replace(body, empty());
-            let (replaced, length, data) = self
-                .buffer_for_script(
-                    target,
-                    script,
-                    &address,
-                    &mut head.headers,
-                    ScriptBodyInput {
-                        body: source,
-                        length,
-                        pre,
-                    },
-                )
-                .await;
-            *body = replaced;
-            set_length(&mut head.headers, length);
-            if data.is_none() {
-                return Ok(());
-            }
-            data_seen = data;
-        }
         let response = ScriptResponse {
             status: head.status.as_u16(),
             header: to_list(&head.headers),
@@ -250,7 +172,7 @@ impl Session {
         let mut invocation = self.base_invocation(target);
         invocation.request = Some(request);
         invocation.response = Some(response);
-        let Some(result) = self.run_script(script, &address, invocation).await else {
+        let Some(result) = self.run_script(script, host, invocation).await else {
             return Ok(());
         };
         target.cap.note(
@@ -259,121 +181,275 @@ impl Session {
             &script.name,
             script.module.as_deref(),
         );
-        if result.abort {
-            tracing::info!(
-                "[MITM] script {} aborted the response of {address}",
-                script.name
-            );
-            return Err(ReplyError::Abort);
-        }
-        let mut changed = false;
-        if result.status != 0 {
-            match StatusCode::from_u16(result.status).ok() {
-                Some(status) => {
-                    head.status = status;
-                    changed = true;
-                }
-                None => tracing::warn!(
-                    "[MITM] script {} gave status {} for {address}",
-                    script.name,
-                    result.status
-                ),
-            }
-        }
-        if let Some(list) = &result.header {
-            head.headers = script_header(list);
-            changed = true;
-            if let Some(length) = hyper::body::Body::size_hint(body).exact() {
-                set_length(&mut head.headers, Some(length));
-            }
-        }
-        if let Some(read) = data_seen
-            && (result.body.is_some() || result.trailers.is_some())
-        {
-            let data = result.body.map(Bytes::from).unwrap_or(read.data);
-            let trailers = match &result.trailers {
-                Some(list) => Some(from_list(list)).filter(|map| !map.is_empty()),
-                None => read.trailers,
-            };
-            let length = data.len() as u64;
-            *body = full_with(data, trailers);
-            set_length(&mut head.headers, Some(length));
-            changed = true;
-        }
-        if changed {
-            tracing::info!(
-                "[MITM] script {} rewrote the response of {address}",
-                script.name
-            );
-        }
-        Ok(())
+        apply_response_script_result(head, body, &target.method, host, script, data_seen, result)
     }
 
-    /// Reads the body for a script that requires it, or leaves it to stream on
-    /// and the script unrun when the body is too large, cannot be decoded or is
-    /// not text for a script that takes text.
+    /// Reads the body for a script that requires it, or leaves it to go on and the script
+    /// unrun when the body is too large, cannot be decoded or is not text for a script that
+    /// takes text.
     async fn buffer_for_script(
         &self,
-        target: &mut Target,
         script: &Script,
-        address: &str,
+        host: &str,
         headers: &mut HeaderMap,
-        input: ScriptBodyInput,
-    ) -> (Body, Option<u64>, Option<ScriptBody>) {
-        let ScriptBodyInput { body, length, pre } = input;
+        body: &mut ExchangeBody,
+    ) -> Option<ScriptBody> {
+        match body.state {
+            // A failed rewrite's replay goes on as it came, however little it holds.
+            BodyState::Sealed(_) => return None,
+            _ if body.is_empty() => return Some(ScriptBody::default()),
+            _ => {}
+        }
         if is_grpc(headers) && !script.binary_body {
-            return (body, length, None);
+            return None;
         }
         let limit = script.body_limit(&self.core.config.limits);
-        let buffered = match pre {
-            Some(pre) => {
-                let cap = u64::try_from(limit).unwrap_or(0);
-                let size = pre.data.len() as u64;
-                if size > cap {
-                    Buffered::Rest { body, length }
-                } else {
-                    let extra = size.saturating_sub(pre.reserved);
-                    if extra > 0
-                        && self
-                            .reserve_extra_body(target, address, extra)
-                            .await
-                            .is_none()
-                    {
-                        return (body, length, None);
-                    }
-                    Buffered::Whole(pre.data, pre.trailers)
-                }
-            }
-            None => {
-                if self
-                    .reserve_body(target, address, headers, length, limit)
-                    .await
-                    .is_none()
-                {
-                    return (body, length, None);
-                }
-                match buffer_body(headers, body, length, limit).await {
-                    Ok(buffered) => buffered,
-                    Err(err) => return (failing(err), None, None),
-                }
-            }
+        let cap = u64::try_from(limit).unwrap_or(0);
+        let skip = || {
+            tracing::info!(
+                "[MITM] script {} skips {host}, whose body is too large or in an unknown encoding",
+                script.name
+            );
         };
-        match buffered {
-            Buffered::Rest { body, length } => {
-                tracing::info!(
-                    "[MITM] script {} skips {address}, whose body is too large or in an unknown encoding",
-                    script.name
-                );
-                (body, length, None)
+        if let BodyState::Open(source) = &mut body.state {
+            let length = source.length;
+            let Some(coding) = Coding::for_body(headers, length, cap) else {
+                skip();
+                return None;
+            };
+            if !self
+                .top_up_body_lease(&mut source.lease, host, coding, length, limit)
+                .await
+            {
+                return None;
             }
-            Buffered::Whole(data, trailers) => {
-                let size = data.len() as u64;
-                let body = full_with(data.clone(), trailers.clone());
-                if !script.binary_body && std::str::from_utf8(&data).is_err() {
-                    return (body, Some(size), None);
-                }
-                (body, Some(size), Some(ScriptBody { data, trailers }))
+            if let Err(err) = body.read_whole(coding, limit).await {
+                body.set_stream(failing(err), None);
+                return None;
+            }
+        }
+        match body.take_state() {
+            BodyState::Whole {
+                content,
+                trailers,
+                lease,
+                ..
+            } if content.bytes().len() as u64 <= cap => {
+                *body.lease_mut() = lease;
+                let data = content.into_plain(headers);
+                finish_script_body(script, body, data, trailers)
+            }
+            state => {
+                body.state = state;
+                skip();
+                None
             }
         }
     }
 }
+
+/// Makes the decoded bytes the body that goes on, whether or not the script can take them.
+fn finish_script_body(
+    script: &Script,
+    body: &mut ExchangeBody,
+    data: Bytes,
+    trailers: Option<HeaderMap>,
+) -> Option<ScriptBody> {
+    body.replace(data.clone(), trailers.clone());
+    if !script.binary_body && std::str::from_utf8(&data).is_err() {
+        return None;
+    }
+    Some(ScriptBody { data, trailers })
+}
+
+fn apply_request_script_result(
+    out: &mut OutRequest,
+    target: &mut Target,
+    script: &Script,
+    host: &str,
+    buffered: Option<Option<HeaderMap>>,
+    result: crate::script::ScriptResult,
+) {
+    let mut changed = false;
+    if !result.url.is_empty() {
+        match TargetUrl::parse_http(&result.url) {
+            Some(rewritten) => {
+                out.url = rewritten;
+                changed = true;
+            }
+            None => tracing::warn!(
+                "[MITM] script {} gave {host} a URL that is not an http or https URL",
+                script.name
+            ),
+        }
+    }
+    let unread = buffered.is_none();
+    if let Some((data, trailers)) = result.body.zip(buffered) {
+        out.headers.remove(http::header::CONTENT_ENCODING);
+        out.body.replace(data, trailers);
+        changed = true;
+    }
+    if let Some(list) = &result.header {
+        let (given, invalid_framing) = parse_header_list(list);
+        let mut header = script_head(given.clone(), unread.then_some(&out.headers));
+        let script_host = header
+            .remove(HOST)
+            .and_then(|value| value.to_str().ok().map(str::to_string))
+            .filter(|host| !host.is_empty());
+        if script_host.is_some() {
+            out.host = script_host;
+        }
+        let length = frame_script_head(&mut header, &out.body);
+        if invalid_framing || ambiguous_framing(&given, &out.headers, length) {
+            target.abort = true;
+            tracing::warn!(
+                "[MITM] script {} framed a request to {host} ambiguously; the request is rejected",
+                script.name
+            );
+            return;
+        }
+        out.headers = header;
+        changed = true;
+    }
+    if changed {
+        tracing::info!("[MITM] script {} rewrote a request to {host}", script.name);
+    }
+}
+
+/// Whether the framing `given` fails to frame a body of `length` in one way. Handed back
+/// whole as the script saw it, it is not framing the script gave.
+fn ambiguous_framing(given: &HeaderMap, seen: &HeaderMap, length: Option<u64>) -> bool {
+    use http::header::{CONTENT_LENGTH, TRANSFER_ENCODING};
+    let mut matches_length = true;
+    for value in given.get_all(CONTENT_LENGTH) {
+        let Some(stated) = value
+            .to_str()
+            .ok()
+            .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|value| value.parse().ok())
+        else {
+            return true;
+        };
+        matches_length &= Some(stated) == length;
+    }
+    let mut framing = [CONTENT_LENGTH, TRANSFER_ENCODING].into_iter();
+    if framing.all(|name| given.get_all(&name).iter().eq(seen.get_all(&name))) {
+        return false;
+    }
+    let mut codings = given.get_all(TRANSFER_ENCODING).iter();
+    match (codings.next(), codings.next()) {
+        (None, _) => !matches_length,
+        (Some(only), None) => {
+            length.is_some()
+                || given.contains_key(CONTENT_LENGTH)
+                || !only.as_bytes().eq_ignore_ascii_case(b"chunked")
+        }
+        _ => true,
+    }
+}
+
+/// The head that takes the place of one with a script's: `unread` is the replaced one over a
+/// body the script did not read, which still says how that body is encoded and how long it is,
+/// as far as it may be passed on.
+fn script_head(mut given: HeaderMap, unread: Option<&HeaderMap>) -> HeaderMap {
+    use http::header::{CONTENT_ENCODING, CONTENT_LENGTH, TRAILER};
+    let mut kept = unread.cloned().unwrap_or_default();
+    remove_hop_by_hop(&mut kept);
+    given.remove(CONTENT_LENGTH);
+    for name in [CONTENT_ENCODING, CONTENT_LENGTH, TRAILER] {
+        if !given.contains_key(&name) {
+            for value in kept.get_all(&name) {
+                given.append(&name, value.clone());
+            }
+        }
+    }
+    remove_hop_by_hop(&mut given);
+    given
+}
+
+/// Frames a script's head for `body` and returns the length it states, `None` when the body
+/// goes out without one.
+fn frame_script_head(header: &mut HeaderMap, body: &ExchangeBody) -> Option<u64> {
+    set_length(header, body.length());
+    finalize_outbound_headers(header, body);
+    body.length()
+        .filter(|_| header.contains_key(http::header::CONTENT_LENGTH))
+}
+
+fn apply_response_script_result(
+    head: &mut http::response::Parts,
+    body: &mut ExchangeBody,
+    asked: &Method,
+    host: &str,
+    script: &Script,
+    data_seen: Option<ScriptBody>,
+    result: crate::script::ScriptResult,
+) -> Result<(), ReplyError> {
+    if result.abort {
+        tracing::info!(
+            "[MITM] script {} aborted a response from {host}",
+            script.name
+        );
+        return Err(ReplyError::Abort);
+    }
+    if result.body.is_some() && !script.requires_body {
+        tracing::warn!(
+            "[MITM] script {} returned a body without requires-body; a response from {host} is aborted",
+            script.name
+        );
+        return Err(ReplyError::Abort);
+    }
+    let mut changed = false;
+    if result.status != 0 {
+        match StatusCode::from_u16(result.status).ok() {
+            Some(status) => {
+                head.status = status;
+                changed = true;
+            }
+            None => tracing::warn!(
+                "[MITM] script {} gave status {} for a response from {host}",
+                script.name,
+                result.status
+            ),
+        }
+    }
+    let carries = has_response_body(asked, head.status);
+    if carries && result.body.is_some() {
+        head.headers.remove(http::header::CONTENT_ENCODING);
+    }
+    if let Some(list) = &result.header {
+        // A body known to be empty was read without taking anything the head describes.
+        let unread = (data_seen.is_none() || body.is_spent()).then_some(&head.headers);
+        head.headers = script_head(from_list(list), unread);
+        changed = true;
+    }
+    if !carries {
+        if result.body.is_some() {
+            // How long what this answer only stands for would be is not known.
+            head.headers.remove(http::header::CONTENT_LENGTH);
+            body.set_stream(empty(), None);
+            changed = true;
+        }
+    } else if let Some(read) = data_seen
+        && (result.body.is_some() || result.trailers.is_some())
+    {
+        let data = result.body.map(Bytes::from).unwrap_or(read.data);
+        let trailers = match &result.trailers {
+            Some(list) => Some(from_list(list)).filter(|map| !map.is_empty()),
+            None => read.trailers,
+        };
+        body.replace(data, trailers);
+        changed = true;
+    }
+    if changed {
+        tracing::info!(
+            "[MITM] script {} rewrote a response from {host}",
+            script.name
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "session_script_tests.rs"]
+mod tests;

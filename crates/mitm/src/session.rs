@@ -4,7 +4,7 @@ use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use concord_common::HttpFacts;
@@ -19,7 +19,9 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls_pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
@@ -28,8 +30,7 @@ use crate::capture::Cap;
 use crate::engine::{ALPN_H2, ALPN_HTTP1, Core, HANDSHAKE_TIMEOUT};
 use crate::script::ScriptDial;
 
-const READ_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
-const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_IDLE_PER_HOST: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,16 +118,19 @@ struct Ready {
 struct Activity {
     inflight: AtomicUsize,
     last: Mutex<Option<Instant>>,
+    done: Notify,
 }
 
 pub(crate) struct ActivityGuard(Arc<Activity>);
 
 impl Drop for ActivityGuard {
     fn drop(&mut self) {
-        self.0.inflight.fetch_sub(1, Ordering::Relaxed);
         {
             let mut last = lock(&self.0.last);
             *last = Some(Instant::now());
+        }
+        if self.0.inflight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.done.notify_one();
         }
     }
 }
@@ -220,14 +224,11 @@ impl Session {
                 .map_err(|failure| failure.error)?;
             self.per_request
                 .store(route.http_pending, Ordering::Relaxed);
-            if route.reject.is_some() && route.http_pending {
+            if route.reject_kind().is_some() && route.http_pending {
                 return Ok(());
             }
             let hop = Hop::of(&route);
-            let upstream = dialer
-                .dial_routed(request, route)
-                .await
-                .map_err(|failure| failure.error)?;
+            let upstream = route.dial(request).await.map_err(|failure| failure.error)?;
             let conn = upstream
                 .conn
                 .clone()
@@ -304,12 +305,7 @@ impl Session {
     ) -> io::Result<tokio_rustls::client::TlsStream<BoxStream>> {
         let config = self.core.client_config(protocols, host, port)?;
         let name = ServerName::try_from(host.to_string()).map_err(io::Error::other)?;
-        tokio::time::timeout(
-            HANDSHAKE_TIMEOUT,
-            TlsConnector::from(config).connect(name, stream),
-        )
-        .await
-        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+        TlsConnector::from(config).connect(name, stream).await
     }
 
     /// Whether a request to `host` and `port` is routed on its own: the session's route
@@ -343,10 +339,7 @@ impl Session {
         let dialed = match route {
             Ok(route) => {
                 let hop = Hop::of(&route);
-                dialer
-                    .dial_routed(request, route)
-                    .await
-                    .map(|upstream| (upstream, hop))
+                route.dial(request).await.map(|upstream| (upstream, hop))
             }
             Err(failure) => Err(failure),
         };
@@ -417,9 +410,10 @@ impl Session {
             } else {
                 &[ALPN_H2, ALPN_HTTP1]
             };
-            let tls = self
-                .tls_connect(stream, &key.host, key.port, protocols)
-                .await?;
+            let handshake = self.tls_connect(stream, &key.host, key.port, protocols);
+            let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake)
+                .await
+                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))?;
             let h2 = tls.get_ref().1.alpn_protocol() == Some(ALPN_H2.as_bytes());
             self.start(tls, h2, upstream, hop).await?
         } else {
@@ -514,7 +508,10 @@ impl Session {
         let this = self.clone();
         let service = service_fn(move |request| {
             let session = this.clone();
-            async move { session.handle(request).await }
+            // Counted as hyper takes the request: an h2 stream task first runs later, and
+            // `idle_watch` must not find the connection idle in between.
+            let guard = session.begin_request();
+            session.handle(request, guard)
         });
         let idle = idle_watch(self.activity.clone());
         let gone = async {
@@ -538,8 +535,9 @@ impl Session {
             drive(conn, |conn| conn.graceful_shutdown(), ends, replaced).await;
         } else {
             let conn = server1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(READ_HEADER_TIMEOUT)
+                // hyper's head timer also runs while a kept-alive connection waits for its next
+                // request; `idle_watch` bounds both, as for h2, since a partial head is no activity.
+                .header_read_timeout(None)
                 .title_case_headers(true)
                 .serve_connection(TokioIo::new(io), service)
                 .with_upgrades();
@@ -601,13 +599,19 @@ fn log_end(result: Result<(), hyper::Error>) {
 }
 
 async fn idle_watch(activity: Arc<Activity>) {
+    let mut started = None;
     loop {
-        let since = lock(&activity.last).unwrap_or_else(Instant::now);
-        let wait = (since + IDLE_TIMEOUT).saturating_duration_since(Instant::now());
-        if wait.is_zero() && activity.inflight.load(Ordering::Relaxed) == 0 {
+        if activity.inflight.load(Ordering::Acquire) > 0 {
+            activity.done.notified().await;
+            continue;
+        }
+        let now = Instant::now();
+        let since = lock(&activity.last).unwrap_or_else(|| *started.get_or_insert(now));
+        let deadline = since + IDLE_TIMEOUT;
+        if now >= deadline {
             return;
         }
-        tokio::time::sleep(wait.max(Duration::from_secs(1))).await;
+        tokio::time::sleep_until(deadline).await;
     }
 }
 
@@ -651,5 +655,55 @@ mod tests {
         drop(guard);
         assert_eq!(activity.inflight.load(Ordering::Relaxed), 0);
         assert!(lock(&activity.last).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_watch_waits_for_long_inflight_requests_then_expires_at_idle_timeout() {
+        let activity = Arc::new(Activity::default());
+        activity.inflight.fetch_add(1, Ordering::AcqRel);
+        let guard = ActivityGuard(activity.clone());
+        let watch = tokio::spawn(idle_watch(activity));
+        tokio::task::yield_now().await;
+
+        tokio::time::advance(IDLE_TIMEOUT * 2).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !watch.is_finished(),
+            "inflight request must keep session alive"
+        );
+
+        drop(guard);
+        tokio::time::advance(IDLE_TIMEOUT - Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !watch.is_finished(),
+            "must wait full IDLE_TIMEOUT after request ends"
+        );
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::timeout(Duration::from_secs(1), watch)
+            .await
+            .expect("expires at IDLE_TIMEOUT")
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_watch_expires_a_session_that_never_received_a_request() {
+        let activity = Arc::new(Activity::default());
+        let watch = tokio::spawn(idle_watch(activity));
+        tokio::task::yield_now().await;
+
+        tokio::time::advance(IDLE_TIMEOUT - Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !watch.is_finished(),
+            "zero-request session must stay alive until IDLE_TIMEOUT"
+        );
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::timeout(Duration::from_secs(1), watch)
+            .await
+            .expect("expires at IDLE_TIMEOUT")
+            .unwrap();
     }
 }

@@ -1,4 +1,5 @@
 mod body;
+mod body_pool;
 mod ca;
 mod capture;
 mod capture_body;
@@ -20,6 +21,7 @@ mod hooks;
 mod hooks_tests;
 mod hostlist;
 mod jq;
+mod leave;
 mod limits;
 mod module_view;
 mod pattern;
@@ -27,6 +29,7 @@ mod pattern;
 mod quickjs;
 #[cfg(test)]
 mod reload_tests;
+mod rewrite;
 #[cfg(test)]
 mod routing_tests;
 mod rules;
@@ -53,16 +56,17 @@ pub use concord_config::mitm::{IssueKind, LineError};
 pub use config::{Config, Issue, LineEntry, RawConfig, Validation};
 pub use cron::{LocalClock, UtcClock};
 pub use engine::MitmEngine;
-pub use facade::{Mitm, MitmEnv};
+pub use facade::{CommitOutcome, Mitm, MitmEnv, PrepareError, PrepareTarget, PreparedMitm};
 pub use limits::{
-    PRESSURE_NO_BODIES, PRESSURE_NO_SCRIPTS, PRESSURE_NONE, PRESSURE_RELAY, RawLimits,
+    LimitError, Limits, PRESSURE_NO_BODIES, PRESSURE_NO_SCRIPTS, PRESSURE_NONE, PRESSURE_RELAY,
+    RawLimits, default_limits, resolve_limits,
 };
 pub use module_view::{IgnoredView, ModuleView, RuleView};
 #[cfg(feature = "script")]
 pub use quickjs::QuickJs;
 pub use script::{
     CompileError, ConsoleSink, EVENT_ENGINE_STARTED, EVENT_NETWORK_CHANGED, EVENT_PROFILE_RELOADED,
-    HeaderList, ScriptBatch, ScriptDial, ScriptError, ScriptHost, ScriptInvocation, ScriptProgram,
+    HeaderList, ScriptDial, ScriptError, ScriptHost, ScriptInvocation, ScriptProgram,
     ScriptRequest, ScriptResponse, ScriptResult, ScriptRuntime,
 };
 pub use task::{ScriptOutput, ScriptRunError};

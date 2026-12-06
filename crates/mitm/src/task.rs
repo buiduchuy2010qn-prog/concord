@@ -266,7 +266,7 @@ async fn schedule(core: Arc<Core>, tasks: Arc<Tasks>, crons: Vec<usize>, stop: C
         }
         tokio::select! {
             () = stop.cancelled() => return,
-            () = tokio::time::sleep(wait.max(Duration::from_millis(100))) => {}
+            () = tokio::time::sleep(wait) => {}
         }
     }
 }
@@ -293,7 +293,7 @@ async fn run_task(
     };
     tracing::info!("[MITM] running script {}", script.name);
     let dial = Arc::new(TaskDial { core: core.clone() });
-    let result = core.invoke(&core.task_gate, script, invocation, dial).await;
+    let result = core.invoke(script, invocation, dial).await;
     if let Err(err) = &result {
         tracing::warn!("[MITM] script {}: {err}", script.name);
     }

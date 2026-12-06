@@ -77,11 +77,18 @@ fn corpus_rules(resources: &Path) -> Rules {
     let section = compose(&MitmDef::default(), &modules, |url| Some(stored_name(url)));
     let composing = started.elapsed();
     let env = ParseEnv {
-        resources: resources.to_path_buf(),
+        resources: crate::rules::ResourceDir::from_dir(resources),
         scripts: Arc::new(ScriptHost::default()),
     };
     let started = Instant::now();
-    let (config, _) = Config::compile(section, &env, false);
+    let config = crate::config::PreparedCandidate::prepare(
+        section,
+        crate::limits::LimitsProfile::current(),
+        &env,
+        &std::collections::HashMap::new(),
+    )
+    .compiled
+    .config;
     println!(
         "MM-READY {} modules read in {:.1} ms, composed in {:.1} ms, compiled and indexed in {:.1} ms",
         modules.len(),

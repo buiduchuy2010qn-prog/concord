@@ -1,6 +1,6 @@
 use serde_json::json;
 
-use crate::config::{Config, ParseEnv, RawConfig, check};
+use crate::config::{ParseEnv, RawConfig, check};
 use crate::script::ScriptResult;
 use crate::script::testkit::{host_with, sync_program};
 
@@ -10,9 +10,10 @@ fn lines(items: &[&str]) -> Vec<String> {
 
 fn env() -> (tempfile::TempDir, ParseEnv) {
     let home = tempfile::tempdir().unwrap();
-    let resources = home.path().join("resources");
+    let resources_dir = home.path().join("resources");
     let program = || sync_program(|_| Ok(ScriptResult::default()));
-    let scripts = host_with(&resources, vec![("a", program()), ("b", program())]);
+    let scripts = host_with(&resources_dir, vec![("a", program()), ("b", program())]);
+    let resources = crate::rules::ResourceDir::from_dir(resources_dir);
     (home, ParseEnv { resources, scripts })
 }
 
@@ -165,7 +166,13 @@ fn a_script_view_names_it_as_the_tasks_do() {
         .map(|entry| serde_json::to_value(&entry.view).unwrap()["name"].to_string())
         .map(|name| name.trim_matches('"').to_string())
         .collect();
-    let (config, errors) = Config::parse(raw, &env);
+    let candidate = crate::config::PreparedCandidate::prepare(
+        concord_config::MitmDef::read(&raw),
+        crate::limits::LimitsProfile::current(),
+        &env,
+        &std::collections::HashMap::new(),
+    );
+    let errors = candidate.compiled.applied.errors(true);
     assert!(errors.is_empty(), "{errors:?}");
-    assert_eq!(names, config.script_names());
+    assert_eq!(names, candidate.compiled.config.script_names());
 }

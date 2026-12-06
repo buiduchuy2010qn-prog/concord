@@ -8,10 +8,7 @@ use concord_common::intercept::{ConnTag, RuleLabel};
 use concord_common::sync::lock;
 use time::OffsetDateTime;
 
-use crate::limits::{
-    DEFAULT_CAPTURE_BYTES, DEFAULT_CAPTURE_ENTRIES, DEFAULT_MAX_BODY_SIZE, PRESSURE_NO_BODIES,
-    Pressure,
-};
+use crate::limits::{Limits, LimitsProfile, PRESSURE_NO_BODIES, Pressure};
 use crate::script::HeaderList;
 
 mod query;
@@ -76,7 +73,13 @@ pub struct CaptureStore {
 }
 
 impl CaptureStore {
+    #[cfg(test)]
     pub fn new(pressure: Arc<Pressure>) -> Arc<CaptureStore> {
+        Self::new_for(pressure, LimitsProfile::current())
+    }
+
+    pub fn new_for(pressure: Arc<Pressure>, profile: LimitsProfile) -> Arc<CaptureStore> {
+        let defaults = Limits::defaults_for(profile);
         Arc::new(CaptureStore {
             on: AtomicBool::new(false),
             inner: Mutex::new(StoreInner {
@@ -87,9 +90,9 @@ impl CaptureStore {
                 by_id: HashMap::new(),
                 by_connection: HashMap::new(),
                 bytes: 0,
-                max_entries: DEFAULT_CAPTURE_ENTRIES as usize,
-                max_bytes: DEFAULT_CAPTURE_BYTES,
-                max_body: DEFAULT_MAX_BODY_SIZE,
+                max_entries: defaults.capture_entries,
+                max_bytes: defaults.capture_bytes,
+                max_body: defaults.max_body_size,
             }),
             pressure,
         })
@@ -461,7 +464,9 @@ impl Capture {
             if take > 0 {
                 let held = body.data.capacity() as i64;
                 if body.data.capacity() == 0 && body.length > take {
-                    body.data = Vec::with_capacity(body.length.min(self.body_limit) as usize);
+                    let declared = usize::try_from(body.length.min(self.body_limit)).unwrap_or(0);
+                    // A length no `Vec` can take, as 2 GiB on a 32-bit target, grows instead.
+                    let _ = body.data.try_reserve_exact(declared);
                 }
                 body.data
                     .extend_from_slice(data.get(..take as usize).unwrap_or(data));
@@ -529,10 +534,9 @@ impl Cap {
         }
     }
 
-    pub fn sent(&self, url: &str, header: impl FnOnce() -> HeaderList) {
+    pub fn retargeted(&self, url: &str) {
         if let Some(c) = &self.capture {
             let url = url.to_string();
-            let header = header();
             c.update(|e| {
                 if url != e.summary.url && e.original_url.is_empty() {
                     e.original_url = e.summary.url.clone();
@@ -540,8 +544,14 @@ impl Cap {
                 let (host, path) = split_url(&url);
                 (e.summary.host, e.summary.path) = (host.to_string(), path.to_string());
                 e.summary.url = url;
-                e.request_header = header;
             });
+        }
+    }
+
+    pub fn sent(&self, header: impl FnOnce() -> HeaderList) {
+        if let Some(c) = &self.capture {
+            let header = header();
+            c.update(|e| e.request_header = header);
         }
     }
 
@@ -676,12 +686,10 @@ impl CaptureStore {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     fn store() -> (Arc<Pressure>, Arc<CaptureStore>) {
-        let pressure = Arc::new(Pressure::with_hold(Duration::from_secs(60)));
+        let pressure = Arc::new(Pressure::default());
         let store = CaptureStore::new(pressure.clone());
         store.set_capture(true);
         (pressure, store)
@@ -717,10 +725,10 @@ mod tests {
     }
 
     #[test]
-    fn a_sent_request_keeps_the_original_url() {
+    fn a_retargeted_request_keeps_the_original_url() {
         let (_, store) = store();
         let cap = begin(&store, "https://a.test/old");
-        cap.sent("https://a.test/new", HeaderList::new);
+        cap.retargeted("https://a.test/new");
         let exchange = store.find(cap.id().unwrap()).unwrap();
         assert_eq!(exchange.summary.url, "https://a.test/new");
         assert_eq!(exchange.original_url, "https://a.test/old");
@@ -728,8 +736,9 @@ mod tests {
 
     #[test]
     fn the_oldest_goes_first_past_the_entry_limit() {
+        let defaults = Limits::defaults_for(LimitsProfile::Desktop);
         let (_, store) = store();
-        store.limit(2, DEFAULT_CAPTURE_BYTES, DEFAULT_MAX_BODY_SIZE);
+        store.limit(2, defaults.capture_bytes, defaults.max_body_size);
         let caps: Vec<Cap> = (0..3)
             .map(|i| begin(&store, &format!("https://a.test/{i}")))
             .collect();
@@ -749,8 +758,9 @@ mod tests {
 
     #[test]
     fn bodies_are_kept_up_to_the_limit_and_never_resume() {
+        let defaults = Limits::defaults_for(LimitsProfile::Desktop);
         let (_, store) = store();
-        store.limit(10, DEFAULT_CAPTURE_BYTES, 8);
+        store.limit(10, defaults.capture_bytes, 8);
         let cap = begin(&store, "https://a.test/");
         cap.keep_response(b"12345");
         cap.keep_response(b"6789ab");
@@ -782,6 +792,17 @@ mod tests {
     }
 
     #[test]
+    fn a_declared_length_no_buffer_can_take_grows_by_what_is_kept() {
+        let (_, store) = store();
+        store.limit(2, i64::MAX, i64::MAX);
+        let cap = begin(&store, "https://a.test/");
+        cap.set_request_length(i64::MAX);
+        cap.keep_request(&[7u8; 100]);
+        let kept = store.find_body(cap.id().unwrap(), false).unwrap();
+        assert_eq!(kept.data.len(), 100);
+    }
+
+    #[test]
     fn the_memory_a_body_holds_is_counted() {
         let (_, store) = store();
         let cap = begin(&store, "https://a.test/");
@@ -797,8 +818,9 @@ mod tests {
 
     #[test]
     fn the_byte_limit_drops_the_oldest() {
+        let defaults = Limits::defaults_for(LimitsProfile::Desktop);
         let (_, store) = store();
-        store.limit(100, 3 * EXCHANGE_OVERHEAD, DEFAULT_MAX_BODY_SIZE);
+        store.limit(100, 3 * EXCHANGE_OVERHEAD, defaults.max_body_size);
         let first = begin(&store, "https://a.test/1");
         for i in 0..4 {
             begin(&store, &format!("https://a.test/{i}"));
@@ -891,7 +913,8 @@ mod tests {
         let first = begin(&evict_store, "https://a.test/first");
         let second = begin(&evict_store, "https://a.test/second");
         let combined = first.held_bytes() + second.held_bytes();
-        evict_store.limit(100, combined + 64, DEFAULT_MAX_BODY_SIZE);
+        let defaults = Limits::defaults_for(LimitsProfile::Desktop);
+        evict_store.limit(100, combined + 64, defaults.max_body_size);
         assert!(evict_store.find(first.id().unwrap()).is_some());
         second.note(
             "header-rewrite",

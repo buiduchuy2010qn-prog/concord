@@ -337,10 +337,13 @@ fn non_http_scripts_are_excluded_from_http_indexes_and_hooks_take_first() {
         dir.path(),
         vec![("a", sync_program(|_| Ok(ScriptResult::default())))],
     );
+    let resources = crate::rules::ResourceDir::from_dir(dir.path());
     let make = |line: &str| -> std::sync::Arc<Script> {
         let def = concord_config::mitm::parse_script(line).unwrap();
+        let prepared =
+            crate::rules::PreparedResources::read_whole(&resources, "script-path", &def.path);
         std::sync::Arc::new(
-            compile_script(&def, dir.path(), &host, &mut Vec::new(), &mut None).unwrap(),
+            compile_script(&def, &host, &mut Vec::new(), 0, &prepared, &mut Vec::new()).unwrap(),
         )
     };
     let mut rules = Rules::default();

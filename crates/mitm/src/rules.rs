@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+#[cfg(test)]
 use std::path::Path;
 use std::sync::Arc;
 
@@ -26,13 +26,10 @@ mod index;
 mod resource;
 mod views;
 
-pub use resource::LocalBody;
-use resource::local_file;
-pub(crate) use resource::{
-    FileKind, FileRecord, FileRef, ResourceSeen, read_resource, read_resource_seen,
-};
 #[cfg(test)]
-pub(crate) use resource::{local_file_seen, resource_digest};
+pub(crate) use resource::read_resource;
+pub(crate) use resource::{FileKind, FileRecord, FileRef, PreparedResources};
+pub use resource::{LocalBody, ResourceDir};
 
 /// The piece a map-local file is answered in. A file no larger than one piece stays in memory:
 /// answering it from disk would take its whole size per answer anyway.
@@ -236,7 +233,7 @@ impl HeaderRewrite {
 
 pub(crate) fn compile_body_rewrite(
     def: &BodyRewriteDef,
-    resources: &Path,
+    prepared: &PreparedResources,
     files: &mut Vec<FileRecord>,
 ) -> Result<BodyRewrite, LineError> {
     let action = match &def.action {
@@ -253,27 +250,11 @@ pub(crate) fn compile_body_rewrite(
         ),
         BodyActionDef::Jq(expression) => BodyAction::Jq(Jq::compile(expression)?),
         BodyActionDef::JqFile(name) => {
-            let file = FileRef::new("jq file", name, FileKind::Whole);
-            let code = match read_resource_seen(resources, "jq file", name) {
-                Ok((bytes, digest)) => {
-                    files.push(FileRecord {
-                        file,
-                        seen: Ok(digest),
-                    });
-                    bytes
-                }
-                Err(err) => {
-                    files.push(FileRecord {
-                        file,
-                        seen: Err(err.clone()),
-                    });
-                    return Err(err);
-                }
-            };
-            let code = String::from_utf8(code).map_err(|_| {
+            let (code, _) = prepared.consult_whole("jq file", name, files)?;
+            let code = std::str::from_utf8(&code).map_err(|_| {
                 LineError::resource(format!("jq file {} is not UTF-8", quote(name)))
             })?;
-            BodyAction::Jq(Jq::compile(&code)?)
+            BodyAction::Jq(Jq::compile(code)?)
         }
     };
     Ok(BodyRewrite {
@@ -285,30 +266,63 @@ pub(crate) fn compile_body_rewrite(
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RuleRewrite {
+    Unchanged,
+    Rewritten(String),
+    Overflow,
+}
+
 impl BodyRewrite {
-    pub(crate) fn apply<'a>(&self, body: Cow<'a, str>) -> Cow<'a, str> {
+    pub(crate) fn uses_jq(&self) -> bool {
+        matches!(self.action, BodyAction::Jq(_))
+    }
+
+    pub(crate) fn apply(
+        &self,
+        body: &str,
+        max_bytes: usize,
+        charge: crate::body::Charge<'_>,
+    ) -> RuleRewrite {
         match &self.action {
             BodyAction::Replace(replacements) => {
-                replacements.iter().fold(body, |body, replacement| {
-                    match replacement
-                        .pattern
-                        .replace_if_matched(&body, &replacement.with, true)
-                    {
-                        Some(Some(replaced)) => Cow::Owned(replaced),
-                        Some(None) | None => body,
+                let mut current: Option<String> = None;
+                for replacement in replacements {
+                    let input = current.as_deref().unwrap_or(body);
+                    let step = crate::body::Charge {
+                        held: charge.held + current.as_ref().map_or(0, String::capacity),
+                        lease: charge.lease,
+                    };
+                    match replacement.pattern.replace_if_matched_bounded(
+                        input,
+                        &replacement.with,
+                        max_bytes,
+                        step,
+                    ) {
+                        crate::pattern::ReplaceOutcome::Replaced(replaced) => {
+                            current = Some(replaced);
+                        }
+                        crate::pattern::ReplaceOutcome::Unchanged
+                        | crate::pattern::ReplaceOutcome::Failed => {}
+                        crate::pattern::ReplaceOutcome::Overflow => return RuleRewrite::Overflow,
                     }
-                })
+                }
+                match current {
+                    Some(out) => RuleRewrite::Rewritten(out),
+                    None => RuleRewrite::Unchanged,
+                }
             }
-            BodyAction::Jq(jq) => match jq.run(&body) {
-                JqOutcome::Rewritten(rewritten) => Cow::Owned(rewritten),
+            BodyAction::Jq(jq) => match jq.run_bounded(body, max_bytes, charge) {
+                JqOutcome::Rewritten(rewritten) => RuleRewrite::Rewritten(rewritten),
+                JqOutcome::Overflow => RuleRewrite::Overflow,
                 JqOutcome::NotJson => {
                     tracing::debug!("[MITM] jq rewrite skipped: the body is not JSON");
-                    body
+                    RuleRewrite::Unchanged
                 }
-                JqOutcome::Empty => body,
+                JqOutcome::Empty => RuleRewrite::Unchanged,
                 JqOutcome::Failed(err) => {
                     tracing::warn!("[MITM] jq rewrite failed: {err}");
-                    body
+                    RuleRewrite::Unchanged
                 }
             },
         }
@@ -319,7 +333,7 @@ impl BodyRewrite {
 /// directory when the line names a file.
 pub(crate) fn compile_map_local(
     def: &MapLocalDef,
-    resources: &Path,
+    prepared: &PreparedResources,
     files: &mut Vec<FileRecord>,
 ) -> Result<(MapLocal, LineView), LineError> {
     let body = match &def.body {
@@ -328,41 +342,10 @@ pub(crate) fn compile_map_local(
         MapLocalBody::Base64(bytes) => LocalBody::Bytes(bytes.clone().into()),
         MapLocalBody::File { base64: false } => {
             let file = FileRef::new("data", &def.data, FileKind::LocalRaw);
-            match local_file(resources, &def.data) {
-                Ok((body, digest)) => {
-                    files.push(FileRecord {
-                        file,
-                        seen: Ok(digest),
-                    });
-                    body
-                }
-                Err(err) => {
-                    files.push(FileRecord {
-                        file,
-                        seen: Err(err.clone()),
-                    });
-                    return Err(err);
-                }
-            }
+            prepared.consult(file, files)?.0
         }
         MapLocalBody::File { base64: true } => {
-            let file = FileRef::new("data", &def.data, FileKind::Whole);
-            let text = match read_resource_seen(resources, "data", &def.data) {
-                Ok((bytes, digest)) => {
-                    files.push(FileRecord {
-                        file,
-                        seen: Ok(digest),
-                    });
-                    bytes
-                }
-                Err(err) => {
-                    files.push(FileRecord {
-                        file,
-                        seen: Err(err.clone()),
-                    });
-                    return Err(err);
-                }
-            };
+            let (text, _) = prepared.consult_whole("data", &def.data, files)?;
             let text = String::from_utf8_lossy(&text);
             LocalBody::Bytes(
                 decode_base64(text.trim())
@@ -403,11 +386,14 @@ pub(crate) fn parse_header_rewrite(line: &str) -> Result<HeaderRewrite, LineErro
 
 #[cfg(test)]
 pub(crate) fn parse_body_rewrite(line: &str) -> Result<BodyRewrite, LineError> {
-    compile_body_rewrite(
-        &concord_config::mitm::parse_body_rewrite(line)?,
-        Path::new(""),
-        &mut Vec::new(),
-    )
+    let def = concord_config::mitm::parse_body_rewrite(line)?;
+    let prepared = match &def.action {
+        BodyActionDef::JqFile(name) => {
+            PreparedResources::read_whole(&ResourceDir::from_dir(""), "jq file", name)
+        }
+        _ => PreparedResources::default(),
+    };
+    compile_body_rewrite(&def, &prepared, &mut Vec::new())
 }
 
 #[cfg(test)]
@@ -416,11 +402,16 @@ pub(crate) fn parse_map_local(
     resources: &Path,
     request: bool,
 ) -> Result<(MapLocal, LineView), LineError> {
-    compile_map_local(
-        &concord_config::mitm::parse_map_local(line, request)?,
-        resources,
-        &mut Vec::new(),
-    )
+    let def = concord_config::mitm::parse_map_local(line, request)?;
+    let dir = ResourceDir::from_dir(resources);
+    let prepared = match &def.body {
+        MapLocalBody::File { base64: false } => PreparedResources::read_local(&dir, &def.data),
+        MapLocalBody::File { base64: true } => {
+            PreparedResources::read_whole(&dir, "data", &def.data)
+        }
+        _ => PreparedResources::default(),
+    };
+    compile_map_local(&def, &prepared, &mut Vec::new())
 }
 
 fn first_local<'r>(
@@ -655,6 +646,7 @@ impl Rules {
 
 #[cfg(test)]
 mod tests {
+    use super::resource::{ResourceSeen, local_file, read_resource_seen};
     use super::*;
 
     fn rewrite(line: &str) -> (UrlAction, String) {
@@ -953,7 +945,18 @@ mod tests {
         )
         .unwrap();
         assert!(jq.conditions.response.is_some() && jq.conditions.request.is_some());
-        assert_eq!(jq.apply(Cow::Borrowed(r#"{"ad":true}"#)), r#"{"ad":false}"#);
+        let mut lease = crate::body_pool::BodyLease::for_test(4096);
+        assert_eq!(
+            jq.apply(
+                r#"{"ad":true}"#,
+                usize::MAX,
+                crate::body::Charge {
+                    held: 0,
+                    lease: &mut lease
+                }
+            ),
+            RuleRewrite::Rewritten(r#"{"ad":false}"#.to_string())
+        );
         for line in [
             r"http-request ^a response-head x a b",
             r"http-response ^a request-head x",
@@ -1014,8 +1017,19 @@ mod tests {
             r#"http-response ^https://a\.test "\"ad\":true" "\"ad\":false" ^line$ replaced"#,
         )
         .unwrap();
-        let got = rule.apply(Cow::Borrowed("{\"ad\":true}\nline\nkeep line"));
-        assert_eq!(got, "{\"ad\":false}\nreplaced\nkeep line");
+        let mut lease = crate::body_pool::BodyLease::for_test(4096);
+        let got = rule.apply(
+            "{\"ad\":true}\nline\nkeep line",
+            usize::MAX,
+            crate::body::Charge {
+                held: 0,
+                lease: &mut lease,
+            },
+        );
+        assert_eq!(
+            got,
+            RuleRewrite::Rewritten("{\"ad\":false}\nreplaced\nkeep line".to_string())
+        );
         for line in [
             "http-response ^a only",
             "http-response-jq ^a '.a ='",
@@ -1068,7 +1082,7 @@ mod tests {
         assert_eq!(small.body.bytes().len(), LOCAL_PIECE);
         let large = local(r#"^https://a\.test/x data="large""#, dir.path()).unwrap();
         assert!(
-            matches!(&large.body, LocalBody::File(path) if *path == dir.path().join("large")),
+            matches!(&large.body, LocalBody::File { path, .. } if *path == dir.path().join("large")),
             "{:?}",
             large.body
         );
@@ -1077,6 +1091,7 @@ mod tests {
     #[test]
     fn a_file_is_hashed_piece_by_piece_and_a_large_map_local_file_not_at_all() {
         let dir = tempfile::tempdir().unwrap();
+        let res = ResourceDir::from_dir(dir.path());
         let content: Vec<u8> = (0..LOCAL_PIECE * 3 + 7)
             .map(|at| (at % 251) as u8)
             .collect();
@@ -1084,18 +1099,18 @@ mod tests {
         std::fs::write(dir.path().join("small"), b"small").unwrap();
         let whole: [u8; 32] = Sha256::digest(&content).into();
         assert_eq!(
-            resource_digest(dir.path(), "file", "large"),
+            read_resource_seen(&res, "file", "large").map(|(_, seen)| seen),
             Ok(ResourceSeen::Content(whole))
         );
         assert_eq!(
-            local_file_seen(dir.path(), "large"),
+            local_file(&res, "large").map(|(_, seen)| seen),
             Ok(ResourceSeen::ReadAtAnswer)
         );
         assert_eq!(
-            local_file_seen(dir.path(), "small"),
+            local_file(&res, "small").map(|(_, seen)| seen),
             Ok(ResourceSeen::Content(Sha256::digest(b"small").into()))
         );
-        assert!(local_file_seen(dir.path(), "gone").is_err());
+        assert!(local_file(&res, "gone").is_err());
     }
 
     #[test]
@@ -1130,21 +1145,14 @@ mod tests {
 
         #[cfg(unix)]
         {
-            std::fs::hard_link(resources.join("a.json"), resources.join("hard.json")).unwrap();
-            let hard = local(
-                r#"^https://a\.test/x data-type=file data="hard.json""#,
-                &resources,
-            )
-            .unwrap();
-            assert_eq!(hard.body.bytes(), br#"{"ok":1}"#);
-
             std::os::unix::fs::symlink(resources.join("sub"), resources.join("dirlink")).unwrap();
-            let via_link = local(
-                r#"^https://a\.test/x data-type=file data="dirlink/b""#,
-                &resources,
-            )
-            .unwrap();
-            assert_eq!(via_link.body.bytes(), b"raw");
+            assert!(
+                local(
+                    r#"^https://a\.test/x data-type=file data="dirlink/b""#,
+                    &resources,
+                )
+                .is_err()
+            );
         }
 
         let secret = home.path().join("secret.txt").display().to_string();
@@ -1196,5 +1204,87 @@ mod tests {
             .map(|v| v.to_str().unwrap())
             .collect();
         assert_eq!(vals, vec!["alpha", "beta", "bar-baz"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn elevated_mitm_resources_refuse_hard_links_and_symlink_parents() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        use concord_platform::HomeDir;
+
+        let home_dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let res_path = home_dir.path().join("mitm/resources");
+        std::fs::create_dir_all(&res_path).unwrap();
+
+        std::fs::write(res_path.join("ok.txt"), b"ok").unwrap();
+        std::fs::write(res_path.join("ok.b64"), b"aGVsbG8=").unwrap();
+        std::fs::write(res_path.join("ok.jq"), b".a = 1").unwrap();
+        std::fs::write(home_dir.path().join("secret.txt"), b"c2VjcmV0").unwrap();
+        std::fs::write(home_dir.path().join("secret.jq"), b".secret").unwrap();
+        std::fs::hard_link(
+            home_dir.path().join("secret.txt"),
+            res_path.join("hard.txt"),
+        )
+        .unwrap();
+        std::fs::hard_link(home_dir.path().join("secret.jq"), res_path.join("hard.jq")).unwrap();
+        std::fs::write(outside.path().join("ext.txt"), b"escaped").unwrap();
+        symlink(outside.path(), res_path.join("linkdir")).unwrap();
+
+        let meta = std::fs::metadata(home_dir.path()).unwrap();
+        let home = Arc::new(HomeDir::with_owner(home_dir.path(), meta.uid(), meta.gid()));
+        let res = ResourceDir::new(home, res_path);
+
+        let raw_ok = concord_config::mitm::parse_map_local(
+            r#"^https://a\.test/x data-type=file data="ok.txt""#,
+            false,
+        )
+        .unwrap();
+        let prep_ok = PreparedResources::read_local(&res, &raw_ok.data);
+        assert!(compile_map_local(&raw_ok, &prep_ok, &mut Vec::new()).is_ok());
+
+        let raw_hard = concord_config::mitm::parse_map_local(
+            r#"^https://a\.test/x data-type=file data="hard.txt""#,
+            false,
+        )
+        .unwrap();
+        let prep_hard = PreparedResources::read_local(&res, &raw_hard.data);
+        assert!(
+            compile_map_local(&raw_hard, &prep_hard, &mut Vec::new()).is_err(),
+            "hard-linked map-local file must be rejected when elevated"
+        );
+
+        let mut b64_hard = raw_hard.clone();
+        b64_hard.body = MapLocalBody::File { base64: true };
+        let prep_b64 = PreparedResources::read_whole(&res, "data", &b64_hard.data);
+        assert!(
+            compile_map_local(&b64_hard, &prep_b64, &mut Vec::new()).is_err(),
+            "hard-linked base64 map-local file must be rejected when elevated"
+        );
+
+        let raw_link_parent = concord_config::mitm::parse_map_local(
+            r#"^https://a\.test/x data-type=file data="linkdir/ext.txt""#,
+            false,
+        )
+        .unwrap();
+        let prep_link = PreparedResources::read_local(&res, &raw_link_parent.data);
+        assert!(compile_map_local(&raw_link_parent, &prep_link, &mut Vec::new()).is_err());
+
+        let mut jq_def =
+            concord_config::mitm::parse_body_rewrite(r"http-response-jq ^https://a\.test/ '.'")
+                .unwrap();
+        jq_def.action = BodyActionDef::JqFile("ok.jq".into());
+        let prep_jq_ok = PreparedResources::read_whole(&res, "jq file", "ok.jq");
+        assert!(compile_body_rewrite(&jq_def, &prep_jq_ok, &mut Vec::new()).is_ok());
+        jq_def.action = BodyActionDef::JqFile("hard.jq".into());
+        let prep_jq_hard = PreparedResources::read_whole(&res, "jq file", "hard.jq");
+        assert!(
+            compile_body_rewrite(&jq_def, &prep_jq_hard, &mut Vec::new()).is_err(),
+            "hard-linked jq file must be rejected when elevated"
+        );
+
+        assert!(read_resource(&res, "script-path", "hard.txt").is_err());
+        assert!(read_resource(&res, "script-path", "linkdir/ext.txt").is_err());
     }
 }

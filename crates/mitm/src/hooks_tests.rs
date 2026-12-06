@@ -17,7 +17,7 @@ async fn scripts(
     for (name, source) in files {
         std::fs::write(rig.resources().join(name), source).unwrap();
     }
-    let errors = rig.config(json!({"enable": true, "script": lines}));
+    let errors = rig.config(json!({"enable": true, "script": lines})).await;
     assert!(errors.is_empty(), "{errors:?}");
     let hooks = rig.mitm.script_hooks();
     (server, rig, hooks)
@@ -82,7 +82,8 @@ async fn a_dns_script_answers_or_leaves_the_domain_to_the_resolver() {
                'one.test': {address: '203.0.113.1', ttl: 60},\
                'many.test': {addresses: ['203.0.113.2', '2001:db8::2']},\
                'server.test': {server: '192.0.2.53'},\
-               'bad.test': {address: 'nowhere'},\
+               'bad.test': {address: 'k8mark'},\
+               'bads.test': {server: 'k8mark'},\
              };\
              $done(answers[$domain] || {})",
         )],
@@ -90,6 +91,7 @@ async fn a_dns_script_answers_or_leaves_the_domain_to_the_resolver() {
     )
     .await;
     let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+    let said = crate::testing::Diagnostics::installed();
     assert_eq!(
         hooks.dns("dns", "one.test").await,
         DnsScriptAnswer::Addresses {
@@ -110,11 +112,18 @@ async fn a_dns_script_answers_or_leaves_the_domain_to_the_resolver() {
     );
     assert_eq!(hooks.dns("dns", "bad.test").await, DnsScriptAnswer::Resolve);
     assert_eq!(
+        hooks.dns("dns", "bads.test").await,
+        DnsScriptAnswer::Resolve
+    );
+    let said = said.text();
+    assert!(said.contains("dns script dns for bads.test"), "{said}");
+    assert!(!said.contains("k8mark"), "{said}");
+    assert_eq!(
         hooks.dns("dns", "other.test").await,
         DnsScriptAnswer::Resolve
     );
 
-    rig.config(json!({"enable": false}));
+    rig.config(json!({"enable": false})).await;
     assert_eq!(hooks.dns("dns", "one.test").await, DnsScriptAnswer::Resolve);
 }
 
@@ -125,12 +134,14 @@ async fn the_generation_changes_with_the_scripts_in_force_and_only_then() {
     let first = hooks.generation();
     assert!(
         rig.config(json!({"enable": true, "script": lines}))
+            .await
             .is_empty()
     );
     assert_eq!(hooks.generation(), first);
     let other = ["pick = type=dns,script-path=pick.js,timeout=3"];
     assert!(
         rig.config(json!({"enable": true, "script": other}))
+            .await
             .is_empty()
     );
     assert_ne!(hooks.generation(), first);
