@@ -18,7 +18,7 @@ use crate::cc::{Congestion, Controller, Rtt};
 use crate::seq::Seq;
 use crate::stream::SharedState;
 use crate::wire::{
-    FLAG_ACK, FLAG_RST, FLAG_SYN, IPV4_HEADER, IPV6_HEADER, L4Checksum, MAX_SACK_BLOCKS,
+    FLAG_ACK, FLAG_FIN, FLAG_RST, FLAG_SYN, IPV4_HEADER, IPV6_HEADER, L4Checksum, MAX_SACK_BLOCKS,
     TCP_HEADER, TcpOptions, TcpSegment,
 };
 use rate::{Delivery, Stamp};
@@ -33,10 +33,20 @@ pub trait Egress {
         L4Checksum::Full
     }
 
+    /// Checksum mode for GSO frames passed to `send_segmented`; defaults to `checksum()`.
+    fn gso_checksum(&self) -> L4Checksum {
+        self.checksum()
+    }
+
     /// The most payload one frame may carry when the device cuts frames into segments; 0
     /// when it does not.
     fn segment_limit(&self) -> usize {
         0
+    }
+
+    /// The most segments one segmented frame may split into; `usize::MAX` when unlimited.
+    fn max_segments(&self) -> usize {
+        usize::MAX
     }
 
     /// Like `send`, for a frame the device cuts into segments of `segment` payload bytes.
@@ -53,6 +63,13 @@ pub trait Egress {
     fn send_in_place(&mut self, _segment: u16, _head: &[u8], _payload: &[IoSlice<'_>]) -> bool {
         false
     }
+}
+
+/// Whether the rest of a segment is processed after its acknowledgment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AckOutcome {
+    Continue,
+    DropSegment,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,23 +147,23 @@ impl Default for TcpConfig {
         TcpConfig {
             mtu: 1500,
             congestion: Congestion::Cubic,
-            recv_buffer: 128 * 1024,
-            recv_buffer_max: 4 << 20,
-            send_buffer_max: 4 << 20,
+            recv_buffer: RECV_BUFFER,
+            recv_buffer_max: RECV_BUFFER_MAX,
+            send_buffer_max: SEND_BUFFER_MAX,
         }
     }
 }
 
-const KEEP_ALIVE: u64 = 120_000_000;
-const TIME_WAIT: u64 = 2_000_000;
+const RECV_BUFFER: usize = 64 * 1024;
+pub(crate) const RECV_BUFFER_MAX: usize = 4 << 20;
+const SEND_BUFFER_MAX: usize = 2 << 20;
+const KEEPALIVE_IDLE: u64 = 7_440_000_000;
+const KEEPALIVE_INTERVAL: u64 = 75_000_000;
+const KEEPALIVE_PROBES: u32 = 9;
+const TIME_WAIT: u64 = 5_000_000;
 const ORPHAN_TIMEOUT: u64 = 60_000_000;
-
-/// What `input` did that the engine has to act on.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Event {
-    pub established: bool,
-    pub closed: bool,
-}
+const DEFAULT_MSS: u32 = 536;
+const MIN_MSS: u32 = 48;
 
 /// Wakers collected while the shared state is locked, woken after it is released.
 #[derive(Default)]
@@ -190,6 +207,7 @@ pub(crate) struct Tcb {
     fin_seq: Option<Seq>,
 
     rcv_nxt: Seq,
+    rcv_published: Seq,
     rcv_adv: Seq,
     rcv_cap: u32,
     ooo: Reassembly,
@@ -237,6 +255,7 @@ pub(crate) struct Tcb {
     persist_at: Option<u64>,
     close_at: Option<u64>,
     keepalive_at: Option<u64>,
+    keepalive_probes: u32,
     last_recv: u64,
     backoff: u32,
     retries: u32,
@@ -250,7 +269,7 @@ fn mss_for(mtu: usize, remote: SocketAddr) -> u32 {
     } else {
         IPV6_HEADER
     };
-    mtu.saturating_sub(ip + TCP_HEADER).max(536) as u32
+    (mtu.saturating_sub(ip + TCP_HEADER) as u32).max(MIN_MSS)
 }
 
 fn window_shift(max: usize) -> u8 {
@@ -259,6 +278,33 @@ fn window_shift(max: usize) -> u8 {
         shift += 1;
     }
     shift
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RecvPayload<'a> {
+    pub pre_delivered: usize,
+    pub tail: &'a [u8],
+}
+
+impl<'a> RecvPayload<'a> {
+    pub const fn raw(data: &'a [u8]) -> Self {
+        Self {
+            pre_delivered: 0,
+            tail: data,
+        }
+    }
+
+    pub const fn total_len(&self) -> usize {
+        self.pre_delivered + self.tail.len()
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.pre_delivered == 0 && self.tail.is_empty()
+    }
+
+    pub fn seq_len(&self, seg: &TcpSegment<'_>) -> u32 {
+        seg.seq_len() + self.pre_delivered as u32
+    }
 }
 
 impl Tcb {
@@ -293,6 +339,7 @@ impl Tcb {
             syn_pending: true,
             fin_seq: None,
             rcv_nxt: Seq(0),
+            rcv_published: Seq(0),
             rcv_adv: Seq(0),
             rcv_cap: config.recv_buffer as u32,
             ooo: Reassembly::default(),
@@ -339,6 +386,7 @@ impl Tcb {
             persist_at: None,
             close_at: None,
             keepalive_at: None,
+            keepalive_probes: 0,
             last_recv: now,
             backoff: 0,
             retries: 0,
@@ -357,11 +405,11 @@ impl Tcb {
         now: u64,
     ) -> Tcb {
         let mut tcb = Tcb::blank(local, remote, State::SynReceived, config, iss, now);
-        tcb.rcv_nxt = Seq(syn.seq) + 1;
         tcb.snd_wnd = u32::from(syn.window);
         tcb.snd_wl1 = Seq(syn.seq);
         tcb.negotiate(&syn.options);
-        tcb.rto_at = Some(now + tcb.rtt.rto);
+        tcb.initialize_receive_window(Seq(syn.seq) + 1);
+        tcb.rto_at = Some(now + tcb.handshake_timeout());
         tcb
     }
 
@@ -375,7 +423,7 @@ impl Tcb {
     ) -> Tcb {
         let mut tcb = Tcb::blank(local, remote, State::SynSent, config, iss, now);
         tcb.rcv_shift = window_shift(config.recv_buffer_max);
-        tcb.rto_at = Some(now + tcb.rtt.rto);
+        tcb.rto_at = Some(now + tcb.handshake_timeout());
         tcb
     }
 
@@ -388,8 +436,8 @@ impl Tcb {
             self.ws_ok = false;
             self.snd_shift = 0;
             self.rcv_shift = 0;
-            self.rcv_cap = self.rcv_cap.min(65_535);
         }
+        self.rcv_cap = self.rcv_cap.min(self.window_limit());
         self.sack_ok = options.sack_permitted;
         if let Some((value, _)) = options.timestamp {
             self.ts_ok = true;
@@ -398,27 +446,57 @@ impl Tcb {
             self.ts_ok = false;
         }
         let own = mss_for(self.config.mtu, self.remote);
-        let peer = options.mss.map_or(536, u32::from);
-        let mss = own.min(peer).max(64) - if self.ts_ok { 12 } else { 0 };
+        let peer = options.mss.map_or(DEFAULT_MSS, u32::from);
+        let mss = own.min(peer).max(MIN_MSS) - if self.ts_ok { 12 } else { 0 };
         self.mss = mss;
         self.cc.set_mss(mss);
     }
 
     pub(super) fn rcv_cap_max(&self) -> u32 {
-        let max = self.config.recv_buffer_max as u32;
-        if self.rcv_shift == 0 {
-            max.min(65_535)
-        } else {
-            max
-        }
+        (self.config.recv_buffer_max as u32).min(self.window_limit())
+    }
+
+    fn window_limit(&self) -> u32 {
+        65_535 << self.rcv_shift
     }
 
     pub fn is_closed(&self) -> bool {
         self.state == State::Closed
     }
 
-    pub fn is_half_open(&self) -> bool {
+    pub fn is_time_wait(&self) -> bool {
+        self.state == State::TimeWait
+    }
+
+    pub fn is_syn_received(&self) -> bool {
         self.state == State::SynReceived
+    }
+
+    pub fn can_inline_receive(&self) -> bool {
+        self.state == State::Established && self.ooo.is_empty() && self.peer_fin.is_none()
+    }
+
+    /// A timestamp older than the one last taken, which PAWS refuses (sing-tun
+    /// `stack_go_tcp_input.go:291-293`).
+    pub fn stale_timestamp(&self, seg: &TcpSegment<'_>) -> bool {
+        self.ts_ok
+            && seg
+                .options
+                .timestamp
+                .is_some_and(|(value, _)| (value.wrapping_sub(self.ts_recent) as i32) < 0)
+    }
+
+    pub fn rcv_nxt(&self) -> Seq {
+        self.rcv_nxt
+    }
+
+    /// The published right edge bounds input independently of the last encoded window.
+    pub(super) fn right_edge(&self) -> Seq {
+        self.rcv_published.max(self.rcv_nxt)
+    }
+
+    pub fn receive_window_room(&self, seq: Seq) -> usize {
+        self.right_edge().since(seq) as usize
     }
 
     /// Whether `seg`, a SYN, starts a new incarnation of this connection: always once it is
@@ -486,39 +564,53 @@ impl Tcb {
         Some((self.local, self.remote, self.snd_nxt, self.rcv_nxt))
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "input's arguments plus receive payload fact"
+    )]
+    /// True when `seg` completed the handshake.
     pub fn input<'a>(
         &mut self,
         seg: &TcpSegment<'a>,
+        payload: RecvPayload<'a>,
         now: u64,
         state: &mut SharedState,
         pool: &ChunkPool,
         wakes: &mut Wakes,
         gather: &mut Gather<'a>,
-    ) -> Event {
-        let mut event = Event::default();
+    ) -> bool {
         match self.state {
-            State::Closed => return event,
-            State::SynSent => {
-                self.input_syn_sent(seg, now, state, wakes, &mut event);
-                return event;
+            State::Closed => return false,
+            State::SynSent => return self.input_syn_sent(seg, now, state, wakes),
+            // sing-tun `inputTombstone` (`stack_go_tcp_input.go:331-343`).
+            State::TimeWait => {
+                if seg.has(FLAG_RST) {
+                    self.close(state, wakes, None);
+                } else if seg.has(FLAG_FIN) {
+                    self.ack_now = true;
+                }
+                return false;
             }
             State::SynReceived if seg.is_syn() => {
                 if Seq(seg.seq) + 1 == self.rcv_nxt {
                     self.syn_pending = true;
                 }
-                return event;
+                return false;
             }
             _ => {}
         }
-        if !self.acceptable(seg) {
+        if !seg.has(FLAG_RST) && !seg.has(FLAG_SYN) {
+            self.record_duplicate(Seq(seg.seq), payload.total_len() as u32);
+        }
+        if !seg.has(FLAG_RST) && self.stale_timestamp(seg) {
+            self.ack_now = true;
+            return false;
+        }
+        if !self.acceptable(seg, payload) {
             if !seg.has(FLAG_RST) {
-                let end = Seq(seg.seq) + seg.payload.len() as u32;
-                if !seg.payload.is_empty() && end.le(self.rcv_nxt) {
-                    self.dsack = Some((Seq(seg.seq), end));
-                }
                 self.ack_now = true;
             }
-            return event;
+            return false;
         }
         self.last_recv = now;
         if seg.has(FLAG_RST) {
@@ -529,54 +621,60 @@ impl Tcb {
                     io::ErrorKind::ConnectionReset
                 };
                 self.close(state, wakes, Some(kind));
-                event.closed = true;
             } else {
                 self.ack_now = true;
             }
-            return event;
-        }
-        if seg.has(FLAG_SYN) {
-            self.ack_now = true;
-            return event;
-        }
-        if !seg.has(FLAG_ACK) {
-            return event;
+            return false;
         }
         if self.ts_ok
             && let Some((value, _)) = seg.options.timestamp
-            && Seq(seg.seq).le(self.rcv_nxt)
+            && Seq(seg.seq).le(self.ack_sent)
         {
             self.ts_recent = value;
         }
+        if seg.has(FLAG_SYN) {
+            self.ack_now = true;
+            return false;
+        }
+        if !seg.has(FLAG_ACK) {
+            return false;
+        }
+        let mut established = false;
         if self.state == State::SynReceived {
+            // `lt` first: half the sequence space off counts as behind.
+            if Seq(seg.ack).lt(self.iss + 1) {
+                self.abort(state, wakes, io::ErrorKind::ConnectionReset);
+                return false;
+            }
             if Seq(seg.ack) != self.iss + 1 {
-                self.reset_pending = true;
-                return event;
+                self.ack_now = true;
+                return false;
             }
             self.snd_una = self.iss + 1;
             self.snd_nxt = self.snd_nxt.max(self.snd_una);
             self.state = State::Established;
             self.syn_pending = false;
             self.on_established(now, state);
-            event.established = true;
+            established = true;
         }
-        self.process_ack(seg, now, state, pool, wakes, &mut event);
-        if self.state == State::Closed {
-            return event;
+        let outcome = self.process_ack(seg, payload, now, state, pool, wakes);
+        if outcome == AckOutcome::DropSegment || self.state == State::Closed {
+            return established;
         }
-        self.process_data(seg, now, state, pool, wakes, &mut event, gather);
-        event
+        self.process_data(seg, payload, now, state, pool, wakes, gather);
+        established
     }
 
     fn on_established(&mut self, now: u64, state: &mut SharedState) {
         state.established = true;
+        state.send_cap = self.config.send_buffer_max;
         self.rto_at = None;
         self.backoff = 0;
         self.retries = 0;
         self.drs_time = now;
         self.last_recv = now;
-        self.keepalive_at = Some(now + KEEP_ALIVE);
-        self.update_send_cap(state);
+        self.keepalive_at = Some(now + KEEPALIVE_IDLE);
+        self.refresh_window_update_at(state);
     }
 
     fn input_syn_sent(
@@ -585,27 +683,24 @@ impl Tcb {
         now: u64,
         state: &mut SharedState,
         wakes: &mut Wakes,
-        event: &mut Event,
-    ) {
+    ) -> bool {
         if seg.has(FLAG_ACK) && Seq(seg.ack) != self.iss + 1 {
             if !seg.has(FLAG_RST) {
                 self.reset_pending = true;
             }
-            return;
+            return false;
         }
         if seg.has(FLAG_RST) {
             if seg.has(FLAG_ACK) {
                 self.close(state, wakes, Some(io::ErrorKind::ConnectionRefused));
-                event.closed = true;
             }
-            return;
+            return false;
         }
         if !seg.has(FLAG_SYN) || !seg.has(FLAG_ACK) {
-            return;
+            return false;
         }
-        self.rcv_nxt = Seq(seg.seq) + 1;
         self.negotiate(&seg.options);
-        self.rcv_adv = self.rcv_nxt + self.rcv_cap.min(65_535);
+        self.initialize_receive_window(Seq(seg.seq) + 1);
         self.snd_una = self.iss + 1;
         self.snd_wnd = u32::from(seg.window);
         self.snd_wl1 = Seq(seg.seq);
@@ -617,22 +712,19 @@ impl Tcb {
         self.on_established(now, state);
         self.ack_now = true;
         wakes.add(state.wake_writer());
-        event.established = true;
+        true
     }
 
-    fn acceptable(&self, seg: &TcpSegment<'_>) -> bool {
+    fn acceptable(&self, seg: &TcpSegment<'_>, payload: RecvPayload<'_>) -> bool {
         let seq = Seq(seg.seq);
-        let len = seg.seq_len();
+        let len = payload.seq_len(seg);
         if len == 0 {
-            // The right edge too, as Linux, gVisor and sing-tun take it: a peer that filled the
-            // window sends its ACKs there, at its SND.NXT.
-            return seq.ge(self.rcv_nxt) && seq.le(self.rcv_adv.max(self.rcv_nxt));
+            // The right edge too, as sing-tun takes it: a peer that filled the window sends its
+            // ACKs there, at its SND.NXT.
+            return seq.ge(self.rcv_nxt) && seq.le(self.right_edge());
         }
-        let wnd = self.rcv_adv.since(self.rcv_nxt).max(1);
-        let in_window = |s: Seq| s.ge(self.rcv_nxt) && s.lt(self.rcv_nxt + wnd);
-        in_window(seq)
-            || in_window(seq + (len - 1))
-            || (seq.lt(self.rcv_nxt) && (seq + len).gt(self.rcv_nxt))
+        let edge = self.right_edge();
+        edge != self.rcv_nxt && self.rcv_nxt.lt(seq + len) && seq.lt(edge)
     }
 
     /// Reacts to the application dropping its handle: unread data turns the close into a

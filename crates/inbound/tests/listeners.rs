@@ -12,9 +12,11 @@ use std::time::Duration;
 
 use common::*;
 use concord_common::sync::lock;
-use concord_common::{Address, InboundKind, Tasks};
+use concord_common::{
+    Address, BoxStream, FlowHandler, FlowMeta, InboundKind, Tasks, UdpFlow, UdpPayload, UdpReply,
+};
 use concord_inbound::{Cidr, ListenSpec, ListenerKind, Listeners, TproxyDatagram, Transparent};
-use concord_test_support::free_port;
+use concord_test_support::port_to_bind_later;
 use socket2::Socket;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -25,11 +27,7 @@ async fn refused(addr: SocketAddr) -> bool {
 
 #[tokio::test]
 async fn an_unchanged_port_keeps_its_listener_and_its_connections() {
-    let port = free_port();
-    let spec = ListenSpec {
-        mixed_port: Some(port),
-        ..Default::default()
-    };
+    let spec = mixed();
     let run = start(spec.clone(), Fake::echo()).await;
     let addr = run.addr(ListenerKind::Mixed).await;
     let mut live = socks5_session(addr, "keep.test", 80).await;
@@ -51,15 +49,12 @@ async fn an_unchanged_port_keeps_its_listener_and_its_connections() {
 
 #[tokio::test]
 async fn a_changed_port_is_rebound_and_live_connections_survive() {
-    let (first, second) = (free_port(), free_port());
-    let spec = ListenSpec {
-        mixed_port: Some(first),
-        ..Default::default()
-    };
+    let spec = mixed();
     let run = start(spec.clone(), Fake::echo()).await;
     let old = run.addr(ListenerKind::Mixed).await;
     let mut live = socks5_session(old, "live.test", 80).await;
 
+    let second = port_to_bind_later();
     let moved = ListenSpec {
         mixed_port: Some(second),
         ..spec
@@ -76,28 +71,26 @@ async fn a_changed_port_is_rebound_and_live_connections_survive() {
 
 #[tokio::test]
 async fn a_connection_outlives_a_port_change_and_ends_when_its_tasks_stop() {
-    let (first, second) = (free_port(), free_port());
     let listeners = Listeners::new();
     let tracker = tokio_util::task::TaskTracker::new();
     let stop = tokio_util::sync::CancellationToken::new();
     let tasks = Tasks::current(tracker.clone(), stop.clone());
-    let spec = ListenSpec {
-        mixed_port: Some(first),
-        ..Default::default()
-    };
-    let errors = listeners
-        .reconcile(&spec, Fake::echo(), tasks.clone())
-        .await;
+    let spec = mixed();
+    let errors = open_with_tasks(&listeners, &spec, Fake::echo(), tasks.clone()).await;
     assert!(errors.is_empty(), "{errors:?}");
-    let mut waiting = TcpStream::connect(("127.0.0.1", first)).await.unwrap();
+    let first = listeners.bound().await[0].addr;
+    let mut waiting = TcpStream::connect(first).await.unwrap();
     waiting.write_all(&[5, 1, 0]).await.unwrap();
     assert_eq!(read_exact(&mut waiting, 2).await, [5, 0]);
 
+    let second = port_to_bind_later();
     let moved = ListenSpec {
         mixed_port: Some(second),
         ..spec
     };
-    let errors = listeners.reconcile(&moved, Fake::echo(), tasks).await;
+    let errors = listeners
+        .reconcile(&moved, Fake::echo(), tasks.clone())
+        .await;
     assert!(errors.is_empty(), "{errors:?}");
     let mut rest = [0u8; 1];
     let read = tokio::time::timeout(Duration::from_millis(300), waiting.read(&mut rest)).await;
@@ -112,7 +105,7 @@ async fn a_connection_outlives_a_port_change_and_ends_when_its_tasks_stop() {
         matches!(read, Ok(Ok(0) | Err(_))),
         "the connection outlived its tasks: {read:?}"
     );
-    listeners.stop_all().await;
+    listeners.stop_all(&tasks).await;
     tracker.close();
     tokio::time::timeout(Duration::from_secs(2), tracker.wait())
         .await
@@ -147,7 +140,7 @@ async fn removing_a_port_or_stopping_closes_the_listener() {
     assert!(refused(mixed).await);
     assert!(!refused(http).await);
 
-    run.listeners.stop_all().await;
+    stop_listeners(&run.listeners).await;
     assert!(refused(http).await);
     assert!(run.listeners.bound().await.is_empty());
 }
@@ -189,7 +182,11 @@ async fn a_lan_address_that_is_not_an_ip_is_an_error_for_every_listener() {
         ..Default::default()
     };
     let errors = listeners
-        .reconcile(&spec, Fake::echo(), Tasks::default())
+        .reconcile(
+            &spec,
+            Fake::echo(),
+            Tasks::current(Default::default(), Default::default()),
+        )
         .await;
     assert_eq!(errors.len(), 2);
     assert!(listeners.bound().await.is_empty());
@@ -220,11 +217,7 @@ async fn the_lan_lists_gate_accepted_connections() {
 
 #[tokio::test]
 async fn auth_and_the_handler_follow_a_reconcile_that_keeps_the_socket() {
-    let port = free_port();
-    let spec = ListenSpec {
-        mixed_port: Some(port),
-        ..Default::default()
-    };
+    let spec = mixed();
     let first = Fake::echo();
     let run = start(spec.clone(), first.clone()).await;
     let addr = run.addr(ListenerKind::Mixed).await;
@@ -234,11 +227,15 @@ async fn auth_and_the_handler_follow_a_reconcile_that_keeps_the_socket() {
     let second = Fake::echo();
     let guarded = ListenSpec {
         authentication: vec![("u".into(), "p".into())],
-        ..spec
+        ..spec.clone()
     };
     assert!(
         run.listeners
-            .reconcile(&guarded, second.clone(), Tasks::default())
+            .reconcile(
+                &guarded,
+                second.clone(),
+                Tasks::current(Default::default(), Default::default())
+            )
             .await
             .is_empty()
     );
@@ -246,13 +243,13 @@ async fn auth_and_the_handler_follow_a_reconcile_that_keeps_the_socket() {
     stream.write_all(&[5, 1, 0]).await.unwrap();
     assert_eq!(read_exact(&mut stream, 2).await, [5, 2]);
 
-    let open = ListenSpec {
-        mixed_port: Some(port),
-        ..Default::default()
-    };
     assert!(
         run.listeners
-            .reconcile(&open, second.clone(), Tasks::default())
+            .reconcile(
+                &spec,
+                second.clone(),
+                Tasks::current(Default::default(), Default::default())
+            )
             .await
             .is_empty()
     );
@@ -285,7 +282,11 @@ async fn redir_and_tproxy_without_platform_support_are_reported() {
         ..Default::default()
     };
     let errors = listeners
-        .reconcile(&spec, Fake::echo(), Tasks::default())
+        .reconcile(
+            &spec,
+            Fake::echo(),
+            Tasks::current(Default::default(), Default::default()),
+        )
         .await;
     let kinds: Vec<_> = errors.iter().filter_map(|error| error.kind()).collect();
     assert_eq!(kinds, [ListenerKind::Redir, ListenerKind::TProxy]);
@@ -316,7 +317,11 @@ async fn redir_reports_the_destination_the_platform_recovers() {
     };
     assert!(
         listeners
-            .reconcile(&spec, fake.clone(), Tasks::default())
+            .reconcile(
+                &spec,
+                fake.clone(),
+                Tasks::current(Default::default(), Default::default())
+            )
             .await
             .is_empty()
     );
@@ -342,7 +347,11 @@ async fn tproxy_takes_the_accepted_local_address_as_the_destination() {
     };
     assert!(
         listeners
-            .reconcile(&spec, fake.clone(), Tasks::default())
+            .reconcile(
+                &spec,
+                fake.clone(),
+                Tasks::current(Default::default(), Default::default())
+            )
             .await
             .is_empty()
     );
@@ -365,7 +374,11 @@ async fn the_native_redir_listener_binds() {
     };
     assert!(
         listeners
-            .reconcile(&spec, Fake::echo(), Tasks::default())
+            .reconcile(
+                &spec,
+                Fake::echo(),
+                Tasks::current(Default::default(), Default::default())
+            )
             .await
             .is_empty()
     );
@@ -394,7 +407,11 @@ async fn redir_drops_a_connection_whose_destination_cannot_be_recovered() {
     };
     assert!(
         listeners
-            .reconcile(&spec, fake.clone(), Tasks::default())
+            .reconcile(
+                &spec,
+                fake.clone(),
+                Tasks::current(Default::default(), Default::default())
+            )
             .await
             .is_empty()
     );
@@ -451,10 +468,37 @@ impl Transparent for Interposed {
     }
 }
 
+struct TproxyEcho {
+    fake: Arc<Fake>,
+    session: Mutex<Option<Arc<dyn UdpReply>>>,
+}
+
+impl TproxyEcho {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            fake: Fake::echo(),
+            session: Mutex::new(None),
+        })
+    }
+}
+
+impl FlowHandler for TproxyEcho {
+    fn handle_tcp(&self, meta: FlowMeta, stream: BoxStream) {
+        self.fake.handle_tcp(meta, stream);
+    }
+
+    fn handle_udp(&self, flow: UdpFlow<'_>, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>) {
+        let writer = lock(&self.session)
+            .get_or_insert_with(|| reply.open_session().unwrap())
+            .clone();
+        self.fake.handle_udp(flow, payload, &writer);
+    }
+}
+
 async fn answer_from(kind: ListenerKind) {
     let transparent = Interposed::new("203.0.113.9:5353");
     let listeners = Listeners::with_transparent(transparent.clone());
-    let fake = Fake::echo();
+    let echo = TproxyEcho::new();
     let mut spec = ListenSpec::default();
     match kind {
         ListenerKind::Redir => spec.redir_port = Some(0),
@@ -462,7 +506,11 @@ async fn answer_from(kind: ListenerKind) {
     }
     assert!(
         listeners
-            .reconcile(&spec, fake.clone(), Tasks::default())
+            .reconcile(
+                &spec,
+                echo.clone(),
+                Tasks::current(Default::default(), Default::default())
+            )
             .await
             .is_empty()
     );
@@ -477,7 +525,7 @@ async fn answer_from(kind: ListenerKind) {
         .unwrap();
     assert_eq!(&buf[..len], b"ping");
 
-    let (meta, payload) = lock(&fake.datagrams)[0].clone();
+    let (meta, payload) = lock(&echo.fake.datagrams)[0].clone();
     assert_eq!(payload, b"ping");
     assert_eq!(meta.network, concord_common::Network::Udp);
     assert_eq!(meta.inbound.kind, InboundKind::TProxy);
@@ -490,43 +538,32 @@ async fn answer_from(kind: ListenerKind) {
     );
 
     client.send_to(b"again", port).await.unwrap();
-    wait_for(|| fake.datagram_count() == 2).await;
+    let (len, _) = tokio::time::timeout(Duration::from_secs(5), client.recv_from(&mut buf))
+        .await
+        .expect("no answer to the second packet")
+        .unwrap();
+    assert_eq!(&buf[..len], b"again");
     assert_eq!(lock(&transparent.answered_as).len(), 1);
+
+    if kind == ListenerKind::TProxy {
+        let ended = lock(&echo.session).take().unwrap();
+        ended.session_ended();
+        client.send_to(b"new session", port).await.unwrap();
+        let (len, _) = tokio::time::timeout(Duration::from_secs(5), client.recv_from(&mut buf))
+            .await
+            .expect("same listener must answer after the old session ends")
+            .unwrap();
+        assert_eq!(&buf[..len], b"new session");
+        assert_eq!(
+            lock(&transparent.answered_as).as_slice(),
+            [(transparent.dst, client.local_addr().unwrap()); 2]
+        );
+    }
 }
 
 #[tokio::test]
 async fn tproxy_udp_hands_over_the_original_destination_and_answers_as_it() {
     answer_from(ListenerKind::TProxy).await;
-}
-
-#[tokio::test]
-async fn tproxy_closes_the_sockets_it_answered_from_when_the_session_ends() {
-    let transparent = Interposed::new("203.0.113.9:5353");
-    let listeners = Listeners::with_transparent(transparent.clone());
-    let fake = Fake::echo();
-    let spec = ListenSpec {
-        tproxy_port: Some(0),
-        ..Default::default()
-    };
-    assert!(
-        listeners
-            .reconcile(&spec, fake.clone(), Tasks::default())
-            .await
-            .is_empty()
-    );
-    let port = listeners.bound().await[0].addr;
-    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let mut buf = [0u8; 64];
-    for round in 1..=2 {
-        client.send_to(b"ping", port).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), client.recv_from(&mut buf))
-            .await
-            .expect("no answer")
-            .unwrap();
-        assert_eq!(lock(&transparent.answered_as).len(), round);
-        let reply = lock(&fake.replies).last().unwrap().clone();
-        reply.session_ended();
-    }
 }
 
 #[tokio::test]
@@ -544,7 +581,11 @@ async fn a_udp_listener_that_cannot_start_leaves_the_tcp_one_running() {
     };
     assert!(
         listeners
-            .reconcile(&spec, Fake::echo(), Tasks::default())
+            .reconcile(
+                &spec,
+                Fake::echo(),
+                Tasks::current(Default::default(), Default::default())
+            )
             .await
             .is_empty()
     );
@@ -568,8 +609,16 @@ async fn closed_within(stream: &mut TcpStream, limit: Duration) -> bool {
 
 #[tokio::test]
 async fn a_client_that_stalls_before_its_request_is_closed() {
-    let run = start(mixed(), Fake::echo()).await;
-    let addr = run.addr(ListenerKind::Mixed).await;
+    let listeners = Listeners::new();
+    let tracker = tokio_util::task::TaskTracker::new();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let tasks = Tasks::current(tracker.clone(), stop.clone());
+    let fake = Fake::echo();
+    let errors = open_with_tasks(&listeners, &mixed(), fake.clone(), tasks.clone()).await;
+    assert!(errors.is_empty(), "{errors:?}");
+    let addr = listeners.bound().await[0].addr;
+    let base_tasks = tracker.len();
+
     let mut silent = connect(addr).await;
     let mut greeting = connect(addr).await;
     greeting.write_all(&[5]).await.unwrap();
@@ -578,11 +627,36 @@ async fn a_client_that_stalls_before_its_request_is_closed() {
         .write_all(b"GET http://a.test/ HTTP/1.1\r\n")
         .await
         .unwrap();
-    // The server must have accepted and armed its timers before the clock jumps.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    wait_for(|| tracker.len() == base_tasks + 3).await;
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+
     tokio::time::pause();
-    for stream in [&mut silent, &mut greeting, &mut partial] {
-        assert!(closed_within(stream, Duration::from_secs(60)).await);
+    let limit = concord_common::serve::HANDSHAKE_TIMEOUT * 3;
+    let mut advanced = Duration::ZERO;
+    while tracker.len() > base_tasks && advanced < limit {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        advanced += Duration::from_secs(1);
     }
-    assert_eq!(run.fake.flow_count(), 0);
+    assert_eq!(
+        tracker.len(),
+        base_tasks,
+        "stalled handshake tasks outlived timeout after {advanced:?}"
+    );
+    assert!(
+        advanced >= concord_common::serve::HANDSHAKE_TIMEOUT,
+        "stalled handshake tasks closed early after {advanced:?}"
+    );
+    tokio::time::resume();
+
+    for stream in [&mut silent, &mut greeting, &mut partial] {
+        assert!(closed_within(stream, Duration::from_secs(5)).await);
+    }
+    assert_eq!(fake.flow_count(), 0);
+    listeners.stop_all(&tasks).await;
+    tracker.close();
+    tokio::time::timeout(Duration::from_secs(2), tracker.wait())
+        .await
+        .expect("a listener task outlived its stop");
 }

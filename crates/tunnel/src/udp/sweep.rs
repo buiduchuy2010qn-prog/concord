@@ -20,28 +20,44 @@ pub(super) async fn scan(inner: Arc<Inner>) {
         let limit = u32::try_from(inner.live().udp_timeout.as_secs()).unwrap_or(u32::MAX);
         let idle = |since: u32| now.wrapping_sub(since) >= limit;
 
-        nat.flows.retain(|id, flow| {
+        let mut expired_flows = Vec::new();
+        nat.flows.retain(|_, flow| {
             let keep = !idle(flow.last_active.load(Ordering::Relaxed));
             if !keep {
-                flow.detach(id);
+                expired_flows.push((flow.clone(), flow.take_for_retire()));
             }
             keep
         });
+        let expired_sessions: Vec<_> = nat
+            .slots
+            .iter()
+            .filter_map(|slot| {
+                let session = slot.value().ready()?;
+                idle(session.last_active.load(Ordering::Relaxed)).then(|| session.clone())
+            })
+            .collect();
+        finish_expired(expired_flows, expired_sessions);
         nat.forget_departed();
-        for slot in nat.slots.iter() {
-            if let Some(session) = slot.value().get()
-                && idle(session.last_active.load(Ordering::Relaxed))
-            {
-                session.end(ConnEnd::new(EndReason::Timeout));
-                session.close();
-            }
-        }
 
-        if nat.flows.is_empty() && nat.slots.is_empty() {
+        let empty = || nat.flows.is_empty() && nat.slots.is_empty();
+        if empty() {
             nat.scanning.store(false, Ordering::Release);
-            if nat.flows.is_empty() || nat.scanning.swap(true, Ordering::AcqRel) {
+            if empty() || nat.scanning.swap(true, Ordering::AcqRel) {
                 return;
             }
         }
+    }
+}
+
+pub(super) fn finish_expired(
+    flows: Vec<(Arc<Flow>, Option<FlowBinding>)>,
+    sessions: Vec<Arc<Session>>,
+) {
+    for (flow, binding) in flows {
+        flow.finish_retire(binding);
+    }
+    for session in sessions {
+        session.end(ConnEnd::new(EndReason::Timeout));
+        session.close();
     }
 }

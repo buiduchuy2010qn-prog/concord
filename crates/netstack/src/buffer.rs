@@ -1,22 +1,66 @@
 use std::collections::VecDeque;
 use std::io::{IoSlice, IoSliceMut};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 
+use concord_common::pressure::under_memory_pressure;
 use concord_common::sync::lock;
 
 use crate::seq::Seq;
 
-pub(crate) const CHUNK: usize = 16 * 1024;
-const POOL_LIMIT: usize = 512;
+pub(crate) const CHUNK: usize = 32 * 1024;
+pub const POOL_LIMIT: usize = 128;
+pub const POOL_LIMIT_MIN: usize = 8;
 
 /// Fixed-size chunks recycled between connections, so a busy stack does not allocate per
 /// segment and an idle one returns its memory.
-#[derive(Default)]
 pub struct ChunkPool {
     free: Mutex<Vec<Box<[u8]>>>,
+    limit: usize,
 }
 
+impl Default for ChunkPool {
+    fn default() -> Self {
+        Self::with_limit(POOL_LIMIT)
+    }
+}
+
+static POOLS: Mutex<Vec<Weak<ChunkPool>>> = Mutex::new(Vec::new());
+
 impl ChunkPool {
+    pub fn with_limit(limit: usize) -> Self {
+        ChunkPool {
+            free: Mutex::new(Vec::new()),
+            limit,
+        }
+    }
+
+    pub fn new_shared(limit: usize) -> Arc<Self> {
+        let pool = Arc::new(Self::with_limit(limit));
+        let mut pools = lock(&POOLS);
+        pools.retain(|weak| weak.strong_count() > 0);
+        pools.push(Arc::downgrade(&pool));
+        pool
+    }
+
+    /// Trims every live shared [`ChunkPool`] created by [`Self::new_shared`].
+    pub fn trim_all() {
+        let live: Vec<Arc<ChunkPool>> = {
+            let mut pools = lock(&POOLS);
+            let mut active = Vec::with_capacity(pools.len());
+            pools.retain(|weak| match weak.upgrade() {
+                Some(pool) => {
+                    active.push(pool);
+                    true
+                }
+                None => false,
+            });
+            active
+        };
+        for pool in live {
+            pool.trim();
+        }
+    }
+
     fn take(&self) -> Box<[u8]> {
         lock(&self.free)
             .pop()
@@ -24,15 +68,26 @@ impl ChunkPool {
     }
 
     fn give(&self, chunk: Box<[u8]>) {
+        if under_memory_pressure() {
+            return;
+        }
         let mut free = lock(&self.free);
-        if free.len() < POOL_LIMIT {
+        if free.len() < self.limit {
             free.push(chunk);
         }
     }
 
-    #[cfg(test)]
-    fn cached(&self) -> usize {
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn cached(&self) -> usize {
         lock(&self.free).len()
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn seed_cached_chunk(&self) {
+        let chunk = self.take();
+        self.give(chunk);
     }
 
     pub fn trim(&self) {
@@ -236,18 +291,13 @@ impl ByteQueue {
 #[derive(Default)]
 pub(crate) struct Reassembly {
     ranges: Vec<(Seq, Vec<u8>)>,
-    bytes: usize,
     /// Start of the range that took the latest segment, reported first in SACK.
     latest: Option<Seq>,
 }
 
-pub(crate) const MAX_RANGES: usize = 64;
+pub(crate) const MAX_RANGES: usize = 32;
 
 impl Reassembly {
-    pub fn bytes(&self) -> usize {
-        self.bytes
-    }
-
     pub fn is_empty(&self) -> bool {
         self.ranges.is_empty()
     }
@@ -279,7 +329,6 @@ impl Reassembly {
         if overlapping.is_empty() && self.ranges.len() >= MAX_RANGES {
             return false;
         }
-        let old: usize = overlapping.iter().map(|(_, d)| d.len()).sum();
         let mut absorbed = self.ranges.drain(first..last);
         let (start, mut merged) = match absorbed.next() {
             Some((s, d)) if s.le(seq) => (s, d),
@@ -303,17 +352,30 @@ impl Reassembly {
         if held.lt(end) {
             merged.extend_from_slice(data.get(held.since(seq) as usize..).unwrap_or_default());
         }
-        self.bytes = self.bytes - old + merged.len();
         self.ranges.insert(first, (start, merged));
         self.latest = Some(start);
         true
+    }
+
+    /// What the first stored range to overlap `[seq, end)` holds of it.
+    pub fn overlap(&self, seq: Seq, end: Seq) -> Option<(Seq, Seq)> {
+        self.ranges.iter().find_map(|(s, d)| {
+            let held = *s + d.len() as u32;
+            (s.lt(end) && seq.lt(held)).then(|| (seq.max(*s), end.min(held)))
+        })
+    }
+
+    /// Whether one stored range holds all of `[seq, end)`.
+    pub fn covers(&self, seq: Seq, end: Seq) -> bool {
+        self.ranges
+            .iter()
+            .any(|(s, d)| s.le(seq) && end.le(*s + d.len() as u32))
     }
 
     /// Removes and returns the data that now continues from `rcv_nxt`, if any.
     pub fn take_ready(&mut self, rcv_nxt: Seq) -> Option<Vec<u8>> {
         while let Some((start, len)) = self.ranges.first().map(|(s, d)| (*s, d.len())) {
             if (start + len as u32).le(rcv_nxt) {
-                self.bytes -= len;
                 self.ranges.remove(0);
                 continue;
             }
@@ -321,7 +383,6 @@ impl Reassembly {
                 return None;
             }
             let (_, mut data) = self.ranges.remove(0);
-            self.bytes -= len;
             if self.latest == Some(start) {
                 self.latest = None;
             }
@@ -354,6 +415,10 @@ impl Reassembly {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reassembled_bytes(ooo: &Reassembly) -> usize {
+        ooo.ranges.iter().map(|(_, data)| data.len()).sum()
+    }
 
     #[test]
     fn queue_reads_across_chunks_and_returns_them() {
@@ -436,7 +501,7 @@ mod tests {
         ooo.sack_blocks(&mut blocks, 3);
         assert_eq!(blocks, [(Seq(400), Seq(500)), (Seq(200), Seq(300))]);
         assert!(ooo.insert(Seq(250), &[3; 200]));
-        assert_eq!(ooo.bytes(), 300);
+        assert_eq!(reassembled_bytes(&ooo), 300);
         ooo.sack_blocks(&mut blocks, 3);
         assert_eq!(blocks, [(Seq(200), Seq(500))]);
         assert!(ooo.take_ready(Seq(100)).is_none());
@@ -445,7 +510,7 @@ mod tests {
         assert_eq!(ready[0], 2);
         assert_eq!(ready[100], 3);
         assert!(ooo.is_empty());
-        assert_eq!(ooo.bytes(), 0);
+        assert_eq!(reassembled_bytes(&ooo), 0);
     }
 
     #[test]
@@ -472,7 +537,7 @@ mod tests {
             }
         }
         assert_eq!(ooo.ranges.len(), 1);
-        assert_eq!(ooo.bytes(), 1000 * 1460);
+        assert_eq!(reassembled_bytes(&ooo), 1000 * 1460);
         assert!(reallocations <= 12, "{reallocations} reallocations");
     }
 
@@ -508,7 +573,7 @@ mod tests {
                 held[range].fill(true);
             }
             let runs = runs_of(&held);
-            assert_eq!(ooo.bytes(), held.iter().filter(|h| **h).count());
+            assert_eq!(reassembled_bytes(&ooo), held.iter().filter(|h| **h).count());
             let mut blocks = Vec::new();
             ooo.sack_blocks(&mut blocks, MAX_RANGES);
             blocks.sort_by_key(|(start, _)| start.since(base));
@@ -523,6 +588,39 @@ mod tests {
             }
             assert!(ooo.is_empty());
         }
+    }
+
+    static POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn pool_respects_custom_limit() {
+        let _guard = lock(&POOL_TEST_LOCK);
+        let pool = ChunkPool::with_limit(POOL_LIMIT_MIN);
+        let chunks: Vec<_> = (0..POOL_LIMIT_MIN + 4).map(|_| pool.take()).collect();
+        for chunk in chunks {
+            pool.give(chunk);
+        }
+        assert_eq!(pool.cached(), POOL_LIMIT_MIN);
+    }
+
+    #[test]
+    fn pressure_skips_chunk_pooling_and_trim_all_drains_shared_pools() {
+        use concord_common::pressure::{MemoryPressure, PressurePublisher};
+
+        let _guard = lock(&POOL_TEST_LOCK);
+        let publisher = PressurePublisher::new();
+        let pool = ChunkPool::new_shared(POOL_LIMIT_MIN);
+        let chunk = pool.take();
+        publisher.set(MemoryPressure::Warning);
+        pool.give(chunk);
+        assert_eq!(pool.cached(), 0);
+        publisher.set(MemoryPressure::None);
+
+        let chunk = pool.take();
+        pool.give(chunk);
+        assert_eq!(pool.cached(), 1);
+        ChunkPool::trim_all();
+        assert_eq!(pool.cached(), 0);
     }
 
     fn runs_of(held: &[bool]) -> Vec<(u32, u32)> {

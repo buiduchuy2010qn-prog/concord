@@ -13,6 +13,8 @@ use mio::unix::SourceFd;
 use mio::{Events, Interest, Token};
 use tokio::io::unix::AsyncFd;
 
+const EVENT_CAPACITY: usize = 64;
+
 type Source = Arc<dyn AsRawFd + Send + Sync>;
 
 struct Entry {
@@ -100,8 +102,7 @@ impl Reactor {
         Ok(Self {
             inner,
             parent: Mutex::new(Some(parent)),
-            // Tokio uses this capacity for its own I/O driver.
-            events: Mutex::new(Events::with_capacity(1024)),
+            events: Mutex::new(Events::with_capacity(EVENT_CAPACITY)),
         })
     }
 
@@ -617,7 +618,10 @@ mod tests {
             }
         }
         let dropped = Arc::new(AtomicBool::new(false));
-        let result = crate::NetStack::new(crate::StackOptions::default()).prepare(
+        let result = crate::NetStack::new(crate::StackOptions::new(
+            concord_common::Tasks::current(Default::default(), Default::default()),
+        ))
+        .prepare(
             Failing(Arc::clone(&dropped)),
             Arc::new(Idle),
             tokio_util::sync::CancellationToken::new(),

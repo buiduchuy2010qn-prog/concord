@@ -14,9 +14,6 @@ use tokio::net::TcpStream;
 use crate::attach::{Handle, PendingAttachment, Socket};
 use crate::buffer::{ByteQueue, ChunkPool};
 
-/// Below this much freed receive space the application's reads do not wake the engine; the
-/// next segment's ACK carries the window anyway.
-const WINDOW_NOTIFY: usize = 16 * 1024;
 const DIRECT_SLICES: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -58,6 +55,9 @@ pub(crate) struct SharedState {
     pub write_closed: bool,
     /// In-order bytes the application has not read.
     pub recv: ByteQueue,
+    /// In-order bytes already read by the application or written to an attached socket.
+    pub recv_consumed: u64,
+    pub window_update_at: u64,
     pub recv_eof: bool,
     pub error: Option<io::ErrorKind>,
     pub dropped: bool,
@@ -68,7 +68,6 @@ pub(crate) struct SharedState {
     pub passed: u64,
     read_waker: Option<Waker>,
     write_waker: Option<Waker>,
-    unannounced_read: usize,
 }
 
 /// Bytes taken ahead of what the connection sends: more would only wait in memory and
@@ -76,11 +75,32 @@ pub(crate) struct SharedState {
 const UNSENT_LIMIT: usize = 512 * 1024;
 
 impl SharedState {
+    pub fn window_update_due(&self) -> bool {
+        self.recv_consumed >= self.window_update_at
+    }
+
     pub fn send_room(&self) -> usize {
         let unsent = self.send.len().saturating_sub(self.transmitted);
         self.send_cap
             .saturating_sub(self.send.len())
             .min(UNSENT_LIMIT.saturating_sub(unsent))
+    }
+
+    pub fn read_recv(&mut self, pool: &ChunkPool, out: &mut [u8]) -> usize {
+        let n = self.recv.read(pool, out);
+        self.recv_consumed += n as u64;
+        n
+    }
+
+    pub fn consume_recv(&mut self, pool: &ChunkPool, n: usize) {
+        let n = n.min(self.recv.len());
+        self.recv.consume(pool, n);
+        self.recv_consumed += n as u64;
+    }
+
+    pub fn record_passed(&mut self, n: usize) {
+        self.passed += n as u64;
+        self.recv_consumed += n as u64;
     }
 
     pub fn wake_reader(&mut self) -> Option<Waker> {
@@ -123,6 +143,14 @@ impl Shared {
 
     pub fn lock(&self) -> MutexGuard<'_, SharedState> {
         lock(&self.state)
+    }
+
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, SharedState>> {
+        match self.state.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 
     pub(crate) fn notify(&self) {
@@ -227,13 +255,9 @@ fn poll_read_from(
         state.read_waker = Some(cx.waker().clone());
         return Poll::Pending;
     }
-    let n = state.recv.read(&shared.pool, buf.initialize_unfilled());
+    let n = state.read_recv(&shared.pool, buf.initialize_unfilled());
     buf.advance(n);
-    state.unannounced_read += n;
-    let notify = state.unannounced_read >= WINDOW_NOTIFY || state.recv.is_empty();
-    if notify {
-        state.unannounced_read = 0;
-    }
+    let notify = state.window_update_due();
     drop(state);
     if notify {
         shared.notify();
@@ -381,12 +405,8 @@ impl DirectIo for NetStream {
                 result => break result?,
             }
         };
-        state.recv.consume(&shared.pool, written);
-        state.unannounced_read += written;
-        let notify = state.unannounced_read >= WINDOW_NOTIFY || state.recv.is_empty();
-        if notify {
-            state.unannounced_read = 0;
-        }
+        state.consume_recv(&shared.pool, written);
+        let notify = state.window_update_due();
         drop(state);
         if notify {
             shared.notify();

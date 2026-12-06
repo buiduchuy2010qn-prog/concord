@@ -12,7 +12,12 @@ use concord_netstack::wire::{
 };
 use futures_util::task::AtomicWaker;
 
-use crate::device::Device;
+use crate::device::{Device, Keeper};
+use crate::options::TunOptions;
+use crate::route::fake::Recorder;
+use crate::route::{IfaceInfo, Os};
+use crate::runner::{Platform, Starting, TunDeps, TunRunner};
+use crate::stack::{Congestion, FlowSink};
 
 struct Ring {
     slots: Vec<Box<[u8]>>,
@@ -322,6 +327,58 @@ impl FakeNet {
         buf.truncate(n);
         buf
     }
+}
+
+pub use concord_netstack::ChunkPool;
+
+/// Creates a live [`ChunkPool`] registered in the same global table that [`crate::trim_pools`]
+/// drains, for cross-crate pressure and trimming tests.
+pub fn registered_chunk_pool() -> Arc<ChunkPool> {
+    ChunkPool::new_shared(concord_netstack::POOL_LIMIT_MIN)
+}
+
+struct Discard;
+
+impl FlowSink for Discard {
+    fn tcp(&self, _flow: concord_common::FlowKey, _stream: concord_common::BoxStream) {}
+
+    fn udp(
+        &self,
+        _flow: concord_common::FlowKey,
+        _payload: &[u8],
+        _reply: &Arc<dyn concord_common::UdpReply>,
+    ) {
+    }
+}
+
+/// A generation on a fake device named `tun0`, with the Linux plan of `options` applied to
+/// `recorder`.
+pub fn start_fake(options: &TunOptions, recorder: Recorder) -> io::Result<Starting> {
+    let (device, _net) = fake_device(8, 2048);
+    let iface = IfaceInfo {
+        name: "tun0".into(),
+        index: 3,
+    };
+    let platform = Platform {
+        plan: crate::route::plan(Os::Linux, options, &iface)?,
+        device_name: iface.name,
+        backend: Box::new(recorder),
+    };
+    let deps = TunDeps {
+        sink: Arc::new(Discard),
+        dns: None,
+        congestion: Congestion::Cubic,
+        exclusion: None,
+        tasks: concord_common::Tasks::current(Default::default(), Default::default()),
+    };
+    Ok(TunRunner::start_with(
+        options,
+        device,
+        Keeper::default(),
+        platform,
+        deps,
+        None,
+    ))
 }
 
 #[cfg(test)]

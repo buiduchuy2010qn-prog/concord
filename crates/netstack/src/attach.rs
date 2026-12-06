@@ -13,14 +13,19 @@ use concord_platform::{TRY_SEND_VECTORED, try_send_vectored};
 use futures_util::task::AtomicWaker;
 use tokio::net::TcpStream;
 
-use crate::buffer::ChunkPool;
+use crate::buffer::{CHUNK, ChunkPool};
 use crate::readiness::{SocketOwner, SocketReady};
 use crate::stream::{Shared, SharedState};
-use crate::tcp::{Tcb, Wakes};
+use crate::tcp::{RECV_BUFFER_MAX, Tcb, Wakes};
 
 const SLICES: usize = 8;
 
-fn try_write(socket: &Socket, parts: &[IoSlice<'_>]) -> io::Result<usize> {
+/// Whether `try_write` can run directly on a foreign callback thread without blocking locks
+/// or heap allocation. Windows `Socket::Tokio` re-registers via mio's mutex-guarded `SockState`
+/// and `update_queue` on `WouldBlock`, so this batch enables inline RX only on Linux and Android.
+pub const INLINE_WRITE_SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "android"));
+
+pub(crate) fn try_write(socket: &Socket, parts: &[IoSlice<'_>]) -> io::Result<usize> {
     match socket {
         Socket::Owned { stream, ready, .. } => ready.try_write(|| {
             if TRY_SEND_VECTORED {
@@ -294,7 +299,7 @@ impl Attachment {
             }
             // All that is queued in one write: a write cut short of it leaves a tail the socket
             // sends as its own short TSO packet while the link is the bottleneck.
-            let mut slices = [IoSlice::new(&[]); GATHER_SLICES];
+            let mut slices = [IoSlice::new(&[]); QUEUED_SLICES];
             let count = state.recv.front_slices(&mut slices);
             let slices = slices.get(..count).unwrap_or_default();
             let result = try_write(&self.socket, slices).or_else(|error| {
@@ -311,7 +316,7 @@ impl Attachment {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(written) => {
                     self.write_blocked = false;
-                    state.recv.consume(pool, written);
+                    state.consume_recv(pool, written);
                     self.link.up.fetch_add(written as u64, Ordering::Relaxed);
                     wrote = true;
                 }
@@ -319,8 +324,8 @@ impl Attachment {
                 Err(err) => return Err(err),
             }
         }
-        if wrote && tcb.window_update_due(state) {
-            tcb.request_ack();
+        if wrote {
+            tcb.on_window_update(state);
         }
         if state.recv.is_empty() && state.recv_eof && !self.write_shut {
             self.write_shut = true;
@@ -404,6 +409,7 @@ impl Drop for Handle {
 }
 
 const GATHER_SLICES: usize = 64;
+const QUEUED_SLICES: usize = RECV_BUFFER_MAX.div_ceil(CHUNK) + 1;
 
 /// In-order payload of one connection, borrowed from the host's receive buffers, that goes to
 /// its attached socket in one vectored write when the host's batch of reads ends.
@@ -430,6 +436,10 @@ impl Default for Gather<'_> {
 impl<'a> Gather<'a> {
     pub fn is_empty(&self) -> bool {
         self.count == 0
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
     }
 
     pub(crate) fn owned_by(&self, shared: &Arc<Shared>) -> bool {
@@ -480,7 +490,7 @@ impl<'a> Gather<'a> {
             Some(socket) if state.recv.is_empty() => try_write(socket, gathered).unwrap_or(0),
             _ => 0,
         };
-        state.passed += written as u64;
+        state.record_passed(written);
         let mut queued = false;
         for slice in gathered {
             let skip = written.min(slice.len());

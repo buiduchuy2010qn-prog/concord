@@ -1,8 +1,8 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use concord_common::serve::{EndpointService, OnUdp, Protocol};
-use concord_common::{Address, InboundKind, Special};
+use concord_common::serve::{OnUdp, Protocol, UdpEndpointService};
+use concord_common::{Address, Special};
 
 use crate::ListenerKind;
 
@@ -90,10 +90,11 @@ pub(crate) enum Udp {
     None,
     /// Bound beside the TCP port; failing to bind it fails the port.
     Plain,
-    /// A transparent socket, whose failure only warns, as mihomo's redirect and TProxy do.
+    /// A transparent socket; `Unsupported` degrades to TCP-only (e.g. macOS `redir-port`),
+    /// while bind or permission errors fail the port so reload can report and retry it.
     Transparent,
-    /// Handed whole to a protocol of this kind and socket key; another binds the port anew.
-    Endpoint(InboundKind, u64),
+    /// Handed whole to a protocol; its running owner decides on reload whether the socket stays.
+    Endpoint,
 }
 
 impl Sockets {
@@ -105,8 +106,9 @@ impl Sockets {
 impl Service {
     pub(crate) fn sockets(&self) -> Sockets {
         let (tcp, udp) = match self {
-            Service::Http(_) => (Tcp::Plain, Udp::None),
-            Service::Socks { udp, .. } | Service::Mixed { udp, .. } => (Tcp::Plain, plain(*udp)),
+            Service::Http(_) | Service::Socks { .. } | Service::Mixed { .. } => {
+                (Tcp::Plain, Udp::None)
+            }
             Service::Redir { udp } => (Tcp::Redirect, transparent(*udp)),
             Service::TProxy { udp } => (Tcp::TProxy, transparent(*udp)),
             Service::Tunnel { tcp, udp, .. } => (stream(*tcp), plain(*udp)),
@@ -115,16 +117,14 @@ impl Service {
                 match &protocol.udp {
                     None => Udp::None,
                     Some(OnUdp::Datagram(_)) => Udp::Plain,
-                    Some(OnUdp::Endpoint(service)) => {
-                        Udp::Endpoint(protocol.kind, service.socket_key())
-                    }
+                    Some(OnUdp::Endpoint(_)) => Udp::Endpoint,
                 },
             ),
         };
         Sockets { tcp, udp }
     }
 
-    pub(crate) fn endpoint(&self) -> Option<&Arc<dyn EndpointService>> {
+    pub(crate) fn endpoint(&self) -> Option<&UdpEndpointService> {
         match self {
             Service::Protocol(Protocol {
                 udp: Some(OnUdp::Endpoint(service)),

@@ -1,16 +1,19 @@
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+use concord_common::mesh::NameClaim;
+use concord_common::mesh::{MeshClaims, NameClaimOutcome, TAILSCALE, resolve_name_claim};
 use concord_common::query_trail::traced;
 use concord_common::scripts::RuleScriptRequest;
 use concord_common::{
-    ConnStep, CoreError, FindProcessMode, Initiator, IpVersion, LookupIps, Network, Outbound,
-    RouteState, TunnelMode,
+    Address, ConnStep, CoreError, FindProcessMode, Initiator, IpVersion, LookupIps, Network,
+    Outbound, RouteState, TunnelMode,
 };
 use concord_group::{Outbounds, Resolved, Touch};
-use concord_rules::{MatchCtx, RouteProgram, RuleRef, Step};
+use concord_rules::{MatchCtx, RouteProgram, RuleRef, Run, Step};
 use rand::seq::IndexedRandom;
 use tokio::time::timeout;
 
@@ -78,9 +81,22 @@ pub(crate) struct Decision {
     pub http_pending: bool,
     /// Whether the chain passes through a smart group, worked out once when the flow is routed.
     pub smart: bool,
+    /// The address the joined network took the flow for.
+    pub claim: Option<IpAddr>,
 }
 
 impl Decision {
+    /// Where an attempt for `flow` is aimed once the lookups it already holds are applied.
+    pub(crate) fn aim(&self, flow: &FlowState) -> Address {
+        self.claimed_target(flow.port)
+            .unwrap_or_else(|| flow.pure_address())
+    }
+
+    pub(crate) fn claimed_target(&self, port: u16) -> Option<Address> {
+        self.claim
+            .map(|ip| Address::Socket(SocketAddr::new(ip, port)))
+    }
+
     fn of(
         outbounds: &Outbounds,
         target: &str,
@@ -103,6 +119,7 @@ impl Decision {
                 exit_group,
                 rule,
                 http_pending: false,
+                claim: None,
             }),
             Resolved::Rematch(leaf) => {
                 let info = leaf.info();
@@ -117,6 +134,7 @@ impl Decision {
                     rule,
                     http_pending: false,
                     smart: false,
+                    claim: None,
                 })
             }
             Resolved::Rejected(reason) => Err(CoreError::Rejected(reason.to_string()).into()),
@@ -126,7 +144,7 @@ impl Decision {
         }
     }
 
-    fn pending(mut self, http_pending: bool) -> Self {
+    pub(crate) fn pending(mut self, http_pending: bool) -> Self {
         self.http_pending = http_pending;
         self
     }
@@ -247,6 +265,17 @@ async fn decide(
         FindProcessMode::Off => flow.process_looked_up = true,
     }
 
+    if let Some(mesh) = runtime.mesh_for(flow) {
+        if let Some(host) = flow.rule_host()
+            && let Some(owner) = route_mesh_name(host, mesh).await?
+        {
+            return mesh_decision(flow, runtime, host_key, touch, owner);
+        }
+        if let Some((ip, owner)) = held_ip(flow, mesh) {
+            return take_ip(flow, runtime, host_key, touch, ip, owner);
+        }
+    }
+
     match live.mode {
         TunnelMode::Direct => return resolve_named(runtime, flow, host_key, touch, "DIRECT"),
         TunnelMode::Global => return resolve_named(runtime, flow, host_key, touch, "GLOBAL"),
@@ -254,6 +283,66 @@ async fn decide(
     }
 
     match_rules(flow, runtime, touch, host_key).await
+}
+
+async fn route_mesh_name(host: &str, mesh: &dyn MeshClaims) -> io::Result<Option<Arc<str>>> {
+    match resolve_name_claim(mesh, host, DNS_TIMEOUT).await {
+        // T4 (§13.7 ⑨): a tailnet name that stays Unsettled/Guarded past DNS_TIMEOUT routes to
+        // TAILSCALE (fail-closed) rather than leaking to DIRECT/MATCH.
+        NameClaimOutcome::Claimed | NameClaimOutcome::TimedOut => Ok(Some(Arc::from(host))),
+        NameClaimOutcome::Withdrawn => Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "tailnet claim was withdrawn during handover",
+        )),
+        NameClaimOutcome::NotMine => Ok(None),
+    }
+}
+
+/// The peer or route that holds the flow's address. A flow with only a name outside the
+/// network is not looked up for it: the rules' lookup, or the answer a DIRECT attempt is sent
+/// to (`target::prepare`), is judged instead.
+fn held_ip(flow: &FlowState, mesh: &dyn MeshClaims) -> Option<(IpAddr, Arc<str>)> {
+    let ip = flow.dst_ip?;
+    Some((ip, mesh.addr(ip)?))
+}
+
+/// The accepted subnet route that holds the address the rules looked up; a peer's stays theirs.
+fn routed_ip(flow: &FlowState, mesh: &dyn MeshClaims) -> Option<(IpAddr, Arc<str>)> {
+    let ip = flow.dst_ip?;
+    Some((ip, mesh.subnet(ip)?))
+}
+
+/// The joined network takes the flow for `ip`, which `owner` holds: the flow keeps its name,
+/// and the decision's claim is the address dialed and reported.
+pub(crate) fn take_ip(
+    flow: &FlowState,
+    runtime: &Runtime,
+    host_key: Option<&str>,
+    touch: Touch,
+    ip: IpAddr,
+    owner: Arc<str>,
+) -> io::Result<Decision> {
+    let mut decision = mesh_decision(flow, runtime, host_key, touch, owner)?;
+    decision.claim = Some(ip);
+    Ok(decision)
+}
+
+fn mesh_decision(
+    flow: &FlowState,
+    runtime: &Runtime,
+    host_key: Option<&str>,
+    touch: Touch,
+    owner: Arc<str>,
+) -> io::Result<Decision> {
+    let resolved = runtime
+        .outbounds
+        .resolve(TAILSCALE, &flow.meta, host_key, touch);
+    let rule = MatchedRule {
+        type_name: Arc::from("Tailscale"),
+        payload: owner,
+        index: None,
+    };
+    Decision::of(&runtime.outbounds, TAILSCALE, resolved, Some(rule))
 }
 
 fn resolve_named(
@@ -273,12 +362,29 @@ async fn match_rules(
     touch: Touch,
     host_key: Option<&str>,
 ) -> io::Result<Decision> {
+    let mut run = if touch == Touch::Yes {
+        runtime.program.start()
+    } else {
+        runtime.program.start_uncounted()
+    };
+    let decision = walk_rules(&mut run, flow, runtime, touch, host_key).await;
+    let (observed, http_pending) = run.finish();
+    flow.observed = observed;
+    decision.map(|decision| decision.pending(http_pending))
+}
+
+async fn walk_rules<'a>(
+    run: &mut Run<'a>,
+    flow: &mut FlowState,
+    runtime: &'a Runtime,
+    touch: Touch,
+    host_key: Option<&str>,
+) -> io::Result<Decision> {
     let ctx = MatchCtx {
         geo: &runtime.geo,
         dscp: flow.dscp,
     };
     let mut state = flow.route_state();
-    let mut run = runtime.program.start();
     if state.special_rules.is_some() {
         run.restart(state.special_rules.as_deref());
     }
@@ -286,14 +392,16 @@ async fn match_rules(
     loop {
         match run.step(&flow.meta, &state, &ctx) {
             Step::Done => {
-                flow.observed = run.take_observed();
-                return resolve_named(runtime, flow, host_key, touch, "DIRECT")
-                    .map(|decision| decision.pending(run.http_pending()));
+                return resolve_named(runtime, flow, host_key, touch, "DIRECT");
             }
             Step::NeedIp => {
                 resolve_rule_ip(flow, runtime).await;
                 state.ip = flow.dst_ip;
                 state.ip_resolved = true;
+                let mesh = runtime.mesh_for(flow);
+                if let Some((ip, owner)) = mesh.and_then(|mesh| routed_ip(flow, mesh)) {
+                    return take_ip(flow, runtime, host_key, touch, ip, owner);
+                }
             }
             Step::NeedProcess => {
                 lookup_process(flow, runtime).await;
@@ -314,7 +422,6 @@ async fn match_rules(
                             run.restart(state.special_rules.as_deref());
                             continue;
                         }
-                        flow.observed = run.take_observed();
                         let name = leaf.info().name.clone();
                         let matched = matched_rule(&runtime.program, rule);
                         return Decision::of(
@@ -322,8 +429,7 @@ async fn match_rules(
                             &name,
                             Resolved::Rematch(leaf),
                             Some(matched),
-                        )
-                        .map(|decision| decision.pending(run.http_pending()));
+                        );
                     }
                     Resolved::Unknown | Resolved::Pass => {
                         run.skip();
@@ -353,10 +459,8 @@ async fn match_rules(
                 } else {
                     candidate
                 };
-                flow.observed = run.take_observed();
                 let matched = matched_rule(&runtime.program, rule);
-                return Decision::of(&runtime.outbounds, target, resolved, Some(matched))
-                    .map(|decision| decision.pending(run.http_pending()));
+                return Decision::of(&runtime.outbounds, target, resolved, Some(matched));
             }
         }
     }
@@ -403,6 +507,10 @@ fn pick_ip(ips: &LookupIps) -> Option<IpAddr> {
     pool.choose(&mut rand::rng()).copied()
 }
 
+fn every(ips: &LookupIps) -> impl Iterator<Item = IpAddr> + '_ {
+    ips.v4.iter().chain(&ips.v6).copied()
+}
+
 async fn resolve_rule_ip(flow: &mut FlowState, runtime: &Runtime) {
     flow.ip_resolved = true;
     let Some(host) = flow.host.clone() else {
@@ -410,19 +518,19 @@ async fn resolve_rule_ip(flow: &mut FlowState, runtime: &Runtime) {
     };
     flow.timing.mark(ConnStep::DnsStart);
     let lookup = runtime.dns_lookup(flow, &host, IpVersion::Dual, Initiator::Rule);
-    let (looked_up, queries) = traced(timeout(DNS_TIMEOUT, lookup)).await;
+    let (found, queries) = traced(timeout(DNS_TIMEOUT, lookup)).await;
     flow.timing.mark(ConnStep::DnsEnd);
     flow.note_queries(queries);
-    match looked_up {
+    match found {
         Ok(Ok(ips)) => {
             flow.dst_ip = pick_ip(&ips);
-            flow.resolved = ips.v4.iter().chain(&ips.v6).copied().collect();
-            if let Some(ip) = flow.dst_ip {
-                tracing::debug!("[DNS] {host} --> {ip}");
-            }
+            flow.resolved = every(&ips).collect();
         }
         Ok(Err(err)) => tracing::debug!("[DNS] resolve {host} error: {err}"),
         Err(_) => tracing::debug!("[DNS] resolve {host} error: timeout"),
+    }
+    if let Some(ip) = flow.dst_ip {
+        tracing::debug!("[DNS] {host} --> {ip}");
     }
 }
 
@@ -471,5 +579,52 @@ mod tests {
         let only_v6 = LookupIps { v4: Vec::new(), v6 };
         assert_eq!(pick_ip(&only_v6), Some("2001:db8::1".parse().unwrap()));
         assert_eq!(pick_ip(&LookupIps::default()), None);
+    }
+
+    struct StuckUnsettledMesh;
+
+    #[async_trait::async_trait]
+    impl MeshClaims for StuckUnsettledMesh {
+        fn name(&self, host: &str) -> NameClaim {
+            if host.ends_with(".corp.example") {
+                NameClaim::Unsettled
+            } else {
+                NameClaim::No
+            }
+        }
+
+        fn addr(&self, _ip: IpAddr) -> Option<Arc<str>> {
+            None
+        }
+
+        fn subnet(&self, _ip: IpAddr) -> Option<Arc<str>> {
+            None
+        }
+
+        fn has_subnets(&self) -> bool {
+            false
+        }
+
+        async fn settled(&self) {
+            std::future::pending::<()>().await;
+        }
+
+        async fn answer(&self, _host: &str, _query: &[u8]) -> io::Result<Vec<u8>> {
+            Err(io::Error::from(io::ErrorKind::NotConnected))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unsettled_name_past_dns_timeout_remains_claimed_t4() {
+        let mesh = StuckUnsettledMesh;
+        assert_eq!(
+            route_mesh_name("db.corp.example", &mesh).await.unwrap(),
+            Some(Arc::from("db.corp.example")),
+            "T4: name still Unsettled after DNS_TIMEOUT must remain claimed for TAILSCALE"
+        );
+        assert_eq!(
+            route_mesh_name("public.example", &mesh).await.unwrap(),
+            None
+        );
     }
 }

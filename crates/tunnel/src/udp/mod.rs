@@ -1,46 +1,50 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::poll_fn;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io;
 use std::marker::PhantomData;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use concord_common::addr::unmap;
-use concord_common::packet::{Datagram, PacketSession, RecvBatch, recv_packet, send_packet};
+use concord_common::packet::{Datagram, PacketSession, RecvBatch, recv_packet};
 use concord_common::sync::{lock, read, write};
+use concord_common::task::until_cancelled;
 use concord_common::{
-    Address, ConnEnd, ConnStep, DialCx, EndReason, FlowMeta, Initiator, Outbound, PacketBuf,
-    UdpFlow, UdpPayload, UdpReply,
+    Address, ConnEnd, ConnStep, EndReason, FlowMeta, Outbound, PacketBuf, UdpFlow, UdpPayload,
+    UdpReply,
 };
 use concord_group::Touch;
 use dashmap::DashMap;
-use tokio::sync::{Notify, OnceCell};
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::sync::Notify;
+#[cfg(test)]
+use tokio::time::timeout;
+use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
+pub(crate) use self::assoc::open_assoc;
 pub(crate) use self::batch::BatchRound;
-use self::batch::{
-    batch_target, flush_batch, forget_round_flow, is_staged, stage, take_round_flow,
-};
+use self::batch::{flush_batch, forget_round_flow, is_staged, stage, take_round_flow};
 pub(crate) use self::nat::{UdpNat, handle};
+#[cfg(test)]
 use self::recv::{adopt, receive_loop};
-use self::session::{
-    end_session, enqueue, idle, is_gone, poll_inline, send, send_failed, session_for,
-};
+use self::session::{Overflow, hand_over, is_gone, poll_inline, send_failed, session_for};
 use self::sweep::start_scanner;
 use crate::flow::{FlowState, pre_handle};
 use crate::route::{Decision, route};
 use crate::runtime::{Inner, Runtime};
-use crate::sniff::{QUIC_WAIT, QuicSniffer, UdpSniff};
+use crate::sniff::{QUIC_WAIT, QuicPlan, QuicSniffer, SniffOutcome};
 use crate::table::{Registration, Tracked};
+use crate::target::datagram_target;
 use crate::tcp::{failed_record, new_record, server_host};
 
+mod assoc;
 mod batch;
 mod nat;
 mod recv;
@@ -71,26 +75,40 @@ struct FlowId {
     dst: Address,
 }
 
+impl FlowId {
+    fn of(flow: &UdpFlow<'_>) -> Self {
+        Self {
+            src: nat_src(flow.src, flow.conn),
+            conn: flow.conn,
+            dst: flow.dst.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct SessionKey {
     src: SocketAddr,
     conn: u64,
     outbound: usize,
-    /// Set only for DIRECT, whose socket has one address family.
-    v6: Option<bool>,
+    exit: Exit,
     /// Set only for a protocol whose session is bound to one destination.
     dst: Option<Address>,
 }
 
-struct Ready {
-    session: Arc<Session>,
-    target: Address,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Exit {
+    /// A socket of the device carries one address family.
+    Device {
+        v6: bool,
+    },
+    Leaf,
+    Tailscale,
 }
 
 /// A read buffer is 64 KiB whatever the datagram, so a waiting packet keeps only its bytes.
 enum Queued {
     Bytes(Box<[u8]>),
-    /// The session returned `Pending` on this one and expects it back as it left it.
+    /// Already polled once, so it is a packet buffer and needs no second copy.
     Polled(PacketBuf),
 }
 
@@ -107,40 +125,287 @@ impl Queued {
     }
 }
 
+pub(super) struct CloseEpoch {
+    pub(super) closes: u64,
+    pub(super) closing: CancellationToken,
+}
+
+impl CloseEpoch {
+    pub(super) fn capture(inner: &Inner) -> Self {
+        let closes = inner.table.closes();
+        let mut closing = inner.table.closing();
+        if inner.table.closes() != closes {
+            closing = CancellationToken::new();
+            closing.cancel();
+        }
+        CloseEpoch { closes, closing }
+    }
+}
+
+#[derive(Default)]
+enum SniffState {
+    #[default]
+    Idle,
+    Waiting {
+        sniffer: Box<QuicSniffer>,
+        deadline: Instant,
+    },
+    Done(SniffOutcome),
+}
+
+impl SniffState {
+    /// Returns the discarded `SniffState` when sniffing ends so any `Arc<Policy>` drops outside
+    /// `flow.pending` and the caller wakes `flow.sniffed`.
+    fn feed(&mut self, payload: &[u8]) -> Option<SniffState> {
+        let SniffState::Waiting { sniffer, deadline } = self else {
+            return None;
+        };
+        if Instant::now() >= *deadline {
+            return Some(std::mem::replace(self, SniffState::Idle));
+        }
+        sniffer.feed(payload);
+        if !sniffer.finished() {
+            return None;
+        }
+        let mut prev = std::mem::replace(self, SniffState::Idle);
+        if let SniffState::Waiting { sniffer, deadline } = &mut prev
+            && Instant::now() < *deadline
+            && let Some(outcome) = sniffer.take_outcome()
+        {
+            *self = SniffState::Done(outcome);
+        }
+        Some(prev)
+    }
+}
+
+struct FlowBinding {
+    session: Arc<Session>,
+    id: FlowId,
+    restore: Option<(IpAddr, IpAddr)>,
+}
+
+enum ActiveState {
+    Bound,
+    Ready(SocketAddr),
+}
+
+enum FlowPhase {
+    Setting,
+    Active(FlowBinding, ActiveState),
+    Retired,
+}
+
+#[derive(Default)]
 struct Pending {
     queue: VecDeque<Queued>,
-    sniffer: Option<Box<QuicSniffer>>,
+    sniff: SniffState,
 }
 
 struct Flow {
-    ready: OnceLock<Ready>,
+    phase: RwLock<FlowPhase>,
     pending: Mutex<Pending>,
     sniffed: Notify,
     last_active: AtomicU32,
 }
 
 impl Flow {
-    /// A session outlives its idle flows, and a busy one sees many destinations.
-    fn detach(&self, id: &FlowId) {
-        if let Some(ready) = self.ready.get() {
-            lock(&ready.session.flows).remove(id);
+    fn new(now: u32, sniff: SniffState) -> Arc<Self> {
+        Arc::new(Flow {
+            phase: RwLock::new(FlowPhase::Setting),
+            pending: Mutex::new(Pending {
+                sniff,
+                ..Pending::default()
+            }),
+            sniffed: Notify::new(),
+            last_active: AtomicU32::new(now),
+        })
+    }
+
+    fn check_ready(&self) -> ControlFlow<Option<(Arc<Session>, SocketAddr)>> {
+        match &*read(&self.phase) {
+            FlowPhase::Active(b, ActiveState::Ready(t)) => {
+                ControlFlow::Break(Some((b.session.clone(), *t)))
+            }
+            FlowPhase::Retired => ControlFlow::Break(None),
+            FlowPhase::Setting | FlowPhase::Active(_, ActiveState::Bound) => {
+                ControlFlow::Continue(())
+            }
+        }
+    }
+
+    fn ready_or_queue(&self, now: u32, payload: &[u8]) -> Option<(Arc<Session>, SocketAddr)> {
+        self.last_active.store(now, Ordering::Relaxed);
+        if let ControlFlow::Break(res) = self.check_ready() {
+            return res;
+        }
+        let mut pending = lock(&self.pending);
+        if let ControlFlow::Break(res) = self.check_ready() {
+            return res;
+        }
+        let discarded = pending.sniff.feed(payload);
+        if pending.queue.len() < PENDING_CAPACITY {
+            pending.queue.push_back(Queued::unsent(payload));
+        }
+        drop(pending);
+        if let Some(discarded) = discarded {
+            drop(discarded);
+            self.sniffed.notify_one();
+        }
+        None
+    }
+
+    fn take_for_retire(&self) -> Option<FlowBinding> {
+        match std::mem::replace(&mut *write(&self.phase), FlowPhase::Retired) {
+            FlowPhase::Active(binding, _) => Some(binding),
+            FlowPhase::Setting | FlowPhase::Retired => None,
+        }
+    }
+
+    fn finish_retire(&self, binding: Option<FlowBinding>) {
+        let prev = std::mem::take(&mut *lock(&self.pending));
+        drop(prev);
+        self.sniffed.notify_waiters();
+        if let Some(FlowBinding {
+            session,
+            id,
+            restore,
+        }) = binding
+        {
+            if let Some(flows) = lock(&session.flows).as_mut()
+                && flows
+                    .get(&id)
+                    .is_some_and(|cur| std::ptr::eq(cur.as_ptr(), self))
+            {
+                flows.remove(&id);
+            }
+            if let Some((target, origin)) = restore {
+                session.restore.remove(target, origin);
+            }
         }
     }
 }
 
+enum SessionSlot {
+    Connecting(Arc<CancellationToken>),
+    Ready(Arc<Session>),
+}
+
+impl SessionSlot {
+    fn ready(&self) -> Option<&Arc<Session>> {
+        match self {
+            SessionSlot::Ready(s) => Some(s),
+            SessionSlot::Connecting(_) => None,
+        }
+    }
+
+    fn is_ready_ptr(&self, session: &Session) -> bool {
+        self.ready()
+            .is_some_and(|cur| std::ptr::eq(Arc::as_ptr(cur), session))
+    }
+}
+
+enum SessionReply {
+    Shared(ArcSwap<Arc<dyn UdpReply>>),
+    Dedicated(Arc<dyn UdpReply>),
+}
+
+impl SessionReply {
+    fn open(reply: &Arc<dyn UdpReply>) -> Self {
+        match reply.open_session() {
+            Some(dedicated) => Self::Dedicated(dedicated),
+            None => Self::Shared(ArcSwap::from_pointee(reply.clone())),
+        }
+    }
+
+    fn load(&self) -> Arc<dyn UdpReply> {
+        match self {
+            Self::Shared(slot) => Arc::clone(&slot.load()),
+            Self::Dedicated(reply) => reply.clone(),
+        }
+    }
+
+    fn update(&self, reply: &Arc<dyn UdpReply>) {
+        if let Self::Shared(slot) = self
+            && !Arc::ptr_eq(&**slot.load(), reply)
+        {
+            slot.store(Arc::new(reply.clone()));
+        }
+    }
+
+    fn session_ended(&self) {
+        match self {
+            Self::Shared(slot) => slot.load().session_ended(),
+            Self::Dedicated(reply) => reply.session_ended(),
+        }
+    }
+}
+
+/// The addresses replies are renamed back to, per address they were sent to.
+#[derive(Default)]
+struct Restores {
+    map: RwLock<HashMap<IpAddr, Vec<(IpAddr, usize)>>>,
+    /// Written only under `map`; keeps a session without renames off the lock.
+    any: AtomicBool,
+}
+
+impl Restores {
+    fn add(&self, target: IpAddr, origin: IpAddr) {
+        let mut map = write(&self.map);
+        let list = map.entry(target).or_default();
+        if let Some((_, count)) = list.iter_mut().find(|(ip, _)| *ip == origin) {
+            *count += 1;
+        } else {
+            list.push((origin, 1));
+        }
+        self.any.store(true, Ordering::Release);
+    }
+
+    fn remove(&self, target: IpAddr, origin: IpAddr) {
+        let mut map = write(&self.map);
+        if let Some(list) = map.get_mut(&target)
+            && let Some(pos) = list.iter().position(|(ip, _)| *ip == origin)
+        {
+            if list[pos].1 == 1 {
+                list.remove(pos);
+            } else {
+                list[pos].1 -= 1;
+            }
+            if list.is_empty() {
+                map.remove(&target);
+            }
+        }
+        if map.is_empty() {
+            *map = HashMap::new();
+            self.any.store(false, Ordering::Release);
+        }
+    }
+
+    fn origin(&self, ip: IpAddr) -> IpAddr {
+        if !self.any.load(Ordering::Acquire) {
+            return ip;
+        }
+        read(&self.map)
+            .get(&ip)
+            .and_then(|list| list.first())
+            .map_or(ip, |(origin, _)| *origin)
+    }
+}
+
 struct Session {
+    /// The association the session was made for, whose close is why it ends.
+    scope: Option<CancellationToken>,
     key: SessionKey,
+    /// Holds the allocation `key.outbound` is the address of, so no later outbound gets it.
+    _leaf: Weak<dyn Outbound>,
     inner: Arc<dyn PacketSession>,
     registration: Registration,
-    reply: ArcSwap<Arc<dyn UdpReply>>,
+    reply: SessionReply,
     first_target: SocketAddr,
-    restore: RwLock<HashMap<IpAddr, IpAddr>>,
-    has_restore: AtomicBool,
-    flows: Mutex<HashSet<FlowId>>,
+    restore: Restores,
+    /// `None` once the session has retired in `UdpNat::end_session`, rejecting late bindings.
+    flows: Mutex<Option<HashMap<FlowId, Weak<Flow>>>>,
     last_active: AtomicU32,
-    overflow: Mutex<VecDeque<(Queued, Address)>>,
-    overflow_len: AtomicUsize,
-    sender_running: AtomicBool,
+    overflow: Overflow,
     ended: AtomicBool,
     /// Woken when an adopted session ends, so its writer polls it once more and drops it.
     replies: Mutex<Option<Waker>>,
@@ -148,17 +413,15 @@ struct Session {
 
 impl Session {
     fn update_reply(&self, reply: &Arc<dyn UdpReply>) {
-        if !Arc::ptr_eq(&**self.reply.load(), reply) {
-            self.reply.store(Arc::new(reply.clone()));
-        }
+        self.reply.update(reply);
     }
 
-    fn map_target(&self, target: IpAddr, origin: IpAddr) {
+    fn map_target(&self, target: IpAddr, origin: IpAddr) -> bool {
         if target == origin {
-            return;
+            return false;
         }
-        write(&self.restore).entry(target).or_insert(origin);
-        self.has_restore.store(true, Ordering::Release);
+        self.restore.add(target, origin);
+        true
     }
 
     fn restored(&self, from: &Address) -> Address {
@@ -167,16 +430,28 @@ impl Session {
             Address::Domain(..) => self.first_target,
         };
         let ip = unmap(addr.ip());
-        let ip = if self.has_restore.load(Ordering::Acquire) {
-            read(&self.restore).get(&ip).copied().unwrap_or(ip)
-        } else {
-            ip
-        };
+        let ip = self.restore.origin(ip);
         Address::Socket(SocketAddr::new(ip, addr.port()))
     }
 
     fn close(&self) {
         self.registration.tracked().record.close();
+    }
+
+    /// Asked before each send or reply write starts. `ConnRecord::close` sets `closed` before it
+    /// cancels the token; only an association's close reaches the token alone, and reading
+    /// the token takes its lock.
+    fn cancelled(&self) -> bool {
+        let record = &self.registration.tracked().record;
+        record.is_closed() || (self.scope.is_some() && record.cancel.is_cancelled())
+    }
+
+    fn claim_end(&self, remove_slot: impl FnOnce()) -> bool {
+        let first = !self.ended.swap(true, Ordering::AcqRel);
+        if first {
+            remove_slot();
+        }
+        first
     }
 
     fn end(&self, end: ConnEnd) {
@@ -194,10 +469,12 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use std::sync::atomic::AtomicUsize;
     use std::task::Poll;
 
     use concord_common::{
-        ConnRecord, InboundInfo, InboundKind, Network, NullSink, Replies, ReplyOut, ReplySource,
+        ConnRecord, InboundInfo, InboundKind, Network, NullSink, Outbound, Replies, ReplyOut,
+        ReplySource,
     };
     use concord_net::LoopbackGuard;
     use tokio::time::sleep;
@@ -206,19 +483,20 @@ mod tests {
 
     use super::batch::{BATCH, BATCH_DATAGRAMS};
     use super::nat::deliver;
-    use super::session::drain_overflow;
     use super::session::retire;
     use super::*;
     use crate::runtime::Tunnel;
     use crate::table::ConnTable;
 
     mod alloc;
+    mod assoc;
+    mod lifecycle;
 
     #[tokio::test]
     async fn a_flow_named_by_its_connection_follows_the_client_and_no_other_connection() {
         let (tunnel, inner) = inner();
         tunnel.set_status(crate::runtime::TunnelStatus::Running);
-        let session = session(&inner, batching(), Arc::default(), 1);
+        let session = session(&inner, batching(), Arc::default());
         let id = FlowId {
             src: nat_src(source(), 7),
             conn: 7,
@@ -242,7 +520,7 @@ mod tests {
             UdpPayload::Borrowed(b"x"),
             &moved,
         );
-        assert!(Arc::ptr_eq(&**session.reply.load(), &moved));
+        assert!(Arc::ptr_eq(&session.reply.load(), &moved));
 
         let stranger: Arc<dyn UdpReply> = Arc::new(Client::default());
         handle(
@@ -251,7 +529,7 @@ mod tests {
             UdpPayload::Borrowed(b"y"),
             &stranger,
         );
-        assert!(Arc::ptr_eq(&**session.reply.load(), &moved));
+        assert!(Arc::ptr_eq(&session.reply.load(), &moved));
     }
 
     #[derive(Default)]
@@ -290,7 +568,6 @@ mod tests {
         ) -> Poll<io::Result<()>> {
             std::task::ready!(self.poll_budget(cx));
             if self.stall_once.swap(false, Ordering::Relaxed) {
-                pkt.prepend(1).copy_from_slice(b"h");
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
@@ -469,27 +746,35 @@ mod tests {
         Address::Socket("1.1.1.1:53".parse().unwrap())
     }
 
+    fn socket_of(dst: &Address) -> SocketAddr {
+        dst.ip().map(|ip| SocketAddr::new(ip, dst.port())).unwrap()
+    }
+
     fn inner() -> (Tunnel, Arc<Inner>) {
-        let table = ConnTable::new(Arc::new(NullSink), Default::default());
-        let tunnel = Tunnel::new(table, LoopbackGuard::new(false), Default::default());
+        let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
+        let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
         let inner = tunnel.inner().clone();
         (tunnel, inner)
     }
 
-    fn session(
-        inner: &Inner,
-        wire: Arc<Wire>,
-        client: Arc<Client>,
-        outbound: usize,
-    ) -> Arc<Session> {
-        session_with(inner, wire, client, outbound)
+    fn session(inner: &Inner, wire: Arc<Wire>, client: Arc<Client>) -> Arc<Session> {
+        session_with(inner, wire, client)
     }
 
     fn session_with(
         inner: &Inner,
         wire: Arc<dyn PacketSession>,
         client: Arc<dyn UdpReply>,
-        outbound: usize,
+    ) -> Arc<Session> {
+        let leaf: Arc<dyn Outbound> = lifecycle::GateOutbound::arc(false, []);
+        session_through(inner, wire, client, &leaf)
+    }
+
+    fn session_through(
+        inner: &Inner,
+        wire: Arc<dyn PacketSession>,
+        client: Arc<dyn UdpReply>,
+        leaf: &Arc<dyn Outbound>,
     ) -> Arc<Session> {
         let state = FlowState::new(FlowMeta {
             dscp: 0,
@@ -510,50 +795,45 @@ mod tests {
         let key = SessionKey {
             src: source(),
             conn: 0,
-            outbound,
-            v6: None,
+            outbound: Arc::as_ptr(leaf).cast::<()>() as usize,
+            exit: Exit::Leaf,
             dst: None,
         };
         let session = Arc::new(Session {
+            scope: None,
             key: key.clone(),
+            _leaf: Arc::downgrade(leaf),
             inner: wire,
             registration: inner.table.register(record, 0),
-            reply: ArcSwap::from_pointee(client),
+            reply: SessionReply::Shared(ArcSwap::from_pointee(client)),
             first_target: "1.1.1.1:53".parse().unwrap(),
-            restore: RwLock::new(HashMap::new()),
-            has_restore: AtomicBool::new(false),
-            flows: Mutex::new(HashSet::new()),
+            restore: Restores::default(),
+            flows: Mutex::new(Some(HashMap::new())),
             last_active: AtomicU32::new(0),
-            overflow: Mutex::new(VecDeque::new()),
-            overflow_len: AtomicUsize::new(0),
-            sender_running: AtomicBool::new(false),
+            overflow: Overflow::default(),
             ended: AtomicBool::new(false),
             replies: Mutex::new(None),
         });
         inner
             .nat
             .slots
-            .insert(key, Arc::new(OnceCell::new_with(Some(session.clone()))));
+            .insert(key, SessionSlot::Ready(session.clone()));
         let id = FlowId {
             src: source(),
             conn: 0,
             dst: target(),
         };
-        lock(&session.flows).insert(id.clone());
-        inner.nat.flows.insert(id, pending_flow());
+        let flow = pending_flow();
+        lock(&session.flows)
+            .as_mut()
+            .unwrap()
+            .insert(id.clone(), Arc::downgrade(&flow));
+        inner.nat.flows.insert(id, flow);
         session
     }
 
     fn pending_flow() -> Arc<Flow> {
-        Arc::new(Flow {
-            ready: OnceLock::new(),
-            pending: Mutex::new(Pending {
-                queue: VecDeque::new(),
-                sniffer: None,
-            }),
-            sniffed: Notify::new(),
-            last_active: AtomicU32::new(0),
-        })
+        Flow::new(0, SniffState::Idle)
     }
 
     #[test]
@@ -567,7 +847,7 @@ mod tests {
                     dst: target(),
                 };
                 let flow = pending_flow();
-                nat.insert(id.clone(), flow.clone());
+                let _ = nat.get_or_create_flow(id.clone(), || flow.clone());
                 (id, flow)
             })
             .collect();
@@ -581,16 +861,23 @@ mod tests {
     }
 
     fn ready_flow(session: &Arc<Session>) -> Arc<Flow> {
-        let ready = OnceLock::new();
-        let _ = ready.set(Ready {
-            session: session.clone(),
-            target: target(),
-        });
+        let id = FlowId {
+            src: source(),
+            conn: 0,
+            dst: target(),
+        };
         Arc::new(Flow {
-            ready,
+            phase: RwLock::new(FlowPhase::Active(
+                FlowBinding {
+                    session: session.clone(),
+                    id,
+                    restore: None,
+                },
+                ActiveState::Ready(socket_of(&target())),
+            )),
             pending: Mutex::new(Pending {
                 queue: VecDeque::new(),
-                sniffer: None,
+                sniff: SniffState::Idle,
             }),
             sniffed: Notify::new(),
             last_active: AtomicU32::new(0),
@@ -604,6 +891,10 @@ mod tests {
         assert!(wire.closed.load(Ordering::Relaxed));
     }
 
+    fn send(inner: &Arc<Inner>, session: &Arc<Session>, payload: UdpPayload<'_>, target: &Address) {
+        session::send(inner, session, payload, socket_of(target));
+    }
+
     #[tokio::test]
     async fn a_send_into_a_dead_session_removes_it_from_the_table() {
         let (_tunnel, inner) = inner();
@@ -611,7 +902,7 @@ mod tests {
             send_error: Some(io::ErrorKind::BrokenPipe),
             ..Wire::default()
         });
-        let session = session(&inner, wire.clone(), Arc::default(), 1);
+        let session = session(&inner, wire.clone(), Arc::default());
 
         send(&inner, &session, UdpPayload::Borrowed(b"x"), &target());
 
@@ -625,13 +916,13 @@ mod tests {
             stall_once: AtomicBool::new(true),
             ..Wire::default()
         });
-        let session = session(&inner, wire.clone(), Arc::default(), 1);
+        let session = session(&inner, wire.clone(), Arc::default());
 
         for payload in [b"a", b"b", b"c"] {
             send(&inner, &session, UdpPayload::Borrowed(payload), &target());
         }
         {
-            let overflow = lock(&session.overflow);
+            let overflow = lock(&session.overflow.queue);
             assert!(matches!(overflow[0].0, Queued::Polled(_)));
             assert!(
                 overflow
@@ -652,7 +943,7 @@ mod tests {
         assert_eq!(
             *lock(&wire.sent),
             [
-                (headroom - 1, b"ha".to_vec()),
+                (headroom, b"a".to_vec()),
                 (headroom, b"b".to_vec()),
                 (headroom, b"c".to_vec()),
             ]
@@ -664,12 +955,18 @@ mod tests {
         let (_tunnel, inner) = inner();
         let wire = Arc::new(Wire {
             send_error: Some(io::ErrorKind::BrokenPipe),
+            stall_once: AtomicBool::new(true),
             ..Wire::default()
         });
-        let session = session(&inner, wire.clone(), Arc::default(), 1);
-        lock(&session.overflow).push_back((Queued::Bytes(b"x".as_slice().into()), target()));
-
-        drain_overflow(inner.clone(), session.clone()).await;
+        let session = session(&inner, wire.clone(), Arc::default());
+        send(&inner, &session, UdpPayload::Borrowed(b"x"), &target());
+        timeout(Duration::from_secs(5), async {
+            while !wire.closed.load(Ordering::Relaxed) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
 
         assert_retired(&inner, &session, &wire);
     }
@@ -681,7 +978,7 @@ mod tests {
             send_error: Some(io::ErrorKind::PermissionDenied),
             ..Wire::default()
         });
-        let session = session(&inner, wire, Arc::default(), 1);
+        let session = session(&inner, wire, Arc::default());
 
         send(&inner, &session, UdpPayload::Borrowed(b"x"), &target());
 
@@ -692,13 +989,14 @@ mod tests {
     #[tokio::test]
     async fn dropping_a_session_leaves_the_slot_of_its_replacement() {
         let (_tunnel, inner) = inner();
-        let old = session(&inner, Arc::default(), Arc::default(), 1);
-        let new = session(&inner, Arc::default(), Arc::default(), 1);
+        let leaf: Arc<dyn Outbound> = lifecycle::GateOutbound::arc(false, []);
+        let through = || session_through(&inner, batching(), Arc::new(Client::default()), &leaf);
+        let (old, new) = (through(), through());
 
-        inner.nat.drop_session(&old);
+        inner.nat.end_session(&old);
 
         let slot = inner.nat.slots.get(&new.key).unwrap();
-        assert!(Arc::ptr_eq(slot.get().unwrap(), &new));
+        assert!(Arc::ptr_eq(slot.ready().unwrap(), &new));
     }
 
     async fn run_replies(failure: io::ErrorKind) -> (Arc<Client>, bool, Arc<Inner>) {
@@ -707,7 +1005,7 @@ mod tests {
         lock(&wire.incoming).extend([target(), target()]);
         let client = Arc::new(Client::default());
         lock(&client.failures).push_back(failure);
-        let session = session(&inner, wire, client.clone(), 1);
+        let session = session(&inner, wire, client.clone());
         let task = tokio::spawn(receive_loop(inner.clone(), session.clone()));
         let _ = timeout(Duration::from_millis(200), async {
             while client.written.load(Ordering::Relaxed) < 2 {
@@ -730,7 +1028,7 @@ mod tests {
         let wire = Arc::new(Wire::default());
         lock(&wire.incoming).push_back(target());
         let client = Arc::new(Client::default());
-        let session = session(&inner, wire, client.clone(), 1);
+        let session = session(&inner, wire, client.clone());
         inner.nat.clock.store(42, Ordering::Relaxed);
         let id = FlowId {
             src: source(),
@@ -785,7 +1083,7 @@ mod tests {
         });
         let from = SocketAddr::from(([1, 1, 1, 1], 53));
         lock(&wire.arriving).extend(payloads.iter().map(|payload| (payload.to_vec(), from)));
-        let session = session(&inner, wire, client.clone(), 1);
+        let session = session(&inner, wire, client.clone());
         let task = tokio::spawn(receive_loop(inner.clone(), session.clone()));
         let _ = timeout(Duration::from_secs(5), async {
             while lock(&client.payloads).len() < want && !task.is_finished() {
@@ -883,7 +1181,7 @@ mod tests {
     async fn a_rounds_datagrams_leave_together_when_the_round_ends() {
         let (_tunnel, inner) = inner();
         let wire = batching();
-        let session = session(&inner, wire.clone(), Arc::default(), 1);
+        let session = session(&inner, wire.clone(), Arc::default());
 
         let round = BatchRound::begin(&inner);
         for payload in [b"a", b"b", b"c"] {
@@ -913,7 +1211,7 @@ mod tests {
     async fn outside_a_round_each_datagram_leaves_at_once() {
         let (_tunnel, inner) = inner();
         let wire = batching();
-        let session = session(&inner, wire.clone(), Arc::default(), 1);
+        let session = session(&inner, wire.clone(), Arc::default());
 
         send(&inner, &session, UdpPayload::Borrowed(b"a"), &target());
 
@@ -929,7 +1227,7 @@ mod tests {
             budgeted: true,
             ..Wire::default()
         });
-        let session = session(&inner, wire.clone(), Arc::default(), 1);
+        let session = session(&inner, wire.clone(), Arc::default());
 
         tokio::spawn(async move {
             poll_fn(|cx| {
@@ -950,7 +1248,7 @@ mod tests {
 
             assert_eq!(per_packet(&wire), [b"a".to_vec()]);
             assert_eq!(payloads(&wire), [vec![b"b".to_vec(), b"c".to_vec()]]);
-            assert!(idle(&session));
+            assert!(session.overflow.idle());
         })
         .await
         .unwrap();
@@ -960,7 +1258,7 @@ mod tests {
     async fn a_session_that_does_not_batch_sends_inside_a_round_at_once() {
         let (_tunnel, inner) = inner();
         let wire = Arc::new(Wire::default());
-        let session = session(&inner, wire.clone(), Arc::default(), 1);
+        let session = session(&inner, wire.clone(), Arc::default());
 
         let round = BatchRound::begin(&inner);
         send(&inner, &session, UdpPayload::Borrowed(b"a"), &target());
@@ -969,28 +1267,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_domain_destination_sends_what_was_held_first() {
-        let (_tunnel, inner) = inner();
-        let wire = batching();
-        let session = session(&inner, wire.clone(), Arc::default(), 1);
-        let domain = Address::Domain(concord_common::Host::const_new("example.com"), 53);
-
-        let round = BatchRound::begin(&inner);
-        send(&inner, &session, UdpPayload::Borrowed(b"a"), &target());
-        send(&inner, &session, UdpPayload::Borrowed(b"b"), &domain);
-        send(&inner, &session, UdpPayload::Borrowed(b"c"), &target());
-        drop(round);
-
-        assert_eq!(per_packet(&wire), [b"b".to_vec()]);
-        assert_eq!(payloads(&wire), [vec![b"a".to_vec()], vec![b"c".to_vec()]]);
-    }
-
-    #[tokio::test]
     async fn what_a_full_socket_leaves_waits_as_bytes_and_keeps_its_order() {
         let (_tunnel, inner) = inner();
         let wire = batching();
         lock(&wire.accepts).extend([2, 0]);
-        let session = session(&inner, wire.clone(), Arc::default(), 1);
+        let session = session(&inner, wire.clone(), Arc::default());
 
         let round = BatchRound::begin(&inner);
         for payload in [b"a", b"b", b"c", b"d"] {
@@ -999,7 +1280,7 @@ mod tests {
         drop(round);
         assert_eq!(held(), (0, 0, 0));
         {
-            let overflow = lock(&session.overflow);
+            let overflow = lock(&session.overflow.queue);
             assert_eq!(overflow.len(), 2);
             assert!(
                 overflow
@@ -1023,7 +1304,7 @@ mod tests {
     async fn a_session_past_the_batch_limit_sends_early_in_order() {
         let (_tunnel, inner) = inner();
         let wire = batching();
-        let session = session(&inner, wire.clone(), Arc::default(), 1);
+        let session = session(&inner, wire.clone(), Arc::default());
         let all: Vec<Vec<u8>> = (0..BATCH_DATAGRAMS + 3)
             .map(|i| u16::try_from(i).unwrap().to_be_bytes().to_vec())
             .collect();
@@ -1049,7 +1330,7 @@ mod tests {
             send_error: Some(io::ErrorKind::BrokenPipe),
             ..Wire::default()
         });
-        let session = session(&inner, wire.clone(), Arc::default(), 1);
+        let session = session(&inner, wire.clone(), Arc::default());
 
         let round = BatchRound::begin(&inner);
         send(&inner, &session, UdpPayload::Borrowed(b"x"), &target());
@@ -1062,8 +1343,8 @@ mod tests {
     async fn interleaved_sessions_each_send_their_own_datagrams_in_order() {
         let (_tunnel, inner) = inner();
         let (first, second) = (batching(), batching());
-        let one = session(&inner, first.clone(), Arc::default(), 1);
-        let two = session(&inner, second.clone(), Arc::default(), 2);
+        let one = session(&inner, first.clone(), Arc::default());
+        let two = session(&inner, second.clone(), Arc::default());
 
         let round = BatchRound::begin(&inner);
         for (session, payload) in [(&one, b"a"), (&two, b"x"), (&one, b"b"), (&two, b"y")] {
@@ -1079,11 +1360,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_closed_session_starts_no_inline_or_staged_send() {
+        let (_tunnel, inner) = inner();
+        let plain = Arc::new(Wire::default());
+        let inline = session_with(&inner, plain.clone(), Arc::new(Client::default()));
+        inline.registration.tracked().record.close();
+
+        send(&inner, &inline, UdpPayload::Borrowed(b"x"), &target());
+
+        assert!(lock(&plain.sent).is_empty());
+
+        let wire = batching();
+        let staged = session(&inner, wire.clone(), Arc::default());
+        let round = BatchRound::begin(&inner);
+        send(&inner, &staged, UdpPayload::Borrowed(b"a"), &target());
+        staged.registration.tracked().record.close();
+        drop(round);
+
+        assert!(payloads(&wire).is_empty());
+    }
+
+    #[tokio::test]
     async fn a_datagram_of_a_ready_flow_borrows_the_reply_it_already_holds() {
         let (_tunnel, inner) = inner();
         let client: Arc<dyn UdpReply> = Arc::new(Client::default());
         let wire = batching();
-        let session = session(&inner, wire.clone(), Arc::default(), 1);
+        let session = session(&inner, wire.clone(), Arc::default());
         session.update_reply(&client);
         let owners = Arc::strong_count(&client);
         let flow = ready_flow(&session);
@@ -1101,7 +1403,7 @@ mod tests {
     #[tokio::test]
     async fn the_round_keeps_its_last_flow_until_it_ends_or_forgets_it() {
         let (_tunnel, inner) = inner();
-        let session = session(&inner, batching(), Arc::default(), 1);
+        let session = session(&inner, batching(), Arc::default());
         let id = FlowId {
             src: source(),
             conn: 0,
@@ -1153,7 +1455,7 @@ mod tests {
             send_error: Some(io::ErrorKind::BrokenPipe),
             ..Wire::default()
         });
-        let session = session(&inner, wire, Arc::default(), 1);
+        let session = session(&inner, wire, Arc::default());
         let id = FlowId {
             src: source(),
             conn: 0,
@@ -1176,7 +1478,7 @@ mod tests {
         });
         let from = SocketAddr::from(([1, 1, 1, 1], 53));
         lock(&wire.arriving).extend(payloads.iter().map(|payload| (payload.clone(), from)));
-        let session = session(&inner, wire, Arc::default(), 1);
+        let session = session(&inner, wire, Arc::default());
         let reply = Arc::new(Adopting::default());
         assert!(adopt(
             &inner,
@@ -1201,7 +1503,7 @@ mod tests {
         let (_tunnel, _inner, session, source) = adopted(&[]);
         let real: IpAddr = "10.0.0.9".parse().unwrap();
         let fake: IpAddr = "198.18.0.9".parse().unwrap();
-        concord_test_support::poison_rwlock(&session.restore);
+        concord_test_support::poison_rwlock(&session.restore.map);
         session.map_target(real, fake);
         assert_eq!(
             session.restored(&Address::Socket(SocketAddr::new(real, 53))),
@@ -1240,7 +1542,7 @@ mod tests {
             recv_batches: true,
             ..Wire::default()
         });
-        let session = session(&inner, Arc::clone(&wire), Arc::default(), 1);
+        let session = session(&inner, Arc::clone(&wire), Arc::default());
         let reply = Arc::new(Adopting::default());
         assert!(adopt(
             &inner,
@@ -1296,12 +1598,12 @@ mod tests {
             recv_batches: true,
             ..Wire::default()
         });
-        let batched = session(&inner, batching, Arc::default(), 1);
+        let batched = session(&inner, batching, Arc::default());
         let refusing: Arc<dyn UdpReply> = Arc::new(Client::default());
         assert!(!adopt(&inner, &batched, &refusing));
         assert!(!batched.registration.tracked().record.is_closed());
 
-        let single = session(&inner, Arc::new(Wire::default()), Arc::default(), 2);
+        let single = session(&inner, Arc::new(Wire::default()), Arc::default());
         let adopting = Arc::new(Adopting::default());
         assert!(!adopt(
             &inner,
@@ -1320,7 +1622,7 @@ mod tests {
                 ..Wire::default()
             });
             let client = Arc::new(Client::default());
-            let session = session(&inner, wire, client.clone(), 1);
+            let session = session(&inner, wire, client.clone());
             let reply = Arc::new(Adopting::default());
             assert!(adopt(
                 &inner,

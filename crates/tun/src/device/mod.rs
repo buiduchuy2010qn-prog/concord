@@ -9,6 +9,8 @@ mod android;
 mod apple;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) use self::linux::add_ipv4_addresses;
 #[cfg(not(any(
     target_os = "linux",
     target_os = "android",
@@ -34,6 +36,14 @@ pub trait Device: Send + Sync + 'static {
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>>;
 
     fn poll_send(&self, cx: &mut Context<'_>, packet: &[u8]) -> Poll<io::Result<usize>>;
+
+    /// Whether the driver can bound waiting after a real refusal of queued plain TCP data.
+    const TCP_WRITE_RETRY: bool = false;
+
+    /// Attempts one queued TCP data write immediately when `TCP_WRITE_RETRY` is enabled.
+    fn poll_try_send_tcp(&self, cx: &mut Context<'_>, packet: &[u8]) -> Poll<io::Result<usize>> {
+        self.poll_send(cx, packet)
+    }
 
     /// Where a received packet starts in its slot; the lengths reported exclude it.
     fn rx_offset(&self) -> usize {
@@ -122,6 +132,7 @@ pub trait Device: Send + Sync + 'static {
     }
 
     /// How many leading `packets` the call consumed, sent or counted in `failed`.
+    /// Zero retains the batch for a later attempt.
     fn poll_send_batch(
         &self,
         cx: &mut Context<'_>,
@@ -225,8 +236,13 @@ impl TunDevice {
     /// Whether [`create`](Self::create) turns on offload where the kernel supports it.
     pub const OFFLOADS: bool = cfg!(target_os = "linux");
 
-    /// Creates the interface with the first address of each family; further addresses are
-    /// not configured.
+    /// Creates the interface with every address of `options`, except further IPv4 addresses on
+    /// Linux, which take netlink and are added by `TunRunner::start`. The builder takes the
+    /// first of each family and the rest are added once it exists, as sing-tun `611d83b7` sets
+    /// each prefix (`tun_linux.go:181-194`, `tun_darwin.go:269`, `:305`, `tun_windows.go:91`,
+    /// `:112`). On Linux an address already there is skipped (`tun_linux.go:185`, `:194`). A
+    /// failure drops the device, and the interface with the addresses already added
+    /// goes with it.
     #[cfg(not(target_os = "android"))]
     pub fn create(options: &TunOptions) -> io::Result<Self> {
         #[cfg(target_os = "linux")]
@@ -282,6 +298,23 @@ impl TunDevice {
             builder = builder.ipv6(addr, first.len());
         }
         let device = builder.build_async()?;
+        for prefix in options.inet6_address.iter().skip(1) {
+            if let std::net::IpAddr::V6(addr) = prefix.addr() {
+                match device.add_address_v6(addr, prefix.len()) {
+                    #[cfg(target_os = "linux")]
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    other => other?,
+                }
+            }
+        }
+        #[cfg(windows)]
+        self::windows::add_ipv4_addresses(device.if_index()?, &options.inet4_address)?;
+        #[cfg(not(any(target_os = "linux", windows)))]
+        for prefix in options.inet4_address.iter().skip(1) {
+            if let std::net::IpAddr::V4(addr) = prefix.addr() {
+                device.add_address_v4(addr, prefix.len())?;
+            }
+        }
         #[cfg(windows)]
         set_windows_dns(&device, options)?;
         #[cfg_attr(
@@ -346,5 +379,64 @@ impl TunDevice {
 
     pub fn index(&self) -> Option<u32> {
         self.index
+    }
+
+    /// Keeps the interface after the stack closes its descriptor; sing-tun closes the device
+    /// last (`tun_linux.go:427-440`).
+    #[cfg(unix)]
+    pub(crate) fn keeper(&self) -> io::Result<Keeper> {
+        use std::os::fd::{AsRawFd, BorrowedFd};
+
+        #[allow(
+            unsafe_code,
+            reason = "tun-rs exposes the descriptor only as a raw one"
+        )]
+        // SAFETY: the descriptor stays open while `self` is borrowed.
+        let fd = unsafe { BorrowedFd::borrow_raw(self.inner.as_raw_fd()) };
+        Ok(Keeper {
+            _held: Some(Box::new(fd.try_clone_to_owned()?)),
+        })
+    }
+
+    /// The adapter closes with the stack, before the firewall session (`tun_windows.go:685-687`).
+    #[cfg(not(unix))]
+    pub(crate) fn keeper(&self) -> io::Result<Keeper> {
+        Ok(Keeper::default())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Keeper {
+    pub(crate) _held: Option<Box<dyn Send + Sync>>,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "needs root in a network namespace of its own; creates a TUN interface"]
+    async fn the_keeper_holds_the_interface_after_the_device_closes() {
+        const NAME: &str = "concord-keep";
+        let exists = || {
+            Command::new("ip")
+                .args(["link", "show", "dev", NAME])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        let options = TunOptions {
+            device: Some(NAME.to_owned()),
+            ..TunOptions::default()
+        };
+        let device = TunDevice::create(&options).unwrap();
+        let keeper = device.keeper().unwrap();
+        drop(device);
+        assert!(exists(), "the interface went with the device");
+        drop(keeper);
+        assert!(!exists(), "the interface outlived its keeper");
     }
 }

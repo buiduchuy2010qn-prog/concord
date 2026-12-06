@@ -15,8 +15,8 @@ use crate::runtime::{Inner, Runtime};
 use crate::table::Tracked;
 use crate::tcp::{DIAL_TIMEOUT, FailedDial, dial_once};
 
-/// The first attempt plus at most two more.
-const MAX_ATTEMPTS: usize = 3;
+/// The first attempt plus at most four more.
+const MAX_ATTEMPTS: usize = 5;
 const TLS_RECORD: u8 = 0x16;
 
 pub(crate) struct SmartMeter<'a> {
@@ -134,7 +134,7 @@ impl Attempt<'_> {
 pub(crate) async fn dial(
     inner: &Inner,
     runtime: &Runtime,
-    flow: &FlowState,
+    flow: &mut FlowState,
     mut decision: Decision,
     dst: &Address,
 ) -> Result<(BoxStream, Decision), FailedDial> {
@@ -166,7 +166,7 @@ pub(crate) async fn dial(
         };
         let deadline = attempt_deadline(started, overall, budget);
         let proxied_before = inner.table.total(true).1;
-        let outcome = dial_once(inner, runtime, flow, &decision, dst, deadline).await;
+        let outcome = dial_once(runtime, flow, &mut decision, dst, deadline).await;
         let elapsed = started.elapsed();
         let err = match outcome {
             Ok(remote) => {

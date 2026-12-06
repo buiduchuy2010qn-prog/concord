@@ -10,6 +10,8 @@ use crate::wire::{
 };
 use crate::{Admit, Congestion, Egress, NetStream, StackConfig, TcpInput, TcpStack};
 
+mod acceptance;
+mod timers;
 mod zero_window;
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -175,11 +177,13 @@ async fn waiting_connections_all_send_when_passes_without_room_alternate_with_pa
 }
 
 #[derive(Default)]
-struct Wire {
+pub(crate) struct Wire {
     packets: Vec<Vec<u8>>,
     limit: Option<usize>,
     segment_limit: usize,
+    max_segments: Option<usize>,
     segmented: usize,
+    max_seen_segments: usize,
     /// Takes payloads in place and completes checksums as an offloading device does.
     in_place: bool,
     placed: usize,
@@ -237,6 +241,10 @@ impl Egress for Wire {
         self.segment_limit
     }
 
+    fn max_segments(&self) -> usize {
+        self.max_segments.unwrap_or(usize::MAX)
+    }
+
     fn send_segmented(
         &mut self,
         segment: u16,
@@ -245,8 +253,9 @@ impl Egress for Wire {
         let mut buf = vec![0u8; 65_535];
         if let Some(n) = build(&mut buf) {
             self.segmented += 1;
-            self.packets
-                .extend(segments(&buf[..n], usize::from(segment)));
+            let split = segments(&buf[..n], usize::from(segment));
+            self.max_seen_segments = self.max_seen_segments.max(split.len());
+            self.packets.extend(split);
         }
         true
     }
@@ -260,6 +269,10 @@ fn segments(frame: &[u8], segment: usize) -> Vec<Vec<u8>> {
     let ip_len = frame.len() - view.l4.len();
     let tcp_len = usize::from(view.l4[12] >> 4) * 4;
     let payload = &view.l4[tcp_len..];
+    assert!(
+        payload.len() > segment,
+        "a frame of one segment was handed over as segmented"
+    );
     let seq = u32::from_be_bytes(view.l4[4..8].try_into().unwrap());
     let chunks = payload.len().div_ceil(segment);
     payload
@@ -580,6 +593,23 @@ async fn a_sender_hands_the_device_frames_of_several_segments() {
     );
     assert_eq!(sizes.len(), 10);
     assert!(sizes.iter().all(|&n| n == sizes[0]), "{sizes:?}");
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn gso_frames_respect_egress_max_segments_under_small_mss() {
+    let mut link = Link::new(0, 0);
+    let mut small = StackConfig::default();
+    small.tcp.mtu = 140; // IPv4 (20) + TCP (20) -> advertises MSS = 100
+    link.server = TcpStack::new(small);
+    link.to_server.segment_limit = 61_440;
+    link.to_server.max_segments = Some(128);
+    let link = transfer_with(link, 64 << 10).await;
+    assert!(link.to_server.segmented > 0, "expected segmented frames");
+    assert!(
+        link.to_server.max_seen_segments <= 128,
+        "emitted {} segments in one frame (cap 128)",
+        link.to_server.max_seen_segments
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1229,7 +1259,7 @@ fn hand_over(link: &mut Link, to_server: bool) {
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn a_reply_carries_the_ack_and_a_quiet_receiver_acks_late() {
+async fn acks_end_the_pass_until_the_ramp_and_then_wait_for_a_reply() {
     let mut link = Link::new(0, 0);
     let (client_addr, server_addr) = addrs();
     let mut client = link
@@ -1244,12 +1274,41 @@ async fn a_reply_carries_the_ack_and_a_quiet_receiver_acks_late() {
     link.client.poll(&mut link.to_server);
     hand_over(&mut link, true);
     link.server.poll(&mut link.to_client);
+    assert_eq!(
+        payloads(&link.to_client),
+        [0],
+        "before the ramp the pass ends with an ACK"
+    );
+    let mut got = [0u8; 4];
+    server.read_exact(&mut got).await.unwrap();
+    while link.step() {}
+
+    let bulk = pattern(256 << 10, 3);
+    client.write_all(&bulk).await.unwrap();
+    let mut received = vec![0u8; bulk.len()];
+    let mut filled = 0;
+    while filled < received.len() {
+        tokio::select! {
+            read = server.read(&mut received[filled..]) => filled += read.unwrap(),
+            () = async {
+                link.step();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            } => {}
+        }
+    }
+    assert_eq!(received, bulk);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    while link.step() {}
+
+    client.write_all(b"ping").await.unwrap();
+    link.client.poll(&mut link.to_server);
+    hand_over(&mut link, true);
+    link.server.poll(&mut link.to_client);
     assert!(
         link.to_client.packets.is_empty(),
-        "the ACK waits for a reply"
+        "after the ramp the ACK waits for a reply"
     );
 
-    let mut got = [0u8; 4];
     server.read_exact(&mut got).await.unwrap();
     server.write_all(b"pong").await.unwrap();
     link.server.poll(&mut link.to_client);
@@ -1261,13 +1320,24 @@ async fn a_reply_carries_the_ack_and_a_quiet_receiver_acks_late() {
 
     hand_over(&mut link, false);
     link.client.poll(&mut link.to_server);
-    assert!(link.to_server.packets.is_empty());
-    tokio::time::sleep(Duration::from_millis(11)).await;
-    link.client.poll(&mut link.to_server);
     assert_eq!(
         payloads(&link.to_server),
         [0],
-        "a quiet receiver still acknowledges"
+        "the client is before its ramp"
+    );
+    link.to_server.packets.clear();
+
+    client.write_all(b"ping").await.unwrap();
+    link.client.poll(&mut link.to_server);
+    hand_over(&mut link, true);
+    link.server.poll(&mut link.to_client);
+    assert!(link.to_client.packets.is_empty());
+    tokio::time::sleep(Duration::from_millis(26)).await;
+    link.server.poll(&mut link.to_client);
+    assert_eq!(
+        payloads(&link.to_client),
+        [0],
+        "a quiet receiver acknowledges within the delayed-ACK interval"
     );
 }
 
@@ -1554,4 +1624,122 @@ async fn flows_waiting_for_egress_room_share_it() {
         got.iter().copied().max().unwrap(),
     );
     assert!(least * 2 > most, "bytes per flow {got:?}");
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_partially_written_gather_does_not_underflow_receive_tuning() {
+    use concord_common::DirectIo;
+
+    let mut link = Link::new(0, 0);
+    let (client_addr, server_addr) = addrs();
+    let mut client = link
+        .client
+        .connect(client_addr, server_addr, Congestion::Cubic)
+        .unwrap();
+    drive(&mut link, |l| !l.accepted.is_empty(), 10).await;
+    let mut server = link.accepted.pop().unwrap();
+    while link.step() {}
+
+    let (near, mut far) = small_buffer_pair(4096).await;
+    let fill = [0xAAu8; 4096];
+    let mut prefilled = 0usize;
+    loop {
+        match near.try_write(&fill) {
+            Ok(0) => break,
+            Ok(n) => prefilled += n,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(err) => panic!("prefill write failed: {err}"),
+        }
+    }
+    let _attached = server.attach_owned(&mut Some(near.into())).unwrap();
+    link.server.poll(&mut link.to_client);
+
+    let first = pattern(48_000, 1);
+    let second = pattern(1_024, 2);
+
+    client.write_all(&first).await.unwrap();
+    link.client.poll(&mut link.to_server);
+    let batch1 = std::mem::take(&mut link.to_server.packets);
+    assert!(
+        batch1.len() >= 2,
+        "expected multi-segment batch, got {}",
+        batch1.len()
+    );
+
+    let mut gather = crate::Gather::default();
+    let (head, last) = batch1.split_at(batch1.len() - 1);
+    for packet in head {
+        let Ok(Parsed::Packet(view)) = parse_packet(packet) else {
+            panic!("stack emitted a bad packet");
+        };
+        let result = link.server.input_gathered(
+            view.src,
+            view.dst,
+            view.l4,
+            &mut link.to_client,
+            |_, _| Admit::Accept(7),
+            &mut gather,
+        );
+        assert!(!matches!(result, TcpInput::Dropped(_)), "{result:?}");
+    }
+    tokio::time::advance(Duration::from_millis(200)).await;
+    for packet in last {
+        let Ok(Parsed::Packet(view)) = parse_packet(packet) else {
+            panic!("stack emitted a bad packet");
+        };
+        let result = link.server.input_gathered(
+            view.src,
+            view.dst,
+            view.l4,
+            &mut link.to_client,
+            |_, _| Admit::Accept(7),
+            &mut gather,
+        );
+        assert!(!matches!(result, TcpInput::Dropped(_)), "{result:?}");
+    }
+    link.server.flush(&mut gather);
+    link.server.poll(&mut link.to_client);
+    hand_over(&mut link, false);
+
+    tokio::time::advance(Duration::from_millis(200)).await;
+    client.write_all(&second).await.unwrap();
+    link.client.poll(&mut link.to_server);
+    let batch2 = std::mem::take(&mut link.to_server.packets);
+    assert!(!batch2.is_empty());
+    link.deliver_batch(&batch2);
+    link.server.poll(&mut link.to_client);
+
+    let mut rcv_shift = 0u8;
+    while (StackConfig::default().tcp.recv_buffer_max >> rcv_shift) > 65_535 && rcv_shift < 14 {
+        rcv_shift += 1;
+    }
+    let max_advertised = link
+        .to_client
+        .packets
+        .iter()
+        .filter_map(|packet| match parse_packet(packet) {
+            Ok(Parsed::Packet(view)) => parse_tcp(view.l4).ok(),
+            _ => None,
+        })
+        .map(|seg| u32::from(seg.window) << rcv_shift)
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_advertised <= StackConfig::default().tcp.recv_buffer as u32,
+        "receive window grew to {max_advertised} without bytes being consumed"
+    );
+
+    client.shutdown().await.unwrap();
+    let reader = tokio::spawn(async move {
+        let mut got = Vec::new();
+        far.read_to_end(&mut got).await.unwrap();
+        got
+    });
+    drive(&mut link, |_| reader.is_finished(), 10).await;
+    let got = reader.await.unwrap();
+    assert_eq!(&got[..prefilled], &vec![0xAAu8; prefilled]);
+    let mut expected = first;
+    expected.extend_from_slice(&second);
+    assert_eq!(&got[prefilled..], &expected);
+    drop(server);
 }

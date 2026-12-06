@@ -1,6 +1,10 @@
-use std::cmp::Reverse;
+mod arrival;
+mod inline;
+#[cfg(test)]
+mod tests;
+
 use std::collections::hash_map::RandomState;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::BuildHasher;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -11,96 +15,17 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use crate::attach::{Attachment, Gather};
-use crate::buffer::ChunkPool;
+use crate::buffer::{ChunkPool, POOL_LIMIT};
 use crate::cc::Congestion;
 use crate::readiness::SocketOwner;
 use crate::seq::Seq;
 use crate::stream::{ConnId, NetStream, Notifier, Shared};
-use crate::tcp::{Egress, Event, Output, Tcb, TcpConfig, Wakes};
-use crate::wire::{
-    DropReason, FLAG_ACK, FLAG_RST, TcpHeader, TcpOptions, TcpSegment, emit_tcp, parse_tcp,
-};
+use crate::tcp::{Egress, Output, Tcb, TcpConfig, Wakes};
+use crate::wire::{DropReason, TcpSegment, parse_tcp};
 
-/// A parsed segment and its local connection lookup. The stack borrow prevents slot reuse
-/// before the caller delivers the segment or hands it to another queue.
-pub struct TcpArrival<'s, 'a> {
-    stack: &'s mut TcpStack,
-    seg: TcpSegment<'a>,
-    local: SocketAddr,
-    remote: SocketAddr,
-    index: Option<u32>,
-}
-
-impl<'a> TcpArrival<'_, 'a> {
-    /// A host routes only local table misses. This keeps a replacement SYN for a local
-    /// TIME_WAIT connection on the stack that owns it.
-    pub fn unbound(&self) -> Option<(SocketAddr, SocketAddr, bool)> {
-        self.index
-            .is_none()
-            .then_some((self.local, self.remote, self.seg.is_syn()))
-    }
-
-    pub fn deliver(
-        self,
-        egress: &mut dyn Egress,
-        admit: impl FnOnce(SocketAddr, SocketAddr) -> Admit,
-        gather: &mut Gather<'a>,
-    ) -> TcpInput {
-        let Self {
-            stack,
-            seg,
-            local,
-            remote,
-            index,
-        } = self;
-        let now = stack.now();
-        if let Some(index) = index {
-            let id = stack.id_of(index);
-            let Some(mut conn) = stack.take(id) else {
-                return TcpInput::Handled;
-            };
-            if !gather.owned_by(&conn.shared) {
-                stack.flush(gather);
-                gather.bind(&conn.shared);
-            }
-            if !(seg.is_syn() && conn.tcb.accepts_new_syn(&seg)) {
-                stack.segment(&mut conn, &seg, now, gather);
-                stack.settle(id, conn, egress);
-                return TcpInput::Handled;
-            }
-            stack.flush(gather);
-            stack.remove(id, conn);
-        }
-        if seg.has(FLAG_RST) {
-            return TcpInput::Handled;
-        }
-        if !seg.is_syn() {
-            send_reset(egress, local, remote, &seg);
-            return TcpInput::Reset;
-        }
-        if stack.live >= stack.config.max_connections
-            || stack.half_open >= stack.config.max_half_open
-        {
-            return TcpInput::Refused;
-        }
-        match admit(remote, local) {
-            Admit::Accept(tag) => {
-                let iss = stack.iss(local, remote, now);
-                let tcb = Tcb::passive(local, remote, &seg, stack.config.tcp, iss, now);
-                if stack.insert(tcb, tag, true).is_some() {
-                    TcpInput::Opened
-                } else {
-                    TcpInput::Refused
-                }
-            }
-            Admit::Reject => {
-                send_reset(egress, local, remote, &seg);
-                TcpInput::Reset
-            }
-            Admit::Drop => TcpInput::Handled,
-        }
-    }
-}
+pub use arrival::TcpArrival;
+use arrival::send_rst_raw;
+use inline::InlineSlot;
 
 /// What the host decides for a new connection's SYN.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,19 +64,23 @@ pub struct Accepted {
     pub stream: NetStream,
 }
 
+const MAX_CONNECTIONS: usize = 16_384;
+pub const MIN_FLOW_CAPACITY: usize = 1024;
+const EVICT_SCAN: usize = 64;
+
 #[derive(Clone, Copy, Debug)]
 pub struct StackConfig {
     pub tcp: TcpConfig,
     pub max_connections: usize,
-    pub max_half_open: usize,
+    pub pool_limit: usize,
 }
 
 impl Default for StackConfig {
     fn default() -> Self {
         StackConfig {
             tcp: TcpConfig::default(),
-            max_connections: 32_768,
-            max_half_open: 1024,
+            max_connections: MAX_CONNECTIONS,
+            pool_limit: POOL_LIMIT,
         }
     }
 }
@@ -161,7 +90,6 @@ struct Conn {
     shared: Arc<Shared>,
     tag: u32,
     passive: bool,
-    half_open: bool,
     receiving: bool,
     touched: bool,
     sched_at: Option<u64>,
@@ -195,7 +123,9 @@ pub struct TcpStack {
     by_addr: HashMap<(SocketAddr, SocketAddr), u32>,
     notifier: Arc<Notifier>,
     pool: Arc<ChunkPool>,
-    timers: BinaryHeap<Reverse<(u64, u32, u32)>>,
+    /// A set: a deadline scheduled again, as a keepalive is after every busy spell, is one
+    /// entry.
+    timers: BTreeSet<(u64, u32, u32)>,
     touched: Vec<ConnId>,
     blocked: Vec<ConnId>,
     dirty: Vec<ConnId>,
@@ -203,10 +133,12 @@ pub struct TcpStack {
     wakes: Wakes,
     secret: RandomState,
     live: usize,
-    half_open: usize,
+    evict_cursor: usize,
     receiving: usize,
     receive_epoch: u64,
+    batch_now: Option<u64>,
     flow_owner: Option<Arc<dyn FlowOwner>>,
+    inline: InlineSlot,
 }
 
 impl TcpStack {
@@ -219,8 +151,8 @@ impl TcpStack {
             free: Vec::new(),
             by_addr: HashMap::new(),
             notifier: Arc::default(),
-            pool: Arc::default(),
-            timers: BinaryHeap::new(),
+            pool: ChunkPool::new_shared(config.pool_limit),
+            timers: BTreeSet::new(),
             touched: Vec::new(),
             blocked: Vec::new(),
             dirty: Vec::new(),
@@ -228,11 +160,17 @@ impl TcpStack {
             wakes: Wakes::default(),
             secret: RandomState::new(),
             live: 0,
-            half_open: 0,
+            evict_cursor: 0,
             receiving: 0,
             receive_epoch: 0,
+            batch_now: None,
             flow_owner: None,
+            inline: InlineSlot::default(),
         }
+    }
+
+    pub fn set_batch_now(&mut self, now: Option<u64>) {
+        self.batch_now = now;
     }
 
     /// Sets the host registration used for future connections.
@@ -307,10 +245,6 @@ impl TcpStack {
             0,
         ));
         self.by_addr.insert((tcb.local, tcb.remote), index);
-        let half_open = tcb.is_half_open();
-        if half_open {
-            self.half_open += 1;
-        }
         self.live += 1;
         self.receiving += 1;
         if let Some(slot) = self.slots.get_mut(index as usize) {
@@ -319,7 +253,6 @@ impl TcpStack {
                 shared: Arc::clone(&shared),
                 tag,
                 passive,
-                half_open,
                 receiving: true,
                 touched: false,
                 sched_at: None,
@@ -329,6 +262,57 @@ impl TcpStack {
         }
         self.touch(id);
         Some((id, shared))
+    }
+
+    /// The first of up to `EVICT_SCAN` connections from slot `from` that is `evictable`, and
+    /// the slot after the last one looked at.
+    fn scan_evict_window(
+        &self,
+        from: usize,
+        evictable: impl Fn(&Conn) -> bool,
+    ) -> (Option<ConnId>, usize) {
+        let len = self.slots.len();
+        let ring = self.slots.iter().enumerate().cycle().skip(from % len);
+        let mut occupied = 0;
+        for (step, (index, slot)) in ring.take(len).enumerate() {
+            let Some(conn) = slot.conn.as_deref() else {
+                continue;
+            };
+            occupied += 1;
+            let id = evictable(conn).then_some(ConnId {
+                index: index as u32,
+                generation: slot.generation,
+            });
+            if id.is_some() || occupied == EVICT_SCAN {
+                return (id, from + step + 1);
+            }
+        }
+        (None, from + len)
+    }
+
+    fn evict_flow(&mut self) -> bool {
+        let len = self.slots.len();
+        if len == 0 {
+            return false;
+        }
+        let (mut victim, mut next) = self.scan_evict_window(self.evict_cursor % len, |conn| {
+            (conn.tcb.is_closed() || conn.tcb.is_time_wait()) && !conn.draining()
+        });
+        if victim.is_none()
+            && let (Some(id), after) =
+                self.scan_evict_window(next, |conn| conn.tcb.is_syn_received())
+        {
+            (victim, next) = (Some(id), after);
+        }
+        self.evict_cursor = next % len;
+        let Some(id) = victim else {
+            return false;
+        };
+        let Some(conn) = self.take(id) else {
+            return false;
+        };
+        self.remove(id, conn);
+        true
     }
 
     fn take(&mut self, id: ConnId) -> Option<Box<Conn>> {
@@ -358,9 +342,6 @@ impl TcpStack {
         self.stop_receiving(&mut conn.receiving);
         if self.by_addr.get(&(conn.tcb.local, conn.tcb.remote)) == Some(&id.index) {
             self.by_addr.remove(&(conn.tcb.local, conn.tcb.remote));
-        }
-        if conn.half_open {
-            self.half_open -= 1;
         }
         self.live -= 1;
         {
@@ -441,6 +422,19 @@ impl TcpStack {
         }
     }
 
+    pub(super) fn lookup_tcp<'a>(
+        &self,
+        src: IpAddr,
+        dst: IpAddr,
+        l4: &'a [u8],
+    ) -> Result<(SocketAddr, SocketAddr, TcpSegment<'a>, Option<u32>), DropReason> {
+        let seg = parse_tcp(l4)?;
+        let remote = SocketAddr::new(src, seg.src_port);
+        let local = SocketAddr::new(dst, seg.dst_port);
+        let index = self.by_addr.get(&(local, remote)).copied();
+        Ok((local, remote, seg, index))
+    }
+
     /// Parses an arriving segment and looks up its local connection. The caller can route
     /// an unbound segment before it obtains any transmit resources for this stack.
     pub fn arrival<'s, 'a>(
@@ -449,10 +443,7 @@ impl TcpStack {
         dst: IpAddr,
         l4: &'a [u8],
     ) -> Result<TcpArrival<'s, 'a>, DropReason> {
-        let seg = parse_tcp(l4)?;
-        let remote = SocketAddr::new(src, seg.src_port);
-        let local = SocketAddr::new(dst, seg.dst_port);
-        let index = self.by_addr.get(&(local, remote)).copied();
+        let (local, remote, seg, index) = self.lookup_tcp(src, dst, l4)?;
         Ok(TcpArrival {
             stack: self,
             seg,
@@ -469,38 +460,47 @@ impl TcpStack {
         now: u64,
         gather: &mut Gather<'a>,
     ) {
-        let event = {
+        self.segment_with(
+            conn,
+            seg,
+            crate::tcp::RecvPayload::raw(seg.payload),
+            now,
+            gather,
+        );
+    }
+
+    fn segment_with<'a>(
+        &mut self,
+        conn: &mut Conn,
+        seg: &TcpSegment<'a>,
+        payload: crate::tcp::RecvPayload<'a>,
+        now: u64,
+        gather: &mut Gather<'a>,
+    ) {
+        let established = {
             let mut state = conn.shared.lock();
-            let event = conn
-                .tcb
-                .input(seg, now, &mut state, &self.pool, &mut self.wakes, gather);
+            let established = conn.tcb.input(
+                seg,
+                payload,
+                now,
+                &mut state,
+                &self.pool,
+                &mut self.wakes,
+                gather,
+            );
             if state.recv_eof || state.error.is_some() || conn.tcb.is_closed() {
                 self.stop_receiving(&mut conn.receiving);
                 gather.write(&mut state, &self.pool);
             }
-            event
+            established
         };
-        self.on_event(conn, event);
-    }
-
-    fn on_event(&mut self, conn: &mut Conn, event: Event) {
-        if event.established {
-            if conn.half_open {
-                conn.half_open = false;
-                self.half_open -= 1;
-            }
-            if conn.passive {
-                self.accepted.push_back(Accepted {
-                    local: conn.tcb.local,
-                    remote: conn.tcb.remote,
-                    tag: conn.tag,
-                    stream: NetStream::new(
-                        Arc::clone(&conn.shared),
-                        conn.tcb.local,
-                        conn.tcb.remote,
-                    ),
-                });
-            }
+        if established && conn.passive {
+            self.accepted.push_back(Accepted {
+                local: conn.tcb.local,
+                remote: conn.tcb.remote,
+                tag: conn.tag,
+                stream: NetStream::new(Arc::clone(&conn.shared), conn.tcb.local, conn.tcb.remote),
+            });
         }
     }
 
@@ -562,12 +562,13 @@ impl TcpStack {
     /// Runs application notifications and due timers and sends what is pending. Returns
     /// when to call again at the latest, in the stack's clock.
     pub fn poll(&mut self, egress: &mut dyn Egress) -> Option<u64> {
+        self.flush_inline(egress);
         let now = self.now();
         self.run_dirty(now, egress);
         self.run_timers(now, egress);
         self.run_output(now, egress);
         self.wakes.wake();
-        self.timers.peek().map(|Reverse((at, _, _))| *at)
+        self.timers.first().map(|&(at, _, _)| at)
     }
 
     fn run_dirty(&mut self, now: u64, egress: &mut dyn Egress) {
@@ -604,8 +605,8 @@ impl TcpStack {
                     }
                 }
                 let aborted = conn.tcb.on_app_dropped(now, &mut state, &mut self.wakes);
-                if !aborted && conn.tcb.window_update_due(&state) {
-                    conn.tcb.request_ack();
+                if !aborted {
+                    conn.tcb.on_window_update(&mut state);
                 }
             }
             self.settle(id, conn, egress);
@@ -614,11 +615,11 @@ impl TcpStack {
     }
 
     fn run_timers(&mut self, now: u64, egress: &mut dyn Egress) {
-        while let Some(Reverse((at, index, generation))) = self.timers.peek().copied() {
+        while let Some(&(at, index, generation)) = self.timers.first() {
             if at > now {
                 break;
             }
-            self.timers.pop();
+            self.timers.pop_first();
             let id = ConnId { index, generation };
             let Some(mut conn) = self.take(id) else {
                 continue;
@@ -629,11 +630,8 @@ impl TcpStack {
             }
             conn.sched_at = None;
             if conn.tcb.next_deadline().is_some_and(|due| due <= now) {
-                let event = {
-                    let mut state = conn.shared.lock();
-                    conn.tcb.on_timer(now, &mut state, egress, &mut self.wakes)
-                };
-                self.on_event(&mut conn, event);
+                conn.tcb
+                    .on_timer(now, &mut conn.shared.lock(), egress, &mut self.wakes);
             }
             self.settle(id, conn, egress);
         }
@@ -695,7 +693,7 @@ impl TcpStack {
                 && conn.sched_at.is_none_or(|at| due < at)
             {
                 conn.sched_at = Some(due);
-                self.timers.push(Reverse((due, id.index, id.generation)));
+                self.timers.insert((due, id.index, id.generation));
             }
             self.put_back(id, conn);
         }
@@ -711,8 +709,11 @@ impl TcpStack {
         if gather.is_empty() {
             return;
         }
-        let queued = gather.write(&mut owner.lock(), &self.pool);
-        if queued {
+        let notify = {
+            let mut state = owner.lock();
+            gather.write(&mut state, &self.pool) || state.window_update_due()
+        };
+        if notify {
             owner.notify();
         }
     }
@@ -723,6 +724,8 @@ impl TcpStack {
 
     /// Closes every connection; their streams fail with `ConnectionReset`.
     pub fn shutdown(&mut self) {
+        self.claim_pending_inline_for_shutdown();
+        self.inline.disable();
         for slot in &mut self.slots {
             if let Some(conn) = slot.conn.take() {
                 let mut state = conn.shared.lock();
@@ -744,7 +747,7 @@ impl TcpStack {
         self.blocked.clear();
         self.accepted.clear();
         self.live = 0;
-        self.half_open = 0;
+        self.evict_cursor = 0;
         if self.receiving != 0 {
             self.receiving = 0;
             self.receive_epoch = self.receive_epoch.wrapping_add(1);
@@ -752,41 +755,4 @@ impl TcpStack {
         self.wakes.wake();
         self.pool.trim();
     }
-}
-
-fn send_reset(
-    egress: &mut dyn Egress,
-    local: SocketAddr,
-    remote: SocketAddr,
-    seg: &TcpSegment<'_>,
-) {
-    if seg.has(FLAG_ACK) {
-        send_rst_raw(egress, local, remote, Seq(seg.ack), None);
-    } else {
-        let ack = Seq(seg.seq) + seg.seq_len();
-        send_rst_raw(egress, local, remote, Seq(0), Some(ack));
-    }
-}
-
-fn send_rst_raw(
-    egress: &mut dyn Egress,
-    local: SocketAddr,
-    remote: SocketAddr,
-    seq: Seq,
-    ack: Option<Seq>,
-) {
-    let header = TcpHeader {
-        src: local,
-        dst: remote,
-        seq: seq.0,
-        ack: ack.map_or(0, |a| a.0),
-        flags: FLAG_RST | if ack.is_some() { FLAG_ACK } else { 0 },
-        window: 0,
-    };
-    let checksum = egress.checksum();
-    egress.send(&mut |buf| {
-        emit_tcp(buf, &header, &TcpOptions::default(), 0, checksum, |_| {
-            Some(())
-        })
-    });
 }

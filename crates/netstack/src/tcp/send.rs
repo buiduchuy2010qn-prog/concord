@@ -1,5 +1,6 @@
 use std::io::IoSlice;
 
+use crate::buffer::CHUNK;
 use crate::seq::Seq;
 use crate::stream::SharedState;
 use crate::wire::{
@@ -10,9 +11,8 @@ use crate::wire::{
 use super::{Egress, Phase, Sent, State, Tcb, mss_for};
 
 /// The most payload slices one [`Egress::send_in_place`] is handed.
-pub const PAYLOAD_SLICES: usize = 8;
+pub const PAYLOAD_SLICES: usize = (u16::MAX as usize).div_ceil(CHUNK) + 1;
 const MAX_HEAD: usize = IPV6_HEADER + TCP_HEADER + 40;
-const MIN_SEND_BUFFER: usize = 64 * 1024;
 
 /// Whether a turn ran out of egress room, and whether it used any before then.
 pub(crate) enum Output {
@@ -22,19 +22,6 @@ pub(crate) enum Output {
 }
 
 impl Tcb {
-    pub(super) fn update_send_cap(&mut self, state: &mut SharedState) {
-        let want = (self.cc.cwnd as usize)
-            .max(self.snd_wnd as usize)
-            .saturating_mul(2)
-            .clamp(
-                MIN_SEND_BUFFER,
-                self.config.send_buffer_max.max(MIN_SEND_BUFFER),
-            );
-        if want > state.send_cap {
-            state.send_cap = want;
-        }
-    }
-
     fn segment_options(&mut self, now: u64, syn: bool, payload: usize) -> TcpOptions {
         let mut options = TcpOptions::default();
         if syn {
@@ -79,7 +66,7 @@ impl Tcb {
     pub(super) fn emit(
         &mut self,
         egress: &mut dyn Egress,
-        state: &SharedState,
+        state: &mut SharedState,
         seq: Seq,
         payload: usize,
         flags: u8,
@@ -92,7 +79,7 @@ impl Tcb {
     fn emit_frame(
         &mut self,
         egress: &mut dyn Egress,
-        state: &SharedState,
+        state: &mut SharedState,
         seq: Seq,
         payload: usize,
         flags: u8,
@@ -106,13 +93,9 @@ impl Tcb {
         };
         let options = self.segment_options(now, syn, per_packet);
         let window = if syn {
-            let window = self.rcv_cap.min(65_535);
-            if self.state == State::SynReceived {
-                self.rcv_adv = self.rcv_nxt + window;
-            }
-            window as u16
+            self.rcv_cap
         } else {
-            self.window_field(state)
+            self.rcv_published.since(self.rcv_nxt) >> self.rcv_shift
         };
         let header = TcpHeader {
             src: self.local,
@@ -124,7 +107,7 @@ impl Tcb {
                 0
             },
             flags,
-            window,
+            window: window.min(65_535) as u16,
         };
         let offset = seq.since(self.send_base) as usize;
         let checksum = egress.checksum();
@@ -133,34 +116,49 @@ impl Tcb {
             .filter(|&segment| segment > 0 && payload > usize::from(segment));
         let mut head = [0u8; MAX_HEAD];
         let mut slices = [IoSlice::new(&[]); PAYLOAD_SLICES];
-        if payload > 0
+        let mut encoded = false;
+        let direct = if payload > 0
             && checksum == L4Checksum::Pseudo
             && let Some(count) = state.send.slices_at(offset, payload, &mut slices)
             && let Some(head_len) = emit_tcp_head(&mut head, &header, &options, payload)
-            && egress.send_in_place(
+        {
+            encoded = true;
+            egress.send_in_place(
                 segment.unwrap_or(0),
                 head.get(..head_len).unwrap_or_default(),
                 slices.get(..count).unwrap_or_default(),
             )
-        {
-            self.after_send(flags, now);
-            return true;
+        } else {
+            false
+        };
+        let sent = direct || {
+            let emit_checksum = if segment.is_some() {
+                egress.gso_checksum()
+            } else {
+                checksum
+            };
+            let mut build = |buf: &mut [u8]| {
+                let result = emit_tcp(buf, &header, &options, payload, emit_checksum, |body| {
+                    if payload == 0 {
+                        return Some(());
+                    }
+                    state
+                        .send
+                        .copy_at(offset, body.get_mut(..payload)?)
+                        .then_some(())
+                });
+                encoded |= result.is_some();
+                result
+            };
+            match segment {
+                Some(segment) => egress.send_segmented(segment, &mut build),
+                None => egress.send(&mut build),
+            }
+        };
+        if encoded && !syn && self.rcv_published.gt(self.rcv_adv) {
+            self.rcv_adv = self.rcv_published;
+            self.refresh_window_update_at(state);
         }
-        let mut build = |buf: &mut [u8]| {
-            emit_tcp(buf, &header, &options, payload, checksum, |body| {
-                if payload == 0 {
-                    return Some(());
-                }
-                state
-                    .send
-                    .copy_at(offset, body.get_mut(..payload)?)
-                    .then_some(())
-            })
-        };
-        let sent = match segment {
-            Some(segment) => egress.send_segmented(segment, &mut build),
-            None => egress.send(&mut build),
-        };
         if sent {
             self.after_send(flags, now);
         }
@@ -227,6 +225,9 @@ impl Tcb {
         match self.state {
             State::Closed => return true,
             State::SynSent | State::SynReceived => {
+                if self.state == State::SynReceived && !self.syn_pending && self.ack_now {
+                    return self.emit(egress, state, self.snd_nxt, 0, FLAG_ACK, now);
+                }
                 if self.syn_pending || self.ack_now {
                     let flags = if self.state == State::SynSent {
                         FLAG_SYN
@@ -262,13 +263,17 @@ impl Tcb {
         } else {
             self.snd_nxt
         };
-        !self.ack_now || self.emit(egress, state, ack_seq, 0, FLAG_ACK, now)
+        if !self.ack_now {
+            return true;
+        }
+        self.update_receive_window(state);
+        self.emit(egress, state, ack_seq, 0, FLAG_ACK, now)
     }
 
     fn retransmit_lost(
         &mut self,
         now: u64,
-        state: &SharedState,
+        state: &mut SharedState,
         egress: &mut dyn Egress,
         on_full: &mut Output,
     ) -> bool {
@@ -321,7 +326,11 @@ impl Tcb {
         room: u32,
         on_full: &mut Output,
     ) -> bool {
-        let frame = (egress.segment_limit() as u32 / room).max(1) * room;
+        let by_bytes = (egress.segment_limit() as u32 / room).max(1);
+        let by_segments = u32::try_from(egress.max_segments())
+            .unwrap_or(u32::MAX)
+            .max(1);
+        let frame = by_bytes.min(by_segments) * room;
         let frame = self.frame_cap(frame, room);
         loop {
             let queued_end = self.send_base + state.send.len() as u32;
@@ -339,7 +348,7 @@ impl Tcb {
             let mut len = unsent.min(frame).min(by_window);
             if unsent > 0 && len == 0 {
                 if self.snd_una == self.snd_nxt && self.persist_at.is_none() {
-                    self.persist_at = Some(now + self.rto().max(200_000));
+                    self.persist_at = Some(now + self.rto());
                 }
                 break;
             }
@@ -416,5 +425,89 @@ impl Tcb {
             self.arm_probe(now);
         }
         true
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "test setup and assertions")]
+mod tests {
+    use super::*;
+    use crate::buffer::ChunkPool;
+    use crate::tcp::TcpConfig;
+    use crate::wire::TcpSegment;
+
+    #[test]
+    fn the_window_is_recorded_when_encoded_even_if_egress_rejects_it() {
+        #[derive(Default)]
+        struct ClosedEgress {
+            window: Option<u16>,
+        }
+
+        impl Egress for ClosedEgress {
+            fn send(&mut self, _: &mut dyn FnMut(&mut [u8]) -> Option<usize>) -> bool {
+                false
+            }
+
+            fn checksum(&self) -> L4Checksum {
+                L4Checksum::Pseudo
+            }
+
+            fn send_in_place(&mut self, _: u16, head: &[u8], _: &[IoSlice<'_>]) -> bool {
+                self.window = crate::wire::be16(head, IPV4_HEADER + 14);
+                false
+            }
+        }
+
+        let config = TcpConfig {
+            recv_buffer: 4096,
+            ..TcpConfig::default()
+        };
+        let syn = TcpSegment {
+            src_port: 5000,
+            dst_port: 80,
+            seq: u32::MAX - 1000,
+            ack: 0,
+            flags: FLAG_SYN,
+            window: 65_535,
+            options: TcpOptions {
+                mss: Some(1460),
+                ..TcpOptions::default()
+            },
+            payload: &[],
+        };
+        let mut tcb = Tcb::passive(
+            "10.0.0.1:80".parse().unwrap(),
+            "10.0.0.2:5000".parse().unwrap(),
+            &syn,
+            config,
+            Seq(500),
+            0,
+        );
+        let mut state = SharedState::default();
+        let mut wire = crate::tests::Wire::default();
+        tcb.output(0, &mut state, &mut wire);
+        tcb.state = State::Established;
+        state.established = true;
+        let old_edge = tcb.rcv_adv;
+        tcb.rcv_nxt = old_edge;
+        tcb.delivered_total = 4096;
+        state.recv_consumed = 1460;
+        tcb.update_receive_window(&mut state);
+
+        let seq = tcb.send_base;
+        let mut blocked = ClosedEgress::default();
+        assert!(!tcb.emit(&mut blocked, &mut state, seq, 0, FLAG_ACK, 0));
+        assert_eq!(tcb.rcv_adv, old_edge);
+        assert_eq!(blocked.window, None);
+
+        state.send.push(&ChunkPool::default(), &[1]);
+        assert!(!tcb.emit(&mut blocked, &mut state, seq, 1, FLAG_ACK, 0));
+        assert_eq!(blocked.window, Some(1460));
+        assert_eq!(tcb.rcv_adv, old_edge + 1460);
+
+        state.recv_consumed = 2 * 1460;
+        tcb.update_receive_window(&mut state);
+        assert!(tcb.emit(&mut wire, &mut state, seq, 0, FLAG_ACK, 0));
+        assert_eq!(tcb.rcv_adv, old_edge + 2 * 1460);
     }
 }

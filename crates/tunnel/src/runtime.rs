@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 use std::io;
+use std::pin::pin;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
+use concord_common::mesh::MeshClaims;
 use concord_common::packet::PacketSession;
 use concord_common::scripts::ScriptHooks;
 use concord_common::{
@@ -18,8 +20,10 @@ use concord_net::LoopbackGuard;
 use concord_platform::Platform;
 use concord_rules::RouteProgram;
 use concord_rules::geo::GeoStore;
+use tokio::sync::Notify;
 
-use crate::flow::FlowState;
+use crate::dns_upstream::DnsUpstreams;
+use crate::flow::{FlowState, MeshUse};
 use crate::intercept::{ConnInterceptor, UpstreamDialer};
 use crate::route::{Decision, route};
 use crate::sniff::Dispatcher;
@@ -39,32 +43,66 @@ pub struct Runtime {
     pub geo: Arc<GeoStore>,
     pub platform: Arc<dyn Platform>,
     pub scripts: Arc<dyn ScriptHooks>,
+    pub mesh: Option<Arc<dyn MeshClaims>>,
     /// What the core's own connections resolve with: `dns` without its scripts.
     inner_dns: Arc<dyn HostResolver>,
+    /// What the joined network's own connections resolve with, which asks the network nothing.
+    own_dns: Option<Arc<dyn HostResolver>>,
+    pub upstreams: DnsUpstreams,
+    /// The options the config runs under: the ones it was installed with, then each change
+    /// made while it was in force. What it dials for itself after another took over is still
+    /// routed by these.
+    live: ArcSwap<LiveOptions>,
     pub(crate) owner_cache: OwnerCache,
 }
 
+pub struct Parts {
+    pub program: RouteProgram,
+    pub outbounds: Arc<Outbounds>,
+    pub dns: Arc<Resolver>,
+    pub sniffer: Arc<Dispatcher>,
+    pub geo: Arc<GeoStore>,
+    pub platform: Arc<dyn Platform>,
+    pub scripts: Arc<dyn ScriptHooks>,
+    /// What `dns` dials its upstreams through.
+    pub upstreams: DnsUpstreams,
+    /// The options that come into force with the config.
+    pub live: LiveOptions,
+}
+
 impl Runtime {
-    pub fn new(
-        program: RouteProgram,
-        outbounds: Arc<Outbounds>,
-        dns: Arc<Resolver>,
-        sniffer: Arc<Dispatcher>,
-        geo: Arc<GeoStore>,
-        platform: Arc<dyn Platform>,
-        scripts: Arc<dyn ScriptHooks>,
-    ) -> Self {
+    pub fn new(parts: Parts) -> Arc<Self> {
+        Arc::new_cyclic(|seated| Runtime::seated(parts, seated))
+    }
+
+    fn seated(parts: Parts, seated: &Weak<Runtime>) -> Runtime {
+        parts.upstreams.seat(seated);
+        let mesh = parts.outbounds.env().mesh.clone();
         Runtime {
-            program,
-            outbounds,
-            inner_dns: dns.unscripted(),
-            dns,
-            sniffer,
-            geo,
-            platform,
-            scripts,
+            program: parts.program,
+            outbounds: parts.outbounds,
+            inner_dns: parts.dns.unscripted(),
+            own_dns: mesh.as_ref().map(|_| parts.dns.outside_mesh()),
+            dns: parts.dns,
+            sniffer: parts.sniffer,
+            geo: parts.geo,
+            platform: parts.platform,
+            scripts: parts.scripts,
+            mesh,
+            upstreams: parts.upstreams,
+            live: ArcSwap::from_pointee(parts.live),
             owner_cache: OwnerCache::default(),
         }
+    }
+
+    /// Whether anything was made for the lookups a joined network makes for itself: their
+    /// resolver, or the dialer of its upstreams.
+    pub fn keeps_own_lookups(&self) -> bool {
+        self.own_dns.is_some() || self.upstreams.made_own()
+    }
+
+    pub(crate) fn live(&self) -> LiveOptions {
+        **self.live.load()
     }
 
     pub(crate) fn dns_lookup<'a>(
@@ -75,22 +113,46 @@ impl Runtime {
         initiator: Initiator,
     ) -> impl Future<Output = io::Result<LookupIps>> + Send + 'a {
         if flow.is_inner() {
-            self.inner_dns.lookup(host, version, initiator)
+            self.inner_resolver(flow).lookup(host, version, initiator)
         } else {
             self.dns.lookup(host, version, initiator)
         }
     }
 
+    /// The joined network, when it may take `flow` on its own: not when the inbound names the
+    /// proxy the flow goes through, which is taken as written.
+    pub(crate) fn mesh_for(&self, flow: &FlowState) -> Option<&dyn MeshClaims> {
+        self.usable_mesh(flow)
+            .filter(|_| flow.special_proxy.is_none())
+            .map(|mesh| mesh.as_ref())
+    }
+
+    /// The joined network, when `flow` may be dialed through it at all.
+    fn usable_mesh(&self, flow: &FlowState) -> Option<&Arc<dyn MeshClaims>> {
+        self.mesh
+            .as_ref()
+            .filter(|_| flow.mesh_use == MeshUse::Allowed)
+    }
+
     /// The outbounds' dial environment, resolving without `dns` scripts for the core's own flows.
     pub(crate) fn env_for(&self, flow: &FlowState) -> Arc<DialEnv> {
         let env = self.outbounds.env();
-        if !flow.is_inner() {
+        let mesh = self.usable_mesh(flow);
+        if !flow.is_inner() && mesh.is_some() == env.mesh.is_some() {
             return env;
         }
         Arc::new(DialEnv {
-            resolver: Arc::clone(&self.inner_dns),
+            resolver: Arc::clone(self.inner_resolver(flow)),
+            mesh: mesh.cloned(),
             ..(*env).clone()
         })
+    }
+
+    fn inner_resolver(&self, flow: &FlowState) -> &Arc<dyn HostResolver> {
+        match flow.mesh_use {
+            MeshUse::Barred => self.own_dns.as_ref().unwrap_or(&self.inner_dns),
+            MeshUse::Allowed => &self.inner_dns,
+        }
     }
 }
 
@@ -196,13 +258,18 @@ pub(crate) struct Inner {
     pub tasks: Tasks,
     pub interceptor: ArcSwapOption<InterceptorSlot>,
     runtime: ArcSwapOption<Runtime>,
-    live: ArcSwap<LiveOptions>,
     status: AtomicU8,
+    status_changed: Notify,
 }
 
 impl Inner {
+    /// The options of the config in force, for work that began in no config of its own; a
+    /// flow reads its runtime's.
     pub fn live(&self) -> LiveOptions {
-        **self.live.load()
+        self.runtime
+            .load()
+            .as_deref()
+            .map_or_else(LiveOptions::default, Runtime::live)
     }
 
     pub fn runtime_for(&self, kind: InboundKind) -> Option<Arc<Runtime>> {
@@ -211,6 +278,12 @@ impl Inner {
         } else {
             None
         }
+    }
+
+    /// The runtime the core's own connections are made in.
+    pub(crate) fn own_runtime(&self) -> io::Result<Arc<Runtime>> {
+        self.runtime_for(InboundKind::Inner)
+            .ok_or_else(|| concord_common::io_error("the core is not running"))
     }
 
     pub(crate) fn handles(&self, kind: InboundKind) -> bool {
@@ -237,8 +310,8 @@ impl Tunnel {
                 tasks,
                 interceptor: ArcSwapOption::empty(),
                 runtime: ArcSwapOption::empty(),
-                live: ArcSwap::from_pointee(LiveOptions::default()),
                 status: AtomicU8::new(TunnelStatus::Suspended as u8),
+                status_changed: Notify::new(),
             }),
         }
     }
@@ -261,6 +334,7 @@ impl Tunnel {
         })
     }
 
+    /// Puts a config in force, and its options with it.
     pub fn install(&self, runtime: Arc<Runtime>) {
         self.inner.runtime.store(Some(runtime));
     }
@@ -273,20 +347,37 @@ impl Tunnel {
         self.inner.runtime.load_full()
     }
 
-    pub fn set_status(&self, status: TunnelStatus) {
-        self.inner.status.store(status as u8, Ordering::Release);
+    /// What a config's resolver dials its upstreams through, for the runtime built of it.
+    pub fn dns_upstreams(&self) -> DnsUpstreams {
+        DnsUpstreams::new(&self.inner)
     }
 
-    pub fn is_suspended(&self) -> bool {
-        self.inner.status.load(Ordering::Acquire) == TunnelStatus::Suspended as u8
+    pub fn set_status(&self, status: TunnelStatus) {
+        self.inner.status.store(status as u8, Ordering::Release);
+        self.inner.status_changed.notify_waiters();
+    }
+
+    /// Returns once the status is anything but `Suspended`.
+    pub async fn resumed(&self) {
+        loop {
+            let mut changed = pin!(self.inner.status_changed.notified());
+            changed.as_mut().enable();
+            if self.inner.status.load(Ordering::Acquire) != TunnelStatus::Suspended as u8 {
+                return;
+            }
+            changed.await;
+        }
     }
 
     pub fn live(&self) -> LiveOptions {
         self.inner.live()
     }
 
+    /// Changes the options of the config in force.
     pub fn set_live(&self, live: LiveOptions) {
-        self.inner.live.store(Arc::new(live));
+        if let Some(runtime) = &*self.inner.runtime.load() {
+            runtime.live.store(Arc::new(live));
+        }
     }
 
     pub fn tasks(&self) -> &Tasks {
@@ -298,7 +389,7 @@ impl Tunnel {
     }
 
     pub async fn dial_inner(&self, target: &Address, proxy: Option<&str>) -> io::Result<BoxStream> {
-        tcp::dial_inner(&self.inner, target, proxy)
+        self.dial_inner_routed(target, proxy)
             .await
             .map(|(stream, _)| stream)
     }
@@ -310,7 +401,8 @@ impl Tunnel {
         target: &Address,
         proxy: Option<&str>,
     ) -> io::Result<(BoxStream, Box<[Arc<str>]>)> {
-        tcp::dial_inner(&self.inner, target, proxy).await
+        let runtime = self.inner.own_runtime()?;
+        tcp::dial_inner(&self.inner, &runtime, Self::own(&runtime, target, proxy)).await
     }
 
     pub async fn associate_inner(
@@ -318,7 +410,17 @@ impl Tunnel {
         target: &Address,
         proxy: Option<&str>,
     ) -> io::Result<Arc<dyn PacketSession>> {
-        tcp::associate_inner(&self.inner, target, proxy).await
+        let runtime = self.inner.own_runtime()?;
+        tcp::associate_inner(&self.inner, &runtime, Self::own(&runtime, target, proxy)).await
+    }
+
+    fn own<'a>(runtime: &Runtime, target: &'a Address, proxy: Option<&'a str>) -> tcp::Own<'a> {
+        tcp::Own {
+            target,
+            proxy,
+            mesh_use: MeshUse::Allowed,
+            live: runtime.live(),
+        }
     }
 
     /// `route.check`: the route the rules give a name right now, with nothing
@@ -327,7 +429,7 @@ impl Tunnel {
         let runtime = self.inner.runtime.load_full()?;
         let mut flow = tcp::inner_flow(host, concord_common::Network::Tcp, proxy);
         crate::flow::pre_handle(&mut flow, &runtime.dns).ok()?;
-        let live = self.inner.live();
+        let live = runtime.live();
         let decision = route(&mut flow, &runtime, &live, Touch::No).await.ok()?;
         Some(RouteExplanation::from_decision(&flow, decision))
     }
@@ -349,7 +451,7 @@ impl Tunnel {
             flow.process = Some(Arc::new(process));
         }
         crate::flow::pre_handle(&mut flow, &runtime.dns)?;
-        let live = self.inner.live();
+        let live = runtime.live();
         let decision = route(&mut flow, &runtime, &live, Touch::No)
             .await
             .map_err(|err| err.to_string())?;
@@ -361,7 +463,7 @@ impl Tunnel {
         let runtime = self.inner.runtime.load_full()?;
         let mut flow = tcp::inner_flow(host, concord_common::Network::Tcp, proxy);
         crate::flow::pre_handle(&mut flow, &runtime.dns).ok()?;
-        let live = self.inner.live();
+        let live = runtime.live();
         let decision = route(&mut flow, &runtime, &live, Touch::No).await.ok()?;
         Some(decision.exit_name())
     }
@@ -416,6 +518,10 @@ impl FlowHandler for Tunnel {
         let _round = crate::udp::BatchRound::begin(&self.inner);
         round();
     }
+
+    fn open_udp_assoc(&self) -> Option<Arc<dyn concord_common::UdpAssoc>> {
+        Some(crate::udp::open_assoc(&self.inner))
+    }
 }
 
 use std::future::Future;
@@ -467,5 +573,34 @@ mod owner_cache_tests {
         assert!(cache.get(&key(0), now).is_some());
         assert!(cache.get(&key(1), now).is_none());
         assert!(cache.get(&key(u16::MAX), now).is_some());
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use concord_common::NullSink;
+
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiter_resumes_on_the_status_change_and_not_before() {
+        let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
+        let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
+        let waiter = tokio::spawn({
+            let tunnel = tunnel.clone();
+            async move {
+                tunnel.resumed().await;
+                tokio::time::Instant::now()
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!waiter.is_finished());
+        let changed_at = tokio::time::Instant::now();
+        tunnel.set_status(TunnelStatus::Inner);
+        let resumed_at = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("the waiter heard the change")
+            .unwrap();
+        assert_eq!(resumed_at, changed_at);
     }
 }

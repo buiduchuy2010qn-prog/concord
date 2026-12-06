@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -19,16 +20,27 @@ pub(crate) fn is_fd_exhaustion(err: &io::Error) -> bool {
     matches!(err.raw_os_error(), Some(23 | 24 | 10024))
 }
 
-pub(crate) async fn accept_loop(
+pub async fn accept_loop(
     listener: TcpListener,
     cancel: CancellationToken,
-    mut on_accept: impl FnMut(TcpStream, SocketAddr),
+    on_accept: impl FnMut(TcpStream, SocketAddr),
 ) {
+    accept_loop_with(|| listener.accept(), cancel, on_accept).await;
+}
+
+async fn accept_loop_with<T, F, Fut>(
+    mut accept: F,
+    cancel: CancellationToken,
+    mut on_accept: impl FnMut(T, SocketAddr),
+) where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = io::Result<(T, SocketAddr)>>,
+{
     let mut delay = Duration::ZERO;
     loop {
         let accepted = tokio::select! {
             () = cancel.cancelled() => return,
-            accepted = listener.accept() => accepted,
+            accepted = accept() => accepted,
         };
         match accepted {
             Ok((stream, from)) => {
@@ -56,7 +68,14 @@ pub(crate) async fn accept_loop(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    use concord_common::sync::lock;
+    use tracing::Level;
+
     use super::*;
+    use crate::log_capture::EventCapture;
 
     #[test]
     fn backoff_doubles_from_five_milliseconds_to_one_second() {
@@ -86,5 +105,64 @@ mod tests {
         cancel.cancel();
         task.await.unwrap();
         TcpListener::bind(addr).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_errors_log_warn_once_per_streak_and_skip_lost_connections() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let _guard = tracing::subscriber::set_default(EventCapture(events.clone()));
+
+        let peer: SocketAddr = "127.0.0.1:5353".parse().unwrap();
+        let mut steps = VecDeque::from([
+            Err(io::Error::from(io::ErrorKind::ConnectionAborted)),
+            Err(io::Error::from_raw_os_error(24)),
+            Err(io::Error::other("second in streak")),
+            Ok(((), peer)),
+            Err(io::Error::other("after recovery")),
+        ]);
+        let start = tokio::time::Instant::now();
+        let mut elapsed_ms = Vec::new();
+        let cancel = CancellationToken::new();
+        let cancel_on_end = cancel.clone();
+        let mut accepted = 0usize;
+
+        accept_loop_with(
+            || {
+                elapsed_ms.push(start.elapsed().as_millis());
+                let next = steps.pop_front();
+                let cancel = cancel_on_end.clone();
+                async move {
+                    match next {
+                        Some(step) => step,
+                        None => {
+                            cancel.cancel();
+                            std::future::pending().await
+                        }
+                    }
+                }
+            },
+            cancel,
+            |(), addr| {
+                assert_eq!(addr, peer);
+                accepted += 1;
+            },
+        )
+        .await;
+
+        assert_eq!(accepted, 1);
+        assert_eq!(
+            elapsed_ms,
+            [0, 0, 5, 15, 15, 20],
+            "lost connections must not back off; errors double from 5 ms and reset on Ok"
+        );
+        let captured = lock(&events);
+        assert_eq!(captured.len(), 2, "{captured:?}");
+        assert_eq!(captured[0].0, Level::WARN);
+        assert!(
+            captured[0].1.contains("out of file descriptors"),
+            "{captured:?}"
+        );
+        assert_eq!(captured[1].0, Level::WARN);
+        assert!(captured[1].1.contains("after recovery"), "{captured:?}");
     }
 }

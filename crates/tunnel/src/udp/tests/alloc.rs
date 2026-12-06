@@ -8,6 +8,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::sync::atomic::AtomicUsize;
 
 use super::*;
 use crate::runtime::TunnelStatus;
@@ -200,7 +201,7 @@ fn established(
 ) -> (Tunnel, Arc<Inner>, Arc<Session>) {
     let (tunnel, inner) = inner();
     tunnel.set_status(TunnelStatus::Running);
-    let session = session_with(&inner, socket, reply, 1);
+    let session = session_with(&inner, socket, reply);
     let id = FlowId {
         src: source(),
         conn: 0,

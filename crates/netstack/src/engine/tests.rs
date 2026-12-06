@@ -1,0 +1,100 @@
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use tokio::io::AsyncWriteExt;
+
+use super::*;
+use crate::wire::{
+    FLAG_ACK, FLAG_SYN, L4Checksum, Parsed, TcpHeader, TcpOptions, emit_tcp, parse_packet,
+    parse_tcp,
+};
+
+#[derive(Default)]
+struct Sent(Vec<Vec<u8>>);
+
+impl Egress for Sent {
+    fn send(&mut self, build: &mut dyn FnMut(&mut [u8]) -> Option<usize>) -> bool {
+        let mut buf = vec![0; 2048];
+        if let Some(len) = build(&mut buf) {
+            buf.truncate(len);
+            self.0.push(buf);
+        }
+        true
+    }
+}
+
+fn sent_end(out: &mut Sent) -> u32 {
+    let packet = out.0.pop().unwrap();
+    out.0.clear();
+    let Ok(Parsed::Packet(view)) = parse_packet(&packet) else {
+        panic!("invalid packet");
+    };
+    let segment = parse_tcp(view.l4).unwrap();
+    segment
+        .seq
+        .wrapping_add(segment.payload.len() as u32)
+        .wrapping_add(u32::from(segment.has(FLAG_SYN)))
+}
+
+fn from_peer(stack: &mut TcpStack, out: &mut Sent, flags: u8, seq: u32, ack: u32) {
+    let local: SocketAddr = "10.0.0.2:40000".parse().unwrap();
+    let remote: SocketAddr = "10.0.0.1:443".parse().unwrap();
+    let header = TcpHeader {
+        src: remote,
+        dst: local,
+        seq,
+        ack,
+        flags,
+        window: 65_535,
+    };
+    let mut packet = [0; 128];
+    let len = emit_tcp(
+        &mut packet,
+        &header,
+        &TcpOptions::default(),
+        0,
+        L4Checksum::Full,
+        |_| Some(()),
+    )
+    .unwrap();
+    let Ok(Parsed::Packet(view)) = parse_packet(&packet[..len]) else {
+        panic!("invalid peer packet");
+    };
+    stack.input(view.src, view.dst, view.l4, out, |_, _| Admit::Reject);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_connection_that_keeps_going_idle_holds_a_bounded_number_of_timers() {
+    let mut stack = TcpStack::new(StackConfig::default());
+    let mut out = Sent::default();
+    let mut stream = stack
+        .connect(
+            "10.0.0.2:40000".parse().unwrap(),
+            "10.0.0.1:443".parse().unwrap(),
+            Congestion::Cubic,
+        )
+        .unwrap();
+    stack.poll(&mut out);
+    let start = sent_end(&mut out);
+    from_peer(&mut stack, &mut out, FLAG_SYN | FLAG_ACK, 999, start);
+    stack.poll(&mut out);
+    out.0.clear();
+
+    for _ in 0..600 {
+        stream.write_all(b"x").await.unwrap();
+        stack.poll(&mut out);
+        let end = sent_end(&mut out);
+        from_peer(&mut stack, &mut out, FLAG_ACK, 1000, end);
+        stack.poll(&mut out);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        stack.poll(&mut out);
+        out.0.clear();
+    }
+
+    assert_eq!(stack.len(), 1);
+    assert!(
+        stack.timers.len() <= 2,
+        "{} timer entries for one connection after ten minutes",
+        stack.timers.len()
+    );
+}

@@ -4,16 +4,15 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker, ready};
 
 use concord_common::{Address, ReplySource, UdpReply};
 
 use super::pool::TxPool;
 use super::replies::ReplyQueue;
 use super::reply_packet::ReplyPacket;
-use super::stats::StackStats;
 
-const TABLE_LIMIT: usize = 65_536;
+pub(super) const TABLE_LIMIT: usize = 16_384;
 
 #[derive(Default)]
 pub(crate) struct FxHasher(u64);
@@ -63,7 +62,6 @@ pub(crate) struct UdpReplyHandle {
     pool: Arc<TxPool>,
     replies: Weak<ReplyQueue>,
     mtu: usize,
-    stats: Arc<StackStats>,
 }
 
 impl UdpReply for UdpReplyHandle {
@@ -74,27 +72,7 @@ impl UdpReply for UdpReplyHandle {
         from: &Address,
     ) -> Poll<io::Result<()>> {
         let reply = ReplyPacket::new(payload, from, self.local)?;
-        if reply.len() > self.mtu {
-            return self.poll_write_fragments(cx, &reply);
-        }
-        let mut slot = match self.pool.poll_take_free(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(None) => {
-                return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
-            }
-            Poll::Ready(Some(slot)) => slot,
-        };
-        match reply.write(&mut slot, self.pool.checksum) {
-            Ok(()) => {
-                self.pool.push_filled(slot);
-                self.stats.udp_replies.fetch_add(1, Ordering::Relaxed);
-                Poll::Ready(Ok(()))
-            }
-            Err(error) => {
-                self.pool.release(slot);
-                Poll::Ready(Err(error))
-            }
-        }
+        write_reply(&self.pool, self.mtu, &reply, Some(cx.waker()))
     }
 
     /// The source stays with this queue's driver even when the session's later uploads come
@@ -110,38 +88,56 @@ impl UdpReply for UdpReplyHandle {
     }
 }
 
-impl UdpReplyHandle {
-    fn poll_write_fragments(
-        &self,
-        cx: &mut Context<'_>,
-        reply: &ReplyPacket<'_>,
-    ) -> Poll<io::Result<()>> {
-        let Some(fragments) = reply.fragments(self.mtu)? else {
-            self.stats.udp_oversize.fetch_add(1, Ordering::Relaxed);
+fn write_reply(
+    pool: &TxPool,
+    mtu: usize,
+    reply: &ReplyPacket<'_>,
+    waker: Option<&Waker>,
+) -> Poll<io::Result<()>> {
+    if reply.len() <= mtu {
+        let Some(mut slot) = ready!(pool.poll_take_free(waker)) else {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        };
+        if let Err(error) = reply.write(&mut slot, pool.checksum) {
+            pool.release(slot);
+            return Poll::Ready(Err(error));
+        }
+        pool.push_filled(slot);
+    } else {
+        let Some(fragments) = reply.fragments(mtu)? else {
+            pool.stats.udp_oversize.fetch_add(1, Ordering::Relaxed);
             return Poll::Ready(Ok(()));
         };
-        let mut slots = match self.pool.poll_take_many(cx, fragments.count) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(None) => {
-                return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
-            }
-            Poll::Ready(Some(slots)) => slots,
+        let Some(mut slots) = ready!(pool.poll_take_many(waker, fragments.count)) else {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         };
         if slots.is_empty() {
-            self.stats.udp_oversize.fetch_add(1, Ordering::Relaxed);
+            pool.stats.udp_oversize.fetch_add(1, Ordering::Relaxed);
             return Poll::Ready(Ok(()));
         }
-        if let Err(error) = fragments.write(&mut slots, self.pool.next_ident()) {
+        if let Err(error) = fragments.write(&mut slots, pool.next_ident()) {
             for slot in slots {
-                self.pool.release(slot);
+                pool.release(slot);
             }
             return Poll::Ready(Err(error));
         }
         for slot in slots {
-            self.pool.push_filled(slot);
+            pool.push_filled(slot);
         }
-        self.stats.udp_replies.fetch_add(1, Ordering::Relaxed);
-        Poll::Ready(Ok(()))
+    }
+    pool.stats.udp_replies.fetch_add(1, Ordering::Relaxed);
+    Poll::Ready(Ok(()))
+}
+
+pub(super) fn try_write_local_reply(
+    pool: &TxPool,
+    mtu: usize,
+    local: SocketAddr,
+    from: SocketAddr,
+    payload: &[u8],
+) {
+    if let Ok(reply) = ReplyPacket::new(payload, &Address::Socket(from), local) {
+        let _ = write_reply(pool, mtu, &reply, None);
     }
 }
 
@@ -158,7 +154,6 @@ struct Recent {
 pub(crate) struct UdpTable {
     entries: HashMap<SocketAddr, Entry, FxBuild>,
     recency: VecDeque<Recent>,
-    #[cfg(test)]
     limit: usize,
     timeout_micros: i64,
     /// Set once a driver round: a flow's last use only needs the sweep's precision.
@@ -166,7 +161,6 @@ pub(crate) struct UdpTable {
     pool: Arc<TxPool>,
     replies: Weak<ReplyQueue>,
     mtu: usize,
-    stats: Arc<StackStats>,
     #[cfg(test)]
     work_steps: usize,
 }
@@ -177,40 +171,28 @@ impl UdpTable {
         pool: Arc<TxPool>,
         replies: Weak<ReplyQueue>,
         mtu: usize,
-        stats: Arc<StackStats>,
     ) -> Self {
         UdpTable {
             entries: HashMap::with_capacity_and_hasher(256, FxBuild::default()),
             recency: VecDeque::with_capacity(256),
-            #[cfg(test)]
             limit: TABLE_LIMIT,
             timeout_micros,
             now: 0,
             pool,
             replies,
             mtu,
-            stats,
             #[cfg(test)]
             work_steps: 0,
         }
     }
 
-    #[cfg(test)]
-    fn with_limit(mut self, limit: usize) -> Self {
-        assert!(limit > 0);
-        self.limit = limit;
+    pub(super) fn with_limit(mut self, limit: usize) -> Self {
+        self.limit = limit.max(1);
         self
     }
 
     fn limit(&self) -> usize {
-        #[cfg(test)]
-        {
-            self.limit
-        }
-        #[cfg(not(test))]
-        {
-            TABLE_LIMIT
-        }
+        self.limit
     }
 
     pub fn len(&self) -> usize {
@@ -226,13 +208,8 @@ impl UdpTable {
         if self.entries.len() >= self.limit() && !self.entries.contains_key(&local) {
             self.evict_oldest();
         }
-        let (pool, replies, mtu, stats, recency) = (
-            &self.pool,
-            &self.replies,
-            self.mtu,
-            &self.stats,
-            &mut self.recency,
-        );
+        let (pool, replies, mtu, recency) =
+            (&self.pool, &self.replies, self.mtu, &mut self.recency);
         let entry = self.entries.entry(local).or_insert_with(|| {
             recency.push_back(Recent { local, seen: now });
             Entry {
@@ -241,7 +218,6 @@ impl UdpTable {
                     pool: Arc::clone(pool),
                     replies: Weak::clone(replies),
                     mtu,
-                    stats: Arc::clone(stats),
                 }),
                 last_active: now,
             }
@@ -293,14 +269,8 @@ mod tests {
     use concord_netstack::wire::{parse_ip, parse_udp};
 
     fn table(slots: usize) -> (UdpTable, Arc<TxPool>) {
-        let pool = Arc::new(TxPool::new(slots, 256));
-        let table = UdpTable::new(
-            1_000_000,
-            Arc::clone(&pool),
-            Weak::new(),
-            256,
-            Arc::default(),
-        );
+        let pool = Arc::new(TxPool::new(slots, 256, Default::default()));
+        let table = UdpTable::new(1_000_000, Arc::clone(&pool), Weak::new(), 256);
         (table, pool)
     }
 
@@ -368,7 +338,7 @@ mod tests {
         assert_eq!(count, 3);
         let view = parse_ip(&whole).unwrap();
         assert_eq!(parse_udp(&view).unwrap().payload, &payload[..]);
-        assert_eq!(table.stats.udp_replies.load(Ordering::Relaxed), 1);
+        assert_eq!(table.pool.stats.udp_replies.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -381,7 +351,7 @@ mod tests {
             Poll::Ready(Ok(()))
         ));
         assert!(pool.pop_filled().is_none());
-        assert_eq!(tiny.stats.udp_oversize.load(Ordering::Relaxed), 1);
+        assert_eq!(tiny.pool.stats.udp_oversize.load(Ordering::Relaxed), 1);
 
         let (mut small, pool) = table(3);
         let reply = Arc::clone(small.reply_for("10.0.0.2:5000".parse().unwrap()));
@@ -393,6 +363,27 @@ mod tests {
             Poll::Ready(Ok(()))
         ));
         pool.release(held.1);
+    }
+
+    #[test]
+    fn a_local_reply_drops_when_the_whole_datagram_will_not_fit() {
+        let local = "10.0.0.2:5000".parse().unwrap();
+        let from = "10.0.0.1:53".parse().unwrap();
+        for (len, held) in [(10, 2), (300, 1)] {
+            let pool = TxPool::new(2, 256, Default::default());
+            let occupied: Vec<_> = (0..held).map(|_| pool.take_free().unwrap()).collect();
+            let payload = vec![7; len];
+            try_write_local_reply(&pool, 256, local, from, &payload);
+            for slot in occupied {
+                pool.release(slot);
+            }
+            assert!(pool.pop_filled().is_none());
+            assert_eq!(pool.free_count(), 2);
+            assert_eq!(pool.stats.udp_replies.load(Ordering::Relaxed), 0);
+            try_write_local_reply(&pool, 256, local, from, &payload);
+            assert_eq!(pool.stats.udp_replies.load(Ordering::Relaxed), 1);
+            assert!(pool.pop_filled().is_some());
+        }
     }
 
     #[test]
