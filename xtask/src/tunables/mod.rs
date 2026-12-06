@@ -2,12 +2,15 @@
 //! `bins/` to the tunables rule in `.agents/rules.md`. Each item is registered once: as a tunable
 //! with its basis in the "Tunables" table of `.agents/reference-choices.md`, as a wire or format
 //! constant under "Wire And Format Constants" there, or in `xtask/tunables.txt`, the ratchet of
-//! tunables still without a basis, which only shrinks. A table row or ratchet line also records
-//! the value, so a change of value fails until its row is updated. Whether a citation supports
-//! the value is the reviewer's to open.
+//! tunables still without a basis, which only shrinks except when retracting an unsupported basis
+//! (values unchanged, naming the retracted items in the same change). A table row or ratchet line
+//! also records the value, so a change of value fails until its row is updated. Whether a citation
+//! supports the value is the reviewer's to open.
 
 mod scan;
 mod value;
+
+pub(crate) use scan::{TestCfg, test_only};
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -21,8 +24,9 @@ const TUNABLES: &str = "## Tunables";
 const WIRE: &str = "## Wire And Format Constants";
 const TUNABLE_COLUMNS: &[&str] = &["Item", "Value", "Basis", "Citation or derivation"];
 const WIRE_COLUMNS: &[&str] = &["Item or module", "Spec"];
-/// Entries in `xtask/tunables.txt`. It only comes down: lower it with the file.
-const RATCHET_CEILING: usize = 75;
+/// Entries in `xtask/tunables.txt`. Only shrinks, except when retracting an unsupported basis
+/// (values unchanged, naming the retracted items in the same change).
+const RATCHET_CEILING: usize = 44;
 
 pub(crate) fn check(root: &Path) -> Result<(), String> {
     let items = scan(root)?;
@@ -185,7 +189,9 @@ fn basis_problem(row: &Row) -> Option<String> {
             "basis A cites no spec (an RFC, a draft, a `file:line`, or a URL and its section)"
                 .to_string(),
         ),
-        "B" if cited && crate::reference_choices::names_reference(citation) => None,
+        "B" if cited && crate::reference_choices::names_reference(citation) => {
+            not_a_mitm_reference(row)
+        }
         "B" => {
             Some("basis B cites no `file:line` in a reference named under References".to_string())
         }
@@ -195,6 +201,34 @@ fn basis_problem(row: &Row) -> Option<String> {
         "O" => Some("basis O cites no `file:line` for the requirement".to_string()),
         other => Some(format!("basis `{other}` is not A, B, C or O")),
     }
+}
+
+/// Items of the MITM engine; mihomo, sing-box and the Go library have no MITM, so a value of
+/// theirs is no reference for one of these.
+const MITM_ITEMS: &[&str] = &[
+    "mitm::",
+    "engine::engine::mitm::",
+    "config::mitm::",
+    "api::control::mitm::",
+];
+const NOT_MITM_REFERENCES: &[&str] =
+    &["mihomo", "sing-box", "sing", "Go", "net/http", "crypto/tls"];
+
+fn not_a_mitm_reference(row: &Row) -> Option<String> {
+    if !row
+        .items
+        .iter()
+        .any(|item| MITM_ITEMS.iter().any(|prefix| item.starts_with(prefix)))
+    {
+        return None;
+    }
+    let named = NOT_MITM_REFERENCES
+        .iter()
+        .find(|name| crate::reference_choices::has_word(&row.citation, name))?;
+    Some(format!(
+        "basis B of a MITM item cites `{named}`, which has no MITM; cite the Surge manual (A) or \
+         derive the value from its use (O)"
+    ))
 }
 
 fn has_spec(text: &str) -> bool {
@@ -333,8 +367,10 @@ fn ratchet_problems(
 ) {
     if ratcheted.len() > ceiling {
         problems.push(format!(
-            "{RATCHET}: {} entries, above the ceiling of {ceiling}; the ratchet only shrinks: give \
-             a new tunable its basis in {DOC} `{TUNABLES}`",
+            "{RATCHET}: {} entries, above the ceiling of {ceiling}; the ratchet only shrinks \
+             (raise it only when retracting an unsupported basis with values unchanged, naming \
+             the retracted items in the same change): give a new tunable its basis in {DOC} \
+             `{TUNABLES}`",
             ratcheted.len()
         ));
     } else if ratcheted.len() < ceiling {
@@ -618,6 +654,70 @@ mod tests {
         );
         let problems = found(SOURCE, &rows, WIRE_ROWS, RATCHET_LINES, 1);
         assert!(problems.iter().any(|p| p.contains("basis B cites no")));
+    }
+
+    #[test]
+    fn a_mitm_item_cannot_rest_on_mihomo_sing_box_or_go() {
+        let source = "const WAIT: usize = 5;\n";
+        let mitm = |citation: &str| {
+            problems(
+                &items("crates/mitm/src/engine.rs", source),
+                &doc(
+                    &format!("| `mitm::engine::WAIT` | 5 | B | {citation} |\n"),
+                    "",
+                ),
+                "# header\n",
+                0,
+            )
+        };
+        for citation in [
+            "mihomo `component/sniffer/dispatcher.go:226`",
+            "sing-box `constant/timeout.go:9`",
+            "sing `common/buf/buffer_standard.go:6`",
+            "Go's `DefaultTransport` (`net/http/transport.go:56`)",
+        ] {
+            assert!(
+                mitm(citation)
+                    .iter()
+                    .any(|p| p.contains("which has no MITM")),
+                "{citation}"
+            );
+        }
+        assert!(
+            mitm("Rust regex-syntax 0.8.11 parsing (`src/hir/literal.rs:163`)").is_empty(),
+            "a Rust library's default is a reference, and `parsing` is not `sing`"
+        );
+        let elsewhere = problems(
+            &items("crates/net/src/relay.rs", source),
+            &doc(
+                "| `net::relay::WAIT` | 5 | B | mihomo `tunnel/tunnel.go:63` |\n",
+                "",
+            ),
+            "# header\n",
+            0,
+        );
+        assert!(elsewhere.is_empty(), "{elsewhere:#?}");
+    }
+
+    #[test]
+    fn a_new_number_in_a_mitm_module_needs_its_own_row() {
+        let mut all = scan(&root()).unwrap();
+        for module in ["gzip", "hostlist", "target"] {
+            all.extend(items(
+                &format!("crates/mitm/src/{module}.rs"),
+                "const NEW_LIMIT: usize = 7;\n",
+            ));
+        }
+        let doc = std::fs::read_to_string(root().join(DOC)).unwrap();
+        let ratchet = std::fs::read_to_string(root().join(RATCHET)).unwrap();
+        let problems = problems(&all, &doc, &ratchet, RATCHET_CEILING);
+        for module in ["gzip", "hostlist", "target"] {
+            let unregistered = format!("`mitm::{module}::NEW_LIMIT` = 7 has no basis");
+            assert!(
+                problems.iter().any(|p| p.contains(&unregistered)),
+                "{module}: {problems:#?}"
+            );
+        }
     }
 
     #[test]

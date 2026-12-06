@@ -91,7 +91,7 @@ dependencies = [
  "scrypt 0.11.0",
  "sha2 0.10.9",
  "subtle",
- "x25519-dalek 2.0.1",
+ "x25519-dalek",
  "zeroize",
 ]
 
@@ -955,6 +955,7 @@ dependencies = [
 name = "concord-api"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "base64 0.23.1",
  "concord-common",
  "concord-engine",
@@ -977,6 +978,7 @@ name = "concord-common"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "compact_str",
  "concord-test-support",
  "hyper",
@@ -1006,6 +1008,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "uuid",
 ]
 
 [[package]]
@@ -1053,6 +1056,7 @@ dependencies = [
  "log",
  "serde_json",
  "tempfile",
+ "tikv-jemallocator",
  "tokio",
  "tokio-util",
  "tracing",
@@ -1098,12 +1102,14 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "async-trait",
+ "aws-lc-rs",
  "bytes",
  "concord-common",
  "concord-config",
  "concord-dns",
  "concord-group",
  "concord-inbound",
+ "concord-mesh",
  "concord-mitm",
  "concord-net",
  "concord-platform",
@@ -1120,6 +1126,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "md-5",
+ "quinn",
  "rand 0.10.3",
  "rcgen",
  "regex",
@@ -1178,6 +1185,7 @@ dependencies = [
  "md-5",
  "psl",
  "serde_json",
+ "sha2 0.11.1",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -1220,6 +1228,32 @@ dependencies = [
  "sha2 0.11.1",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "concord-mesh"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "async-trait",
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "concord-common",
+ "concord-config",
+ "concord-net",
+ "concord-netstack",
+ "concord-platform",
+ "concord-proxy",
+ "concord-tsnet",
+ "gotatun",
+ "hickory-proto",
+ "rand 0.10.3",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -1308,8 +1342,11 @@ dependencies = [
  "mio",
  "rustls-native-certs",
  "rustls-pki-types",
+ "serde_json",
  "socket2",
  "tempfile",
+ "thiserror 2.0.21",
+ "tikv-jemalloc-sys",
  "tokio",
  "tracing",
  "windows-sys 0.61.2",
@@ -1329,7 +1366,6 @@ name = "concord-proxy"
 version = "0.1.0"
 dependencies = [
  "aes",
- "aes-gcm",
  "arc-swap",
  "argon2",
  "async-trait",
@@ -1350,7 +1386,6 @@ dependencies = [
  "concord-test-support",
  "concord-tls",
  "concord-transport",
- "concord-tsnet",
  "crc32fast",
  "flate2",
  "futures-util",
@@ -1369,14 +1404,17 @@ dependencies = [
  "ipnetwork",
  "lzokay-native",
  "md-5",
+ "ml-kem",
  "num-bigint 0.4.8",
  "percent-encoding",
  "quinn",
  "quinn-proto",
  "rand 0.10.3",
  "rcgen",
+ "regex",
  "russh",
  "rustls",
+ "serde",
  "serde_json",
  "sha1",
  "sha2 0.11.1",
@@ -1390,7 +1428,6 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
- "x25519-dalek 3.0.0",
  "x509-parser",
 ]
 
@@ -1406,6 +1443,7 @@ dependencies = [
  "quinn",
  "quinn-proto",
  "rand 0.10.3",
+ "rand_pcg",
  "rcgen",
  "rustls",
  "sha2 0.11.1",
@@ -1419,10 +1457,14 @@ version = "0.1.0"
 dependencies = [
  "concord-api",
  "concord-common",
+ "concord-engine",
+ "concord-platform",
  "concord-proto",
+ "concord-test-support",
  "futures-util",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
@@ -1449,6 +1491,7 @@ dependencies = [
  "serde_json",
  "smallvec",
  "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1485,7 +1528,6 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rustls-webpki",
- "sha2 0.11.1",
  "tempfile",
  "thiserror 2.0.21",
  "time",
@@ -1517,6 +1559,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-pki-types",
+ "scopeguard",
  "sha1",
  "sha2 0.11.1",
  "tokio",
@@ -1548,6 +1591,7 @@ dependencies = [
  "concord-common",
  "concord-netstack",
  "concord-platform",
+ "concord-test-support",
  "concord-tun",
  "core-foundation",
  "futures-util",
@@ -1571,16 +1615,20 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "aws-lc-rs",
+ "bytes",
  "concord-common",
+ "concord-config",
  "concord-dns",
  "concord-group",
  "concord-net",
  "concord-platform",
  "concord-rules",
  "concord-test-support",
+ "concord-tls",
  "dashmap",
  "hex",
  "rand 0.10.3",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -1768,9 +1816,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -2002,7 +2050,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "ed25519",
  "rand_core 0.10.1",
  "serde",
@@ -2523,7 +2571,7 @@ dependencies = [
  "tracing",
  "typed-builder",
  "windows-sys 0.61.2",
- "x25519-dalek 2.0.1",
+ "x25519-dalek",
  "zerocopy",
 ]
 
@@ -3497,6 +3545,7 @@ dependencies = [
  "rand_core 0.10.1",
  "sha3",
  "shake",
+ "zeroize",
 ]
 
 [[package]]
@@ -3508,6 +3557,7 @@ dependencies = [
  "ctutils",
  "hybrid-array",
  "num-traits",
+ "zeroize",
 ]
 
 [[package]]
@@ -4470,7 +4520,7 @@ dependencies = [
  "cipher 0.5.2",
  "crypto-bigint",
  "ctr",
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "data-encoding",
  "delegate",
  "der",
@@ -5397,6 +5447,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "tikv-jemalloc-sys"
+version = "0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a2825c78386b4ae0314074867860ba9577875de945f05992c38815cbec327f0"
+dependencies = [
+ "cc",
+ "libc",
+]
+
+[[package]]
+name = "tikv-jemallocator"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "249f09e49ab1609436f34c776e84231bead18d6a955f119f939bdc1d847561bd"
+dependencies = [
+ "libc",
+ "tikv-jemalloc-sys",
+]
+
+[[package]]
 name = "time"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6296,17 +6366,6 @@ dependencies = [
  "curve25519-dalek 4.1.3",
  "rand_core 0.6.4",
  "serde",
- "zeroize",
-]
-
-[[package]]
-name = "x25519-dalek"
-version = "3.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
-dependencies = [
- "curve25519-dalek 5.0.0",
- "rand_core 0.10.1",
  "zeroize",
 ]
 

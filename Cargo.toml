@@ -10,6 +10,7 @@ members = [
     "crates/tls",
     "crates/transport",
     "crates/quic",
+    "crates/mesh",
     "crates/proxy",
     "crates/dns",
     "crates/group",
@@ -40,7 +41,7 @@ edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-or-later"
 publish = false
-repository = "https://github.com/Vialibrex/concord"
+repository = "https://github.com/concord-net/concord"
 
 [workspace.dependencies]
 concord-common = { path = "crates/common", default-features = false }
@@ -58,6 +59,7 @@ concord-group = { path = "crates/group" }
 concord-tunnel = { path = "crates/tunnel" }
 concord-mitm = { path = "crates/mitm" }
 concord-inbound = { path = "crates/inbound" }
+concord-mesh = { path = "crates/mesh" }
 concord-netstack = { path = "crates/netstack" }
 concord-tun = { path = "crates/tun" }
 concord-engine = { path = "crates/engine" }
@@ -82,6 +84,8 @@ dashmap = "6"
 socket2 = { version = "0.6.5", features = ["all"] }
 libc = "0.2"
 libloading = "0.9"
+tikv-jemallocator = { version = "0.7.0", default-features = false }
+tikv-jemalloc-sys = { version = "0.7.1", default-features = false }
 windows-sys = "0.61"
 
 # Serialization and config.
@@ -142,9 +146,9 @@ blake3 = "1"
 aes = "0.9"
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
 crc32fast = "1"
-x25519-dalek = { version = "3", features = ["static_secrets"] }
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "reduced-round", "zeroize"] }
 chacha20 = { version = "0.10", default-features = false, features = ["xchacha"] }
+ml-kem = { version = "0.3", default-features = false, features = ["alloc", "zeroize"] }
 
 # TUN
 tun-rs = { version = "=2.8.16", default-features = false, features = ["async_tokio"] }
@@ -155,6 +159,7 @@ rtnetlink = "0.24"
 
 # Misc
 base64 = "0.23"
+scopeguard = "1.2"
 clap = { version = "4.5", features = ["derive", "env"] }
 compact_str = { version = "0.10", features = ["serde"] }
 hex = "0.4"
@@ -253,6 +258,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.concord-quic]
+opt-level = 3
+
+[profile.release.package.concord-mesh]
 opt-level = 3
 
 [profile.release.package.concord-transport]

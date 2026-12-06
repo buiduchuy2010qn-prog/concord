@@ -51,6 +51,15 @@ the higher of its `level` and the profile's `log-level`, unless it sets `ignoreL
 `/logs` does to match mihomo, whose subscribers get every entry. Engine state and the route
 counters are the Core's; the host keeps no shadow copy.
 
+A session admits at most `rpc::session::MAX_INFLIGHT` requests at a time, each from its arrival until its final
+answer is queued or its stream ends, and the parameters its admitted requests still hold may add up to one message
+(`limits.maxMessage` in the `core.hello` answer). A request past either is answered at once with `unavailable`
+(target `session`) under its own id and never runs; `$/cancel` and `$/credit` are never refused. A request reusing
+the id of an admitted request still in flight is refused with `invalid_request` and a null id, leaving the first
+untouched. A message above `limits.maxMessage` is answered `payload_too_large` with a null id and the session goes on, over IPC and through
+`concord_send` alike, which does not copy it. These refusals do not wait for the host to read: when its answers are
+backed up, the refusal is dropped and the request times out on the host's side.
+
 ## External Controller And State Sync
 
 `config.patch` with `externalController` (and `secret`) opens the Clash REST API at that address through
@@ -110,6 +119,7 @@ events are gone, so the host change lands in the same commit as the core it embe
 | `CONCORD_PRODUCT_NAME` | Build | The name end users see: the generated MITM CA's subject and organisation (`<name> CA XXXXXXXX`) and the Android TUN device. Default `Concord`. Read with `option_env!`, so changing it rebuilds |
 | `CONCORD_TSNET_SHA256` | Build | Pins the Tailscale library (`crates/tsnet/go`) to this SHA-256. A host that starts the core with privileges sets it, as the library is loaded into that process: the core checks the bytes and loads them from an anonymous memfd on Linux, elsewhere from a directory it creates for itself (0700, or on Windows a protected DACL for SYSTEM, Administrators and the owner) and clears at the next start. That directory goes in the temporary directory (for the SYSTEM account a Windows Helper runs the core as, `C:\Windows\SystemTemp` whatever the environment says), except in a core running as root for another user (setuid root, FlClash's TUN mode on macOS), whose `TMPDIR` its caller chose: there it goes in root's own temporary directory (on macOS under `/var/folders`), the library does not load unless that directory and every one above it belong to root and nobody else may write them, and only the library beside the executable (on macOS also in `../Frameworks`) is a candidate, not `CONCORD_TSNET_LIB` or the bare name. Those can still be the caller's on macOS, through a writable bundle or a link to the core, so a candidate must be a regular file and a mismatch there does not report the hash found. A library that does not match fails every tailscale dial; no other candidate is tried. Unset, the library loads unchecked |
 | `CONCORD_DEBUG` | Run | Any value also writes errors to standard error |
+| `CONCORD_HOME_OWNER_SID` | Run (Windows) | Interactive user SID (`S-1-5-21-...` or Entra ID `S-1-12-1-...`, never a service or well-known privileged SID) of the host user when an elevated Windows service starts the core. With it set, `HomeDir::validate_root` accepts only a real directory owned by that SID (or owned by `BUILTIN\Administrators` with an explicit Allow ACE naming that SID with directory write and no matching Deny ACE) and refuses foreign-owned files for in-place modification |
 | `TOKIO_WORKER_THREADS` | Run | The desktop binary's runtime worker count; unset, it is the number of CPUs the process may run on |
 | `BORING_BSSL_RUST_CPPLIB=c++_static` | Android build | Links BoringSSL against the NDK's static C++ runtime |
 | `AWS_LC_SYS_NO_JITTER_ENTROPY` | Build | Workspace default `1` disables AWS-LC's optional CPU jitter entropy collector; `0` restores the dependency default |

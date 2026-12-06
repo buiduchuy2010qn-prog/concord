@@ -58,6 +58,18 @@ const LAYERS: &[(&str, Opt, &[&str])] = &[
     ),
     ("concord-quic", Opt::Speed, &["concord-common"]),
     (
+        "concord-mesh",
+        Opt::Speed,
+        &[
+            "concord-common",
+            "concord-config",
+            "concord-net",
+            "concord-platform",
+            "concord-proxy",
+            "concord-tsnet",
+        ],
+    ),
+    (
         "concord-proxy",
         Opt::Speed,
         &[
@@ -69,7 +81,6 @@ const LAYERS: &[(&str, Opt, &[&str])] = &[
             "concord-quic",
             "concord-platform",
             "concord-netstack",
-            "concord-tsnet",
         ],
     ),
     (
@@ -136,6 +147,7 @@ const LAYERS: &[(&str, Opt, &[&str])] = &[
             "concord-group",
             "concord-tunnel",
             "concord-inbound",
+            "concord-mesh",
             "concord-tun",
             "concord-mitm",
         ],

@@ -40,6 +40,7 @@
       "tproxy-port",
       "sub-rules",
       "ntp",
+      "mesh",
       "tls",
       "experimental",
       "external-controller",
@@ -52,7 +53,11 @@
       "tunnels",
       "ss-config",
       "vmess-config",
-      "tuic-server"
+      "tuic-server",
+      "memory-watchdog",
+      "memory-limit",
+      "memory-safety-margin",
+      "memory-report-only"
     ],
     "t2": [
       "iptables",
@@ -109,6 +114,10 @@
       "keep-alive-idle": 0,
       "keep-alive-interval": 0,
       "disable-keep-alive": false,
+      "memory-watchdog": false,
+      "memory-limit": 0,
+      "memory-safety-margin": 0,
+      "memory-report-only": false,
       "proxy-providers": null,
       "rule-providers": null,
       "sub-rules": null
@@ -382,6 +391,37 @@
       "write-to-system": false
     }
   },
+  "mesh": {
+    "t0": [],
+    "t1": [
+      "tailscale"
+    ],
+    "t2": [],
+    "inert": [],
+    "defaults": {}
+  },
+  "mesh.tailscale": {
+    "t0": [],
+    "t1": [
+      "enable",
+      "hostname",
+      "auth-key",
+      "control-url",
+      "state-dir",
+      "ephemeral",
+      "accept-routes",
+      "exit-node",
+      "exit-node-allow-lan-access",
+      "dialer-proxy",
+      "interface-name",
+      "routing-mark"
+    ],
+    "t2": [],
+    "inert": [],
+    "defaults": {
+      "enable": false
+    }
+  },
   "geox-url": {
     "t0": [
       "mmdb",
@@ -401,15 +441,14 @@
   },
   "profile": {
     "t0": [
-      "store-fake-ip"
+      "store-fake-ip",
+      "store-selected"
     ],
     "t1": [],
     "t2": [
       "smart-collector-size"
     ],
-    "inert": [
-      "store-selected"
-    ],
+    "inert": [],
     "defaults": {
       "store-selected": true,
       "store-fake-ip": false
@@ -487,7 +526,6 @@
       "wireguard",
       "masque",
       "openvpn",
-      "tailscale",
       "hysteria",
       "ssr",
       "snell",
@@ -500,6 +538,7 @@
       "naive"
     ],
     "t2": [
+      "tailscale",
       "easytier",
       "zerotier",
       "sudoku",

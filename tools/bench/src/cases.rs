@@ -177,6 +177,7 @@ pub const ALL: &[Spec] = &[
         "shadowquic, Brutal at 100 Mbit/s",
     ),
     spec("tuic", true, "tuic v5 over QUIC"),
+    spec("tuic-bbr", false, "tuic v5 over QUIC with BBR"),
     spec(
         "masque-l4",
         false,
@@ -542,15 +543,8 @@ pub fn build(spec: Spec, host: &str, port: u16, decoy: u16, certs: &Path) -> Cas
                 &insecure,
             ),
         ),
-        "tuic" => (
-            "tuic",
-            "tuic",
-            format!("    users:\n      {TUIC_UUID}: tuic-pw\n    alpn: [h3]\n{tls}"),
-            merge(
-                json!({"uuid": TUIC_UUID, "password": "tuic-pw", "alpn": ["h3"]}),
-                &insecure,
-            ),
-        ),
+        "tuic" => tuic_case(&tls, &insecure, None),
+        "tuic-bbr" => tuic_case(&tls, &insecure, Some("bbr")),
         "snell" => (
             "snell",
             "snell",
@@ -602,6 +596,21 @@ fn merge(mut base: Value, more: &Value) -> Value {
         }
     }
     base
+}
+
+fn tuic_case(
+    tls: &str,
+    insecure: &Value,
+    cc: Option<&str>,
+) -> (&'static str, &'static str, String, Value) {
+    let mut server = format!("    users:\n      {TUIC_UUID}: tuic-pw\n    alpn: [h3]\n");
+    let mut client = json!({"uuid": TUIC_UUID, "password": "tuic-pw", "alpn": ["h3"]});
+    if let Some(cc) = cc {
+        server.push_str(&format!("    congestion-controller: {cc}\n"));
+        client["congestion-controller"] = json!(cc);
+    }
+    server.push_str(tls);
+    ("tuic", "tuic", server, merge(client, insecure))
 }
 
 /// A case whose server is sing-box: Hysteria v1, which mihomo cannot serve, and NaiveProxy.
@@ -660,11 +669,28 @@ pub fn write_certs(dir: &Path, server: IpAddr) -> std::io::Result<()> {
     crate::openvpn::write_pki(dir)
 }
 
-/// Both clients get the same profile, including rematch's second rule walk.
-pub fn client_profile(case: &Case, mixed: u16, tun: Option<&Value>) -> String {
-    let proxies = match &case.proxy {
-        Some(proxy) => format!("proxies:\n  - {proxy}\n"),
-        None => String::new(),
+/// Both clients get the same profile, including rematch's second rule walk; Concord takes
+/// Tailscale under `mesh.tailscale` with the built-in `TAILSCALE` policy while mihomo keeps it
+/// as a proxy entry.
+pub fn client_profile(case: &Case, mixed: u16, tun: Option<&Value>, concord: bool) -> String {
+    let (mesh, proxies, target) = if concord && case.tailscale {
+        let mut ts = case.proxy.clone().unwrap_or_else(|| json!({}));
+        if let Some(map) = ts.as_object_mut() {
+            map.remove("name");
+            map.remove("type");
+            map.remove("udp");
+        }
+        (
+            format!("mesh:\n  tailscale: {ts}\n"),
+            String::new(),
+            "TAILSCALE",
+        )
+    } else {
+        let proxies = match &case.proxy {
+            Some(proxy) => format!("proxies:\n  - {proxy}\n"),
+            None => String::new(),
+        };
+        (String::new(), proxies, case.rule_target())
     };
     let tun = tun.map(|t| format!("tun: {t}\n")).unwrap_or_default();
     let sub_rules = if case.spec.name == "rematch" {
@@ -675,8 +701,7 @@ pub fn client_profile(case: &Case, mixed: u16, tun: Option<&Value>) -> String {
     format!(
         "mixed-port: {mixed}\nallow-lan: false\nmode: rule\nlog-level: error\nipv6: false\n\
          find-process-mode: off\ngeo-auto-update: false\nunified-delay: false\n\
-         dns:\n  enable: false\n{tun}{proxies}rules:\n  - MATCH,{}\n{sub_rules}",
-        case.rule_target()
+         dns:\n  enable: false\n{tun}{mesh}{proxies}rules:\n  - MATCH,{target}\n{sub_rules}"
     )
 }
 

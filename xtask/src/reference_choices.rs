@@ -38,6 +38,7 @@ const NAMES: &[&str] = &[
     "Rust",
     "Tokio",
     "Linux",
+    "hyper",
 ];
 
 pub(crate) fn check(root: &Path) -> Result<(), String> {
@@ -354,7 +355,7 @@ pub(crate) fn names_reference(text: &str) -> bool {
     NAMES.iter().any(|name| has_word(text, name))
 }
 
-fn has_word(text: &str, word: &str) -> bool {
+pub(crate) fn has_word(text: &str, word: &str) -> bool {
     let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     text.match_indices(word).any(|(start, _)| {
         let end = start + word.len();

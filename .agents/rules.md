@@ -35,8 +35,9 @@
   call FFI outside those crates is listed here with its reason and in that test's `EXEMPT`. One is today:
   `crates/mitm/src/quickjs/bytecode.rs` compiles a script to QuickJS bytecode once and runs that bytecode in each run's
   fresh context, through `JS_Eval`, `JS_WriteObject`, `JS_ReadObject` and `JS_EvalFunction`, which rquickjs 0.14 offers
-  only as raw calls; it reads only bytecode the same process compiled. (The record-layer reads `concord-tls` needed are
-  safe methods in `vendor/boring`.) The same test requires `[lints] workspace = true` in every member's `Cargo.toml`,
+  only as raw calls; it reads only bytecode the same process compiled. The same file copies a script's `Uint8Array`
+  out, which rquickjs offers only as an `unsafe` borrow, and lends a script string's bytes, which rquickjs offers only
+  as a `str` it does not check. (The record-layer reads `concord-tls` needed are safe methods in `vendor/boring`.) The same test requires `[lints] workspace = true` in every member's `Cargo.toml`,
   since a member that sets its own lints could allow `unsafe_code` there.
 - `#[allow]` always carries a `reason`.
 - An error a caller branches on, or that reaches the host as a code, is a typed enum (`thiserror`) that keeps its
@@ -125,6 +126,9 @@
     source or documentation and the number following from it.
   - (O) for a feature only Concord has, a derivation from a written requirement (a host constant, a host API
     limit, a user-visible time limit the docs state), with the requirement cited to `file:line`.
+  - MITM and modules follow Surge's public documentation, which grounds (A) where it gives the value; where it
+    says nothing, the product decides and the decision, with its reason, goes into `reference-choices.md` as (O).
+    "No requirement: knob removed" below does not apply to them.
 - When no requirement and no analogue fixes a value of Concord's own, the simple choice is to remove the knob: no
   cap, no timer, or a depth of one with backpressure. A row for what remains says "no requirement: knob removed".
   Picking an integer is not a basis; such an item stays in the ratchet.
@@ -137,7 +141,8 @@
   `reference-choices.md` "Tunables" with its value, basis and citation, or a line under "Wire And Format
   Constants" there with its spec. B, C and O need a `file:line`. A row's value must equal the code's, so a changed
   value updates its row and basis in the same commit. `xtask/tunables.txt` lists the tunables still without a basis;
-  it only shrinks, and a new tunable without a basis fails at once. A literal inside an expression is not gated; the
+  it only shrinks, except when retracting an unsupported basis (values unchanged, naming the retracted items in the
+  same change), and a new tunable without a basis fails at once. A literal inside an expression is not gated; the
   rule covers it and review enforces it.
 
 ## Vendored Crates
