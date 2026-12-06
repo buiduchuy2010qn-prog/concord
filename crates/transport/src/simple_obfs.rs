@@ -7,14 +7,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE;
 use concord_common::BoxStream;
-use concord_common::layered::{Layered, ReadLayer, WriteLayer, poll_drain};
+use concord_common::layered::{Layered, ReadLayer, WriteLayer};
 use rand::RngExt;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::http_obfs::wrap_with;
 use crate::http1::HeaderMap;
+use crate::outgoing::Outgoing;
 
 const CHUNK: usize = 1 << 14;
+const SERVER_HELLO_PREFIX: usize = 105;
+const CLIENT_HELLO_PREFIX: usize = 9 * 16 - 4;
+const SNI_HEADER: usize = 7;
+const EXT_TAIL: usize = 4 * 16 + 2;
+const RECORD_HEAD: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObfsMode {
@@ -140,43 +146,152 @@ fn client_hello(data: &[u8], server: &str, at: SystemTime) -> Vec<u8> {
     out
 }
 
-enum Read {
-    /// A header of this many bytes that has not started; mihomo reads it with `io.ReadFull`,
-    /// so the peer closing here is a clean end.
-    Header(usize),
-    Discard(usize),
+#[derive(Clone, Copy)]
+enum AfterSkip {
+    FirstLen,
+    SniLen,
+    RecordHead,
+    RecordLen,
+}
+
+impl AfterSkip {
+    fn next(self) -> TlsReadState {
+        match self {
+            AfterSkip::FirstLen => TlsReadState::Len {
+                buf: [0; 2],
+                have: 0,
+                then: AfterLen::FirstData,
+            },
+            AfterSkip::SniLen => TlsReadState::Len {
+                buf: [0; 2],
+                have: 0,
+                then: AfterLen::Sni,
+            },
+            AfterSkip::RecordHead => TlsReadState::Skip {
+                left: RECORD_HEAD,
+                clean_eof: true,
+                then: AfterSkip::RecordLen,
+            },
+            AfterSkip::RecordLen => TlsReadState::Len {
+                buf: [0; 2],
+                have: 0,
+                then: AfterLen::RecordData,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AfterLen {
+    FirstData,
+    Sni,
+    RecordData,
+}
+
+impl AfterLen {
+    fn next(self, len: usize) -> TlsReadState {
+        match self {
+            AfterLen::FirstData => TlsReadState::Data {
+                left: len,
+                then: AfterData::SniHeader,
+            },
+            AfterLen::Sni => TlsReadState::Skip {
+                left: len + EXT_TAIL,
+                clean_eof: false,
+                then: AfterSkip::RecordHead,
+            },
+            AfterLen::RecordData => TlsReadState::Data {
+                left: len,
+                then: AfterData::RecordHead,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AfterData {
+    SniHeader,
+    RecordHead,
+}
+
+impl AfterData {
+    fn next(self) -> TlsReadState {
+        match self {
+            AfterData::SniHeader => TlsReadState::Skip {
+                left: SNI_HEADER,
+                clean_eof: false,
+                then: AfterSkip::SniLen,
+            },
+            AfterData::RecordHead => TlsReadState::Skip {
+                left: RECORD_HEAD,
+                clean_eof: true,
+                then: AfterSkip::RecordLen,
+            },
+        }
+    }
+}
+
+enum TlsReadState {
+    Skip {
+        left: usize,
+        clean_eof: bool,
+        then: AfterSkip,
+    },
     Len {
         buf: [u8; 2],
         have: usize,
+        then: AfterLen,
     },
-    Data(usize),
+    Data {
+        left: usize,
+        then: AfterData,
+    },
 }
 
-/// Disguises the stream as a TLS session: the first chunk hides in a ClientHello's
-/// session ticket, later ones in application data records. Whatever the server
-/// sends before its first record's payload is skipped unparsed.
-struct TlsWrite {
-    server: String,
-    at: SystemTime,
-    first: bool,
-    out: Vec<u8>,
-    out_off: usize,
-    inflight: Option<usize>,
+pub(crate) struct TlsRead(TlsReadState);
+
+impl TlsRead {
+    pub(crate) fn client() -> Self {
+        TlsRead(TlsReadState::Skip {
+            left: SERVER_HELLO_PREFIX,
+            clean_eof: true,
+            then: AfterSkip::RecordLen,
+        })
+    }
+
+    pub(crate) fn server() -> Self {
+        TlsRead(TlsReadState::Skip {
+            left: CLIENT_HELLO_PREFIX,
+            clean_eof: true,
+            then: AfterSkip::FirstLen,
+        })
+    }
+}
+
+type FirstFrame = Box<dyn FnOnce(&[u8]) -> Vec<u8> + Send>;
+
+/// Disguises the stream as a TLS session: the first chunk goes through `first` (a fake
+/// ClientHello or ServerHello), later ones in application data records.
+pub(crate) struct TlsWrite {
+    first: Option<FirstFrame>,
+    out: Outgoing,
+}
+
+impl TlsWrite {
+    pub(crate) fn new(first: impl FnOnce(&[u8]) -> Vec<u8> + Send + 'static) -> Self {
+        TlsWrite {
+            first: Some(Box::new(first)),
+            out: Outgoing::new(),
+        }
+    }
 }
 
 fn tls_obfs(io: BoxStream, server: String, at: SystemTime) -> BoxStream {
-    let write = TlsWrite {
-        server,
-        at,
-        first: true,
-        out: Vec::new(),
-        out_off: 0,
-        inflight: None,
-    };
-    Box::new(Layered::new(io, Read::Header(105), write))
+    let write = TlsWrite::new(move |chunk| client_hello(chunk, &server, at));
+    Box::new(Layered::new(io, TlsRead::client(), write))
 }
 
-impl ReadLayer for Read {
+impl ReadLayer for TlsRead {
     fn poll_read<R: AsyncRead + Unpin + ?Sized>(
         &mut self,
         io: &mut R,
@@ -184,29 +299,12 @@ impl ReadLayer for Read {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         loop {
-            match &mut *self {
-                Read::Header(len) => {
-                    let len = *len;
-                    let mut sink = [0u8; 128];
-                    let Some(window) = sink.get_mut(..len) else {
-                        return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
-                    };
-                    let mut window = ReadBuf::new(window);
-                    ready!(Pin::new(&mut *io).poll_read(cx, &mut window))?;
-                    let got = window.filled().len();
-                    if got == 0 {
-                        return Poll::Ready(Ok(()));
-                    }
-                    *self = if got == len {
-                        Read::Len {
-                            buf: [0; 2],
-                            have: 0,
-                        }
-                    } else {
-                        Read::Discard(len - got)
-                    };
-                }
-                Read::Discard(left) => {
+            match &mut self.0 {
+                TlsReadState::Skip {
+                    left,
+                    clean_eof,
+                    then,
+                } => {
                     let mut sink = [0u8; 128];
                     let take = (*left).min(sink.len());
                     let Some(window) = sink.get_mut(..take) else {
@@ -216,17 +314,23 @@ impl ReadLayer for Read {
                     ready!(Pin::new(&mut *io).poll_read(cx, &mut window))?;
                     let got = window.filled().len();
                     if got == 0 {
-                        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
-                    }
-                    *left -= got;
-                    if *left == 0 {
-                        *self = Read::Len {
-                            buf: [0; 2],
-                            have: 0,
+                        return if *clean_eof {
+                            Poll::Ready(Ok(()))
+                        } else {
+                            Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()))
                         };
                     }
+                    *clean_eof = false;
+                    *left -= got;
+                    if *left == 0 {
+                        self.0 = then.next();
+                    }
                 }
-                Read::Len { buf: raw, have } => {
+                TlsReadState::Len {
+                    buf: raw,
+                    have,
+                    then,
+                } => {
                     let Some(window) = raw.get_mut(*have..) else {
                         return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
                     };
@@ -238,12 +342,13 @@ impl ReadLayer for Read {
                     }
                     *have += got;
                     if *have == 2 {
-                        *self = Read::Data(usize::from(u16::from_be_bytes(*raw)));
+                        let len = usize::from(u16::from_be_bytes(*raw));
+                        self.0 = then.next(len);
                     }
                 }
-                Read::Data(left) => {
+                TlsReadState::Data { left, then } => {
                     if *left == 0 {
-                        *self = Read::Header(3);
+                        self.0 = then.next();
                         continue;
                     }
                     let take = (*left).min(buf.remaining());
@@ -273,29 +378,17 @@ impl WriteLayer for TlsWrite {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if let Some(done) = self.inflight {
-            ready!(poll_drain(io, cx, &mut self.out, &mut self.out_off))?;
-            self.inflight = None;
-            return Poll::Ready(Ok(done));
-        }
-        ready!(poll_drain(io, cx, &mut self.out, &mut self.out_off))?;
-        let take = data.len().min(CHUNK);
-        let Some(chunk) = data.get(..take).filter(|c| !c.is_empty()) else {
-            return Poll::Ready(Ok(0));
-        };
-        if self.first {
-            self.first = false;
-            self.out = client_hello(chunk, &self.server, self.at);
-        } else {
-            self.out.extend_from_slice(&[0x17, 0x03, 0x03]);
-            self.out
-                .extend_from_slice(&(chunk.len() as u16).to_be_bytes());
-            self.out.extend_from_slice(chunk);
-        }
-        self.inflight = Some(take);
-        ready!(poll_drain(io, cx, &mut self.out, &mut self.out_off))?;
-        self.inflight = None;
-        Poll::Ready(Ok(take))
+        let first = &mut self.first;
+        self.out
+            .poll_write_record(io, cx, data, CHUNK, |out, chunk| {
+                if let Some(build) = first.take() {
+                    *out = build(chunk);
+                } else {
+                    out.extend_from_slice(&[0x17, 0x03, 0x03]);
+                    out.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+                    out.extend_from_slice(chunk);
+                }
+            })
     }
 
     fn poll_flush<W: AsyncWrite + Unpin + ?Sized>(
@@ -303,7 +396,7 @@ impl WriteLayer for TlsWrite {
         io: &mut W,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        ready!(poll_drain(io, cx, &mut self.out, &mut self.out_off))?;
+        ready!(self.out.poll_drain(io, cx))?;
         Pin::new(io).poll_flush(cx)
     }
 
@@ -312,7 +405,7 @@ impl WriteLayer for TlsWrite {
         io: &mut W,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        ready!(poll_drain(io, cx, &mut self.out, &mut self.out_off))?;
+        ready!(self.out.poll_drain(io, cx))?;
         Pin::new(io).poll_shutdown(cx)
     }
 }
@@ -438,6 +531,7 @@ mod tests {
             },
         );
         conn.write_all(b"payload").await.unwrap();
+        conn.flush().await.unwrap();
         let mut got = vec![0u8; 1024];
         let n = server.read(&mut got).await.unwrap();
         let text = String::from_utf8(got[..n].to_vec()).unwrap();
@@ -496,5 +590,40 @@ mod tests {
         far_write.write_all(&reply).await.unwrap();
         far_write.shutdown().await.unwrap();
         assert_eq!(reader.await.unwrap(), b"ok");
+    }
+
+    #[test]
+    fn tls_obfs_cancelled_write_with_replacement_preserves_both_records() {
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut io = crate::outgoing::GateWriter::new(8);
+        let mut write = TlsWrite::new(|chunk| {
+            let mut rec = vec![0x16, 0x03, 0x01];
+            rec.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+            rec.extend_from_slice(chunk);
+            rec
+        });
+
+        let first = write.poll_write(&mut io, &mut cx, b"FIRST-LONG");
+        if matches!(first, Poll::Ready(Ok(10))) {
+            let cancelled = write.poll_write(&mut io, &mut cx, b"CANCELLED!");
+            assert!(cancelled.is_pending());
+        } else {
+            assert!(first.is_pending());
+        }
+
+        io.budget = usize::MAX;
+        let second = write.poll_write(&mut io, &mut cx, b"HI");
+        assert!(matches!(second, Poll::Ready(Ok(2))), "got {second:?}");
+        assert!(matches!(
+            write.poll_flush(&mut io, &mut cx),
+            Poll::Ready(Ok(()))
+        ));
+
+        let mut want = vec![0x16, 0x03, 0x01, 0, 10];
+        want.extend_from_slice(b"FIRST-LONG");
+        want.extend_from_slice(&[0x17, 0x03, 0x03, 0, 2]);
+        want.extend_from_slice(b"HI");
+        assert_eq!(io.written, want);
     }
 }

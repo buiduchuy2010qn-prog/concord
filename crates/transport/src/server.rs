@@ -2,23 +2,34 @@
 //! listeners mount them on one HTTP server: a websocket upgrade at `ws-path`, gun streams
 //! at the `grpc-service-name` path over HTTP/2, either with or without TLS beneath.
 
-use std::io;
+use std::future::Future;
+use std::io::{self, IoSlice};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use aws_lc_rs::digest;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use bytes::Bytes;
+use concord_common::serve::HANDSHAKE_TIMEOUT;
 use concord_common::{BoxStream, PeekedStream, Tasks};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use h2::server::SendResponse;
+use http::HeaderValue;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::watch;
-use tokio::time::timeout;
+use tokio::time::{Instant, Sleep, timeout, timeout_at};
+use tokio_util::sync::CancellationToken;
 
 use crate::gun::{gun_framed, service_path};
 use crate::h2io::{H2Body, Incoming};
-use crate::http1::HeadReader;
+use crate::http1::{HeadReader, RequestPath, SimpleResponse, invalid, percent_decode};
 use crate::ws::WsStream;
+use crate::xhttp::XhttpServer;
+use crate::xhttp::server::h1::{HeadRead, serve_h1};
+use crate::xhttp::server::h2::{H2Request, handle_h2_request, send_h2_simple};
+use crate::xhttp::server::parse::header_first;
 
 const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -30,7 +41,7 @@ pub(crate) const FIRST_SETTINGS: Duration = Duration::from_secs(2);
 /// mihomo's `http.Server{IdleTimeout}` for these carriers (`listener/sing_vmess/server.go:96`,
 /// `listener/sing_vless/server.go:86`, `listener/trojan/server.go:82`), which Go's HTTP/2
 /// server runs from the last stream's close (`server.go:804-806`, `:1590-1595`).
-pub(crate) const IDLE: Duration = Duration::from_secs(30);
+pub const IDLE: Duration = Duration::from_secs(30);
 /// Go's `defaultMaxStreams` (`server.go:61`), the SETTINGS a Go server advertises.
 const MAX_STREAMS: u32 = 250;
 /// The HTTP/2 server receive buffers of metacubex/http `v0.1.8`, which mihomo's gun and ws
@@ -41,170 +52,257 @@ const CONN_WINDOW: u32 = 1 << 20;
 const STREAM_WINDOW: u32 = 1 << 20;
 /// metacubex/http `v0.1.8`'s `DefaultMaxHeaderBytes` and the 4096 bytes past it its
 /// `http.Server` reads before refusing a request head (`server.go:896`, `:905-906`).
-const MAX_REQUEST_HEAD: usize = (1 << 20) + 4096;
+pub(crate) const MAX_REQUEST_HEAD: usize = (1 << 20) + 4096;
 /// Go's `goAwayTimeout` (`server.go:1345`): how long a connection told to go away lingers.
 pub(crate) const GOAWAY_GRACE: Duration = Duration::from_secs(1);
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct HttpCarriers {
     pub ws_path: Option<String>,
     pub grpc_service_name: Option<String>,
+    pub xhttp: Option<Arc<XhttpServer>>,
 }
 
 impl HttpCarriers {
     pub fn is_empty(&self) -> bool {
-        self.ws_path.is_none() && self.grpc_service_name.is_none()
+        self.ws_path.is_none() && self.grpc_service_name.is_none() && self.xhttp.is_none()
+    }
+
+    fn serves_h2(&self) -> bool {
+        self.grpc_service_name.is_some() || self.xhttp.is_some()
+    }
+
+    fn serves_h1(&self) -> bool {
+        self.ws_path.is_some() || self.xhttp.is_some()
     }
 
     /// What TLS offers in ALPN for these carriers, as mihomo sets `NextProtos`.
     pub fn alpn(&self) -> Vec<Vec<u8>> {
         let mut alpn = Vec::new();
-        if self.grpc_service_name.is_some() {
+        if self.serves_h2() {
             alpn.push(b"h2".to_vec());
         }
-        if self.ws_path.is_some() {
+        if self.serves_h1() {
             alpn.push(b"http/1.1".to_vec());
         }
         alpn
     }
 }
 
-pub type OnStream = Arc<dyn Fn(BoxStream) + Send + Sync>;
+pub(crate) enum Version<'a> {
+    Http1,
+    Http2 { content_type: Option<&'a [u8]> },
+}
+
+pub(crate) struct Target<'a> {
+    pub version: Version<'a>,
+    pub method: &'a str,
+    pub path: &'a RequestPath,
+}
+
+pub(crate) enum Carrier<'a> {
+    /// With the decoded path past xhttp's own.
+    Xhttp(&'a Arc<XhttpServer>, Vec<u8>),
+    /// The connection's stream carrier: websocket over HTTP/1, gun over HTTP/2.
+    Stream,
+    /// An answer no handler is needed for.
+    Reply(SimpleResponse),
+}
+
+impl HttpCarriers {
+    /// The one decision of what answers a request. mihomo chains the handlers as xhttp,
+    /// then gun, then the websocket path
+    /// (`listener/sing_vless/server.go:167-239`): xhttp takes the paths under its own
+    /// (`transport/xhttp/server.go:227-244`). Gun is served over HTTP/2 only.
+    pub(crate) fn route(&self, target: Target<'_>) -> Carrier<'_> {
+        if let Some(xhttp) = &self.xhttp
+            && let Some(rest) = xhttp.under_path(target.path.decoded())
+        {
+            return Carrier::Xhttp(xhttp, rest.to_vec());
+        }
+        if let (Version::Http2 { content_type }, Some(name)) =
+            (&target.version, &self.grpc_service_name)
+            // mihomo `transport/gun/server.go:31-33`.
+            && target.method == "POST"
+            && target.path.decoded() == service_path(name).as_bytes()
+            && content_type.is_some_and(|value| value.starts_with(b"application/grpc"))
+        {
+            return Carrier::Stream;
+        }
+        let websocket = self
+            .ws_path
+            .as_deref()
+            .is_some_and(|pattern| path_matches(pattern, target.path.raw()));
+        let reply = match target.version {
+            _ if !websocket => SimpleResponse::not_found(),
+            Version::Http1 => return Carrier::Stream,
+            // `StreamUpgradedWebsocketConn` cannot hijack an HTTP/2 stream.
+            Version::Http2 { .. } => SimpleResponse::error(
+                500,
+                "Internal Server Error",
+                b"invalid connection, maybe HTTP/2\n",
+            ),
+        };
+        Carrier::Reply(reply)
+    }
+}
+
+/// Callback invoked by the inner protocol once its own header authentication succeeds, so
+/// stateful carriers (xhttp) can release per-listener pre-auth budget immediately.
+#[derive(Default)]
+pub struct AuthHandle(Option<Box<dyn FnOnce() + Send>>);
+
+impl AuthHandle {
+    pub fn noop() -> Self {
+        AuthHandle(None)
+    }
+
+    pub(crate) fn from_fn(f: impl FnOnce() + Send + 'static) -> Self {
+        AuthHandle(Some(Box::new(f)))
+    }
+
+    pub fn mark_authenticated(self) {
+        if let Some(f) = self.0 {
+            f();
+        }
+    }
+}
+
+pub type OnStream = Arc<dyn Fn(BoxStream, AuthHandle) + Send + Sync>;
 
 /// Serves the carriers on one accepted connection. A websocket hands its one stream to
-/// `on_stream` before this returns; an HTTP/2 connection runs on `tasks` and hands on a
-/// stream for each gun request.
+/// `on_stream` before this returns; an HTTP/2 or xhttp HTTP/1.1 connection runs on
+/// `tasks` and hands on a stream for each tunnel request.
 pub async fn accept(
     mut stream: BoxStream,
     carriers: &HttpCarriers,
     tasks: &Tasks,
     on_stream: OnStream,
 ) -> io::Result<()> {
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let mut head = vec![0u8; H2_PREFACE.len()];
     let mut have = 0;
-    while have < head.len() {
-        let n = stream
-            .read(head.get_mut(have..).unwrap_or_default())
-            .await?;
-        if n == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+    timeout_at(deadline, async {
+        while have < head.len() {
+            let n = stream
+                .read(head.get_mut(have..).unwrap_or_default())
+                .await?;
+            if n == 0 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            }
+            have += n;
+            if head.get(..have) != H2_PREFACE.get(..have) {
+                break;
+            }
         }
-        have += n;
-        if head.get(..have) != H2_PREFACE.get(..have) {
-            break;
-        }
-    }
+        Ok(())
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "carrier handshake timed out"))??;
     head.truncate(have);
     if head.as_slice() == H2_PREFACE {
-        let Some(name) = &carriers.grpc_service_name else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "HTTP/2 is not served",
-            ));
-        };
-        first_settings(&mut stream, &mut head).await?;
+        if !carriers.serves_h2() {
+            return Err(invalid("HTTP/2 is not served"));
+        }
+        let settings_deadline = deadline.min(Instant::now() + FIRST_SETTINGS);
+        first_settings(&mut stream, &mut head, settings_deadline).await?;
         let stream: BoxStream = Box::new(PeekedStream::new(head, stream));
-        let path = service_path(name);
-        tasks.spawn(serve_h2(stream, path, on_stream));
+        tasks.spawn(serve_h2(
+            stream,
+            carriers.clone(),
+            tasks.clone(),
+            on_stream,
+            settings_deadline,
+        ));
         return Ok(());
     }
-    let stream: BoxStream = Box::new(PeekedStream::new(head, stream));
-    match &carriers.ws_path {
-        Some(path) => {
-            let upgraded = upgrade(stream, path).await?;
-            on_stream(upgraded);
-            Ok(())
-        }
-        None => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "HTTP/1 is not served",
-        )),
+    if !carriers.serves_h1() {
+        return Err(invalid("HTTP/1 is not served"));
     }
+    let mut stream: BoxStream = Box::new(PeekedStream::new(head, stream));
+    let mut reader = HeadReader::with_limit(MAX_REQUEST_HEAD);
+    let first_head = timeout_at(deadline, reader.read_head(&mut stream))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP/1 request head timed out"))??;
+    let first = HeadRead {
+        head: first_head,
+        rest: reader.into_rest(),
+        deadline,
+    };
+    let serving = serve_h1(stream, first, carriers.clone(), tasks.clone(), on_stream);
+    if carriers.xhttp.is_some() {
+        tasks.spawn(async move {
+            let _ = serving.await;
+        });
+        return Ok(());
+    }
+    // A websocket's one stream is handed on before this returns.
+    serving.await
 }
 
-struct RequestHead<'a> {
-    path: &'a str,
-    headers: Vec<(&'a str, &'a str)>,
+/// Go's `ServeMux`: pattern and path are compared segment by segment, each unescaped on its
+/// own (`pattern.go:148`, `routing_tree.go:205`), and a pattern ending in `/` takes the paths
+/// under it.
+fn path_matches(pattern: &str, raw_path: &[u8]) -> bool {
+    let unescape = |segment: &[u8]| percent_decode(segment).unwrap_or_else(|_| segment.into());
+    let (pattern, subtree) = match pattern.strip_suffix('/') {
+        Some(pattern) => (pattern, true),
+        None => (pattern, false),
+    };
+    let mut segments = raw_path.split(|&b| b == b'/');
+    let head = pattern.split('/').all(|expected| {
+        segments
+            .next()
+            .is_some_and(|segment| unescape(segment) == unescape(expected.as_bytes()))
+    });
+    head && segments.next().is_some() == subtree
 }
 
-impl<'a> RequestHead<'a> {
-    fn parse(text: &'a str) -> io::Result<Self> {
-        let mut lines = text.split("\r\n");
-        let line = lines.next().unwrap_or_default();
-        let mut parts = line.split(' ');
-        let (_method, target) = (parts.next(), parts.next().unwrap_or_default());
-        let path = target.split(['?', '#']).next().unwrap_or_default();
-        if !path.starts_with('/') {
-            return Err(invalid("not an HTTP request"));
-        }
-        let headers = lines
-            .filter_map(|line| line.split_once(':'))
-            .map(|(key, value)| (key.trim(), value.trim()))
-            .collect();
-        Ok(RequestHead { path, headers })
-    }
-
-    fn header(&self, key: &str) -> Option<&'a str> {
-        self.headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(key))
-            .map(|(_, value)| *value)
-    }
-}
-
-fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.to_owned())
-}
-
-/// Go's `ServeMux`: a pattern ending in `/` takes the paths under it, any other only itself.
-fn path_matches(pattern: &str, path: &str) -> bool {
-    if pattern.ends_with('/') {
-        path.starts_with(pattern)
-    } else {
-        path == pattern
-    }
+pub(crate) async fn write_all_timed<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+) -> io::Result<()> {
+    timeout(HANDSHAKE_TIMEOUT, async {
+        writer.write_all(bytes).await?;
+        writer.flush().await
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "http1 write timed out"))?
 }
 
 /// mihomo's `StreamUpgradedWebsocketConn`: any request at the path is upgraded; one
-/// without `Sec-WebSocket-Key` is v2ray's HTTP upgrade and carries raw bytes after, and
-/// `Sec-WebSocket-Protocol` may carry the first bytes as Xray's early data.
-async fn upgrade(mut stream: BoxStream, pattern: &str) -> io::Result<BoxStream> {
-    let mut reader = HeadReader::with_limit(MAX_REQUEST_HEAD);
-    let raw = reader.read_head(&mut stream).await?;
-    let text = String::from_utf8_lossy(&raw).into_owned();
-    let head = RequestHead::parse(&text)?;
-    if !path_matches(pattern, head.path) {
-        let _ = stream
-            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 19\r\nConnection: close\r\n\r\n404 page not found\n")
-            .await;
-        return Err(invalid("no websocket at this path"));
-    }
-    let key = head
-        .header("Sec-WebSocket-Key")
-        .filter(|key| !key.is_empty());
+/// asking for `websocket` without `Sec-WebSocket-Key` is v2ray's HTTP upgrade and carries
+/// raw bytes after, and `Sec-WebSocket-Protocol` may carry the first bytes as Xray's early
+/// data. The caller's deadline bounds the reply.
+pub(crate) async fn upgrade_parsed(
+    mut stream: BoxStream,
+    headers: &[(String, Vec<u8>)],
+    rest: Vec<u8>,
+) -> io::Result<BoxStream> {
+    let key = header_first(headers, "Sec-WebSocket-Key").unwrap_or_default();
+    // `IsV2rayHttpUpdate` (mihomo `transport/vmess/websocket.go:545-551`).
+    let raw = header_first(headers, "Upgrade") == Some(b"websocket") && key.is_empty();
     let mut response = String::from(
         "HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n",
     );
-    if let Some(key) = key {
+    if !raw {
         response.push_str(&format!("Sec-Websocket-Accept: {}\r\n", accept_key(key)));
     }
     response.push_str("\r\n");
     stream.write_all(response.as_bytes()).await?;
     stream.flush().await?;
-    let early = head
-        .header("Sec-WebSocket-Protocol")
+    let early = header_first(headers, "Sec-WebSocket-Protocol")
         .and_then(decode_early_data)
         .unwrap_or_default();
-    let rest = reader.into_rest();
     let inner: BoxStream = if rest.is_empty() {
         stream
     } else {
         Box::new(PeekedStream::new(rest, stream))
     };
-    let carried: BoxStream = if key.is_some() {
-        Box::new(WsStream::new(inner, false))
-    } else {
+    let carried: BoxStream = if raw {
         inner
+    } else {
+        Box::new(WsStream::new(inner, false))
     };
     Ok(if early.is_empty() {
         carried
@@ -213,20 +311,26 @@ async fn upgrade(mut stream: BoxStream, pattern: &str) -> io::Result<BoxStream> 
     })
 }
 
-fn accept_key(key: &str) -> String {
+/// `GetWebSocketSecAccept` (mihomo `common/net/websocket.go:135-142`): the key fills 24
+/// bytes, padded with zeros or cut.
+fn accept_key(key: &[u8]) -> String {
+    let mut nonce = [0u8; 24];
+    for (slot, byte) in nonce.iter_mut().zip(key) {
+        *slot = *byte;
+    }
     let mut context = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
-    context.update(key.as_bytes());
+    context.update(&nonce);
     context.update(WS_GUID);
     STANDARD.encode(context.finish().as_ref())
 }
 
-fn decode_early_data(value: &str) -> Option<Vec<u8>> {
-    let url_safe: String = value
-        .chars()
-        .filter(|c| *c != '=')
-        .map(|c| match c {
-            '+' => '-',
-            '/' => '_',
+fn decode_early_data(value: &[u8]) -> Option<Vec<u8>> {
+    let url_safe: Vec<u8> = value
+        .iter()
+        .filter(|&&c| c != b'=')
+        .map(|&c| match c {
+            b'+' => b'-',
+            b'/' => b'_',
             other => other,
         })
         .collect();
@@ -235,9 +339,13 @@ fn decode_early_data(value: &str) -> Option<Vec<u8>> {
 
 /// Reads the frame header after the preface, which must open a SETTINGS frame
 /// (RFC 9113 §3.4), as Go refuses any other first frame (`server.go:1442-1446`).
-async fn first_settings(stream: &mut BoxStream, head: &mut Vec<u8>) -> io::Result<()> {
+async fn first_settings(
+    stream: &mut BoxStream,
+    head: &mut Vec<u8>,
+    settings_deadline: Instant,
+) -> io::Result<()> {
     let mut frame = [0u8; 9];
-    timeout(FIRST_SETTINGS, stream.read_exact(&mut frame))
+    timeout_at(settings_deadline, stream.read_exact(&mut frame))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no HTTP/2 SETTINGS"))??;
     let [.., kind, _, a, b, c, d] = frame;
@@ -253,12 +361,13 @@ pub(crate) fn server_builder() -> h2::server::Builder {
     builder
         .initial_window_size(STREAM_WINDOW)
         .initial_connection_window_size(CONN_WINDOW)
-        .max_concurrent_streams(MAX_STREAMS);
+        .max_concurrent_streams(MAX_STREAMS)
+        .max_header_list_size(u32::try_from(MAX_REQUEST_HEAD).unwrap_or(u32::MAX));
     builder
 }
 
 /// Resolves once no stream has been open for [`IDLE`].
-pub(crate) async fn idle(open: &mut watch::Receiver<usize>) {
+async fn idle(open: &mut watch::Receiver<usize>) {
     loop {
         if *open.borrow_and_update() == 0 {
             if timeout(IDLE, open.changed()).await.is_err() {
@@ -270,11 +379,126 @@ pub(crate) async fn idle(open: &mut watch::Receiver<usize>) {
     }
 }
 
-/// mihomo's gun server handler: a POST at the service path with a gRPC content type is a
-/// stream; any other request gets a 404.
-async fn serve_h2(stream: BoxStream, path: String, on_stream: OnStream) {
-    let handshake = server_builder().handshake::<_, Bytes>(stream);
-    let Ok(Ok(mut connection)) = timeout(FIRST_SETTINGS, handshake).await else {
+/// Bounds stalled writes on an HTTP/2 server transport: if `poll_write` or `poll_flush`
+/// makes no forward progress for [`HANDSHAKE_TIMEOUT`], fail with `TimedOut` so the server
+/// tears down the connection and drops any queued response frames in `h2`'s send buffer.
+struct WriteTimeoutStream {
+    inner: BoxStream,
+    stall: Option<Pin<Box<Sleep>>>,
+}
+
+impl WriteTimeoutStream {
+    fn new(inner: BoxStream) -> Self {
+        WriteTimeoutStream { inner, stall: None }
+    }
+
+    fn poll_stall(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let timer = self
+            .stall
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(HANDSHAKE_TIMEOUT)));
+        match timer.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "http2 write stalled",
+            ))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+    fn finish_write(
+        &mut self,
+        cx: &mut Context<'_>,
+        poll: Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        match poll {
+            Poll::Ready(res) => {
+                self.stall = None;
+                Poll::Ready(res)
+            }
+            Poll::Pending => match self.poll_stall(cx) {
+                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+                _ => Poll::Pending,
+            },
+        }
+    }
+}
+
+impl AsyncRead for WriteTimeoutStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for WriteTimeoutStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let poll = Pin::new(&mut this.inner).poll_write(cx, buf);
+        this.finish_write(cx, poll)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let poll = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        this.finish_write(cx, poll)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_flush(cx) {
+            Poll::Ready(res) => {
+                this.stall = None;
+                Poll::Ready(res)
+            }
+            Poll::Pending => this.poll_stall(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+pub(crate) type OpenStreams = Arc<watch::Sender<usize>>;
+
+/// One open stream of an HTTP/2 connection, given back when dropped.
+pub(crate) struct Counted(OpenStreams);
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n = n.saturating_sub(1));
+    }
+}
+
+pub(crate) fn count_stream(count: &OpenStreams) -> Counted {
+    count.send_modify(|n| *n += 1);
+    Counted(Arc::clone(count))
+}
+
+/// Accepts the streams of an HTTP/2 server connection until it fails, a write stalls, or no
+/// stream has been open for [`IDLE`].
+pub(crate) async fn serve_h2_streams(
+    builder: h2::server::Builder,
+    stream: BoxStream,
+    handshake_deadline: Instant,
+    mut on_request: impl FnMut(http::Request<h2::RecvStream>, SendResponse<Bytes>, &OpenStreams),
+) {
+    let handshake = builder.handshake::<_, Bytes>(WriteTimeoutStream::new(stream));
+    let Ok(Ok(mut connection)) = timeout_at(handshake_deadline, handshake).await else {
         return;
     };
     let (count, mut open) = watch::channel(0usize);
@@ -284,39 +508,10 @@ async fn serve_h2(stream: BoxStream, path: String, on_stream: OnStream) {
             accepted = connection.accept() => accepted,
             () = idle(&mut open) => break,
         };
-        let Some(Ok((request, mut respond))) = accepted else {
+        let Some(Ok((request, respond))) = accepted else {
             return;
         };
-        let (parts, body) = request.into_parts();
-        let grpc = parts.method == http::Method::POST
-            && parts.uri.path() == path
-            && parts
-                .headers
-                .get(http::header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| value.starts_with("application/grpc"));
-        if !grpc {
-            if let Ok(response) = http::Response::builder().status(404).body(()) {
-                let _ = respond.send_response(response, true);
-            }
-            continue;
-        }
-        let Ok(response) = http::Response::builder()
-            .status(200)
-            .header(http::header::CONTENT_TYPE, "application/grpc")
-            .header("te", "trailers")
-            .body(())
-        else {
-            continue;
-        };
-        let Ok(send) = respond.send_response(response, false) else {
-            continue;
-        };
-        count.send_modify(|n| *n += 1);
-        let closed = Arc::clone(&count);
-        let body = H2Body::new(send, Incoming::Body(body))
-            .on_drop(move || closed.send_modify(|n| *n = n.saturating_sub(1)));
-        on_stream(gun_framed(body));
+        on_request(request, respond, &count);
     }
     connection.graceful_shutdown();
     let _ = timeout(
@@ -326,29 +521,324 @@ async fn serve_h2(stream: BoxStream, path: String, on_stream: OnStream) {
     .await;
 }
 
+async fn serve_h2(
+    stream: BoxStream,
+    carriers: HttpCarriers,
+    tasks: Tasks,
+    on_stream: OnStream,
+    handshake_deadline: Instant,
+) {
+    let conn_cancel = CancellationToken::new();
+    let _cancel_guard = conn_cancel.clone().drop_guard();
+    let on_request =
+        |request: http::Request<_>, mut respond: SendResponse<_>, count: &OpenStreams| {
+            let request = match H2Request::new(request) {
+                Ok(request) => request,
+                Err((method, refusal)) => {
+                    send_h2_simple(&mut respond, method == http::Method::HEAD, refusal);
+                    return;
+                }
+            };
+            match carriers.route(request.target()) {
+                Carrier::Xhttp(xhttp, rest) => {
+                    let counted = count_stream(count);
+                    tasks.spawn(handle_h2_request(
+                        request,
+                        respond,
+                        (xhttp.clone(), rest),
+                        tasks.clone(),
+                        on_stream.clone(),
+                        conn_cancel.clone(),
+                        counted,
+                    ));
+                    return;
+                }
+                Carrier::Reply(reply) => {
+                    send_h2_simple(&mut respond, request.head_only(), reply);
+                    return;
+                }
+                Carrier::Stream => {}
+            }
+            let body = request.into_body();
+            let mut response = http::Response::new(());
+            let headers = response.headers_mut();
+            let grpc = HeaderValue::from_static("application/grpc");
+            headers.insert(http::header::CONTENT_TYPE, grpc);
+            headers.insert(http::header::TE, HeaderValue::from_static("trailers"));
+            let Ok(send) = respond.send_response(response, false) else {
+                return;
+            };
+            let body = H2Body::new(send, Incoming::Body(body)).holding(count_stream(count));
+            on_stream(gun_framed(body), AuthHandle::noop());
+        };
+    serve_h2_streams(server_builder(), stream, handshake_deadline, on_request).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::xhttp::server::parse::parse_h1_head;
+    use tokio::io::DuplexStream;
 
     #[test]
     fn the_accept_key_is_rfc_6455s() {
         assert_eq!(
-            accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            accept_key(b"dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
     }
 
+    fn answer(carriers: &HttpCarriers, h2: Option<&str>, method: &str, uri: &str) -> String {
+        let raw_path = uri.split_once('?').map_or(uri, |(path, _)| path);
+        let path = RequestPath::parse(raw_path.as_bytes()).unwrap();
+        let target = Target {
+            version: match h2 {
+                Some(content_type) => Version::Http2 {
+                    content_type: Some(content_type.as_bytes()),
+                },
+                None => Version::Http1,
+            },
+            method,
+            path: &path,
+        };
+        match carriers.route(target) {
+            Carrier::Xhttp(..) => "xhttp".into(),
+            Carrier::Stream => "stream".into(),
+            Carrier::Reply(reply) => {
+                format!("{} {}", reply.status, String::from_utf8_lossy(&reply.body))
+            }
+        }
+    }
+
+    const NOT_FOUND: &str = "404 404 page not found\n";
+    const GRPC: Option<&str> = Some("application/grpc");
+
+    fn carriers(ws: Option<&str>, gun: Option<&str>, xhttp: bool) -> HttpCarriers {
+        let xhttp = xhttp.then(|| {
+            XhttpServer::new(concord_common::xhttp::XhttpServerOptions {
+                path: "/x".into(),
+                ..Default::default()
+            })
+        });
+        HttpCarriers {
+            ws_path: ws.map(str::to_owned),
+            grpc_service_name: gun.map(str::to_owned),
+            xhttp,
+        }
+    }
+
+    #[test]
+    fn requests_fall_through_the_carriers_as_mihomos_handlers_chain() {
+        let all = carriers(Some("/ws"), Some("gun"), true);
+        let alone = carriers(None, None, true);
+        for h2 in [None, GRPC] {
+            assert_eq!(answer(&all, h2, "POST", "/x/s"), "xhttp");
+            assert_eq!(answer(&all, h2, "GET", "/other"), NOT_FOUND);
+            assert_eq!(answer(&alone, h2, "GET", "/other"), NOT_FOUND);
+            assert_eq!(answer(&alone, h2, "GET", "//other"), NOT_FOUND);
+        }
+        assert_eq!(answer(&all, None, "GET", "/ws"), "stream");
+        assert_eq!(answer(&all, GRPC, "POST", "/gun/Tun"), "stream");
+        assert_eq!(answer(&all, None, "POST", "/gun/Tun"), NOT_FOUND);
+        // No hijack over HTTP/2.
+        let ws_xhttp = carriers(Some("/ws"), None, true);
+        assert_eq!(
+            answer(&ws_xhttp, GRPC, "GET", "/ws"),
+            "500 invalid connection, maybe HTTP/2\n"
+        );
+        let gun_xhttp = carriers(None, Some("gun"), true);
+        assert_eq!(answer(&gun_xhttp, None, "GET", "/other"), NOT_FOUND);
+    }
+
+    #[test]
+    fn gun_alone_answers_everything_else_with_gos_404() {
+        let gun = carriers(None, Some("gun"), false);
+        assert_eq!(answer(&gun, GRPC, "GET", "/gun/Tun"), NOT_FOUND);
+        assert_eq!(answer(&gun, GRPC, "POST", "//gun/Tun"), NOT_FOUND);
+        assert_eq!(
+            answer(&gun, Some("text/plain"), "POST", "/gun/Tun"),
+            NOT_FOUND
+        );
+        let Carrier::Reply(reply) = gun.route(Target {
+            version: Version::Http2 { content_type: None },
+            method: "POST",
+            path: &RequestPath::parse(b"/gun/Tun").unwrap(),
+        }) else {
+            panic!("not gun");
+        };
+        let headers: Vec<_> = reply
+            .headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_slice()))
+            .collect();
+        assert_eq!(
+            headers,
+            [
+                ("Content-Type", &b"text/plain; charset=utf-8"[..]),
+                ("X-Content-Type-Options", &b"nosniff"[..]),
+            ]
+        );
+        // Paths compare as bytes: `%FF` is not U+FFFD.
+        let replaced = carriers(None, Some("/g\u{FFFD}"), false);
+        assert_eq!(answer(&replaced, GRPC, "POST", "/g%EF%BF%BD"), "stream");
+        assert_eq!(answer(&replaced, GRPC, "POST", "/g%FF"), NOT_FOUND);
+    }
+
+    #[test]
+    fn only_the_configured_path_is_served_and_nothing_redirects() {
+        let ws = carriers(Some("/ws/"), None, false);
+        for path in ["/ws", "//ws/x", "//a/./../ws/x"] {
+            assert_eq!(answer(&ws, None, "GET", path), NOT_FOUND, "{path}");
+        }
+        assert_eq!(answer(&ws, None, "GET", "/ws/x?q=1"), "stream");
+    }
+
+    async fn ws_only_at(
+        pattern: &str,
+        request: &[u8],
+    ) -> (Option<BoxStream>, String, DuplexStream) {
+        let (mut client, server) = tokio::io::duplex(4096);
+        let carriers = carriers(Some(pattern), None, false);
+        client.write_all(request).await.unwrap();
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let (streams, mut opened) = tokio::sync::mpsc::unbounded_channel();
+        let on_stream: OnStream = Arc::new(move |stream, _| drop(streams.send(stream)));
+        let _ = accept(Box::new(server), &carriers, &tasks, on_stream).await;
+        let mut reply = Vec::new();
+        while !reply.windows(4).any(|w| w == b"\r\n\r\n") {
+            reply.push(client.read_u8().await.unwrap());
+        }
+        let stream = opened.try_recv().ok();
+        if stream.is_none() {
+            client.read_to_end(&mut reply).await.unwrap();
+        }
+        (stream, String::from_utf8_lossy(&reply).into_owned(), client)
+    }
+
+    async fn ws_only(request: &[u8]) -> (bool, String) {
+        let (stream, reply, _client) = ws_only_at("/%61%20b", request).await;
+        (stream.is_some(), reply)
+    }
+
+    #[tokio::test]
+    async fn a_websocket_only_listener_matches_the_unescaped_path() {
+        let (served, reply) = ws_only(b"GET /a%20b HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        assert!(served);
+        assert!(
+            reply.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
+            "{reply}"
+        );
+        let (served, reply) = ws_only(b"GET /other HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        assert!(!served);
+        assert!(reply.starts_with("HTTP/1.1 404 Not Found\r\n"), "{reply}");
+        let (stream, reply, _client) =
+            ws_only_at("/a/b", b"GET /a%2Fb HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        assert!(stream.is_none());
+        assert!(reply.starts_with("HTTP/1.1 404 Not Found\r\n"), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn heads_are_refused_in_gos_words() {
+        let plain = "\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n";
+        for (request, status, body) in [
+            (
+                "GET /a%20b HTTP/1.1\r\n\r\n",
+                "400 Bad Request: missing required Host header",
+                "400 Bad Request: missing required Host header",
+            ),
+            (
+                "GET /a%20b HTTP/1.1\r\nHost: a b\r\n\r\n",
+                "400 Bad Request: malformed Host header",
+                "400 Bad Request: malformed Host header",
+            ),
+            (
+                "GET /a%20b HTTP/1.0\r\nHost: x\r\nHost: x\r\n\r\n",
+                "400 Bad Request",
+                "400 Bad Request",
+            ),
+            (
+                "GET /a%20b HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n",
+                "501 Not Implemented",
+                "Unsupported transfer encoding",
+            ),
+        ] {
+            let (served, reply) = ws_only(request.as_bytes()).await;
+            assert!(!served, "{request}");
+            assert_eq!(reply, format!("HTTP/1.1 {status}{plain}{body}"));
+        }
+        for request in [
+            "CONNECT /a%20b HTTP/1.1\r\n\r\n",
+            "GET /a%20b HTTP/1.0\r\nTransfer-Encoding: gzip\r\n\r\n",
+            "GET http://y/a%20b HTTP/1.1\r\nHost: x\r\n\r\n",
+        ] {
+            assert!(ws_only(request.as_bytes()).await.0, "{request}");
+        }
+        let head = parse_h1_head(
+            b"POST http://y/p HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\
+              Transfer-Encoding: chunked\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(head.host, b"y");
+        assert_eq!(format!("{:?}", head.framing), "Chunked");
+    }
+
+    #[tokio::test]
+    async fn a_websocket_only_listener_takes_header_bytes_past_ascii() {
+        let (served, reply) =
+            ws_only(b"GET /a%20b HTTP/1.1\r\nHost: x\r\nX-Raw: \xff\r\n\r\n").await;
+        assert!(served);
+        assert!(
+            reply.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
+            "{reply}"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_websocket_upgrade_without_a_key_carries_raw_bytes() {
+        // A masked binary frame holding "hi".
+        const FRAME: &[u8] = &[0x82, 0x82, 0, 0, 0, 0, b'h', b'i'];
+        for (headers, accept) in [
+            ("Upgrade: websocket\r\n", None),
+            (
+                "Upgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+                Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+            ),
+            ("", Some("X7sdFi1aZDLMcFz+yURsFmFjwvU=")),
+        ] {
+            let request = format!("GET /ws HTTP/1.1\r\nHost: x\r\n{headers}\r\n");
+            let (stream, reply, mut client) = ws_only_at("/ws", request.as_bytes()).await;
+            let sent = reply
+                .lines()
+                .find_map(|line| line.strip_prefix("Sec-Websocket-Accept: "));
+            assert_eq!(sent, accept, "{headers}");
+            client.write_all(FRAME).await.unwrap();
+            let expected = if accept.is_some() { &b"hi"[..] } else { FRAME };
+            let mut got = vec![0; expected.len()];
+            stream.unwrap().read_exact(&mut got).await.unwrap();
+            assert_eq!(got, expected, "{headers}");
+        }
+    }
+
     #[test]
     fn paths_match_as_gos_serve_mux_does() {
-        assert!(path_matches("/ws", "/ws"));
-        assert!(!path_matches("/ws", "/ws/x"));
-        assert!(path_matches("/ws/", "/ws/x"));
+        assert!(path_matches("/ws", b"/ws"));
+        assert!(!path_matches("/ws", b"/ws/x"));
+        assert!(path_matches("/ws/", b"/ws/x"));
+        assert!(path_matches("/ws/", b"/ws/x/y"));
+        assert!(path_matches("/ws/", b"/ws/"));
+        assert!(!path_matches("/ws/", b"/ws"));
+        assert!(path_matches("/", b"/anything"));
+        assert!(path_matches("/a%20b", b"/a%20b"));
+        assert!(path_matches("/%61%20b", b"/a%20b"));
+        assert!(path_matches("/a/b", b"/a/b"));
+        assert!(!path_matches("/a/b", b"/a%2Fb"));
     }
 
     fn grpc(name: &str) -> HttpCarriers {
         HttpCarriers {
             ws_path: None,
             grpc_service_name: Some(name.to_owned()),
+            xhttp: None,
         }
     }
 
@@ -356,22 +846,98 @@ mod tests {
     async fn a_client_that_sends_only_the_preface_is_closed() {
         let (mut client, server) = tokio::io::duplex(4096);
         client.write_all(H2_PREFACE).await.unwrap();
-        let on_stream: OnStream = Arc::new(|_| panic!("no stream was opened"));
-        let err = accept(Box::new(server), &grpc("g"), &Tasks::default(), on_stream)
-            .await
-            .unwrap_err();
+        let on_stream: OnStream = Arc::new(|_, _| panic!("no stream was opened"));
+        let err = accept(
+            Box::new(server),
+            &grpc("g"),
+            &Tasks::current(Default::default(), Default::default()),
+            on_stream,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         let mut rest = Vec::new();
         client.read_to_end(&mut rest).await.unwrap();
         assert!(rest.is_empty());
     }
 
+    #[tokio::test]
+    async fn a_head_reply_states_its_length_and_sends_no_body() {
+        let request = b"HEAD /other HTTP/1.1\r\nHost: x\r\n\r\n";
+        let (served, reply) = ws_only(request).await;
+        assert!(!served);
+        assert!(reply.contains("\r\nContent-Length: 19\r\n"), "{reply}");
+        assert_eq!(reply.find("\r\n\r\n"), Some(reply.len() - 4), "{reply}");
+        let (_, reply) = ws_only(b"GET /other HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        assert!(reply.ends_with("\r\n\r\n404 page not found\n"), "{reply}");
+        assert!(reply.contains("\r\nContent-Length: 19\r\n"), "{reply}");
+
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let on_stream: OnStream = Arc::new(|_, _| {});
+        let (mut requests, connection) = h2::client::handshake(client).await.unwrap();
+        tokio::spawn(connection);
+        accept(Box::new(server), &grpc("g"), &tasks, on_stream)
+            .await
+            .unwrap();
+        for (method, uri, status, length, sent_body) in [
+            ("HEAD", "https://x/other", 404, Some("19"), ""),
+            (
+                "GET",
+                "https://x/other",
+                404,
+                Some("19"),
+                "404 page not found\n",
+            ),
+            ("HEAD", "https://x/%zz", 400, Some("12"), ""),
+            ("GET", "https://x/%zz", 400, Some("12"), "bad request\n"),
+        ] {
+            let request = http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(())
+                .unwrap();
+            let (response, _) = requests.send_request(request, true).unwrap();
+            let response = response.await.unwrap();
+            assert_eq!(response.status(), status, "{method} {uri}");
+            let sent = response.headers().get("content-length");
+            assert_eq!(sent.map(|v| v.to_str().unwrap()), length);
+            let mut body = response.into_body();
+            // HEAD ends on its headers, with no DATA frame after them.
+            assert_eq!(body.is_end_stream(), method == "HEAD", "{method} {uri}");
+            let mut got = Vec::new();
+            while let Some(chunk) = body.data().await {
+                got.extend_from_slice(&chunk.unwrap());
+            }
+            assert_eq!(got, sent_body.as_bytes(), "{method} {uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn gun_matches_the_unescaped_path() {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let on_stream: OnStream = Arc::new(|_, _| {});
+        let carriers = grpc("gun");
+        let (mut requests, connection) = h2::client::handshake(client).await.unwrap();
+        tokio::spawn(connection);
+        accept(Box::new(server), &carriers, &tasks, on_stream)
+            .await
+            .unwrap();
+        let request = http::Request::post("https://x/%67un/Tun")
+            .header(http::header::CONTENT_TYPE, "application/grpc")
+            .body(())
+            .unwrap();
+        let (response, _body) = requests.send_request(request, false).unwrap();
+        assert_eq!(response.await.unwrap().status(), 200);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn an_http2_connection_closes_once_no_stream_has_been_open_for_the_idle_timeout() {
         let (client, server) = tokio::io::duplex(1 << 16);
         let (streams, mut opened) = tokio::sync::mpsc::unbounded_channel();
-        let on_stream: OnStream = Arc::new(move |stream| drop(streams.send(stream)));
-        let tasks = Tasks::default();
+        let on_stream: OnStream = Arc::new(move |stream, _| drop(streams.send(stream)));
+        let tasks = Tasks::current(Default::default(), Default::default());
         let (mut requests, connection) = h2::client::handshake(client).await.unwrap();
         let driver = tokio::spawn(connection);
         accept(Box::new(server), &grpc("g"), &tasks, on_stream)
@@ -409,16 +975,312 @@ mod tests {
             }
             client
         });
-        let Err(err) = upgrade(Box::new(server), "/ws").await else {
-            panic!("an oversized head was upgraded");
-        };
+        let on_stream: OnStream = Arc::new(|_, _| panic!("an oversized head was upgraded"));
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let ws = carriers(Some("/ws"), None, false);
+        let err = accept(Box::new(server), &ws, &tasks, on_stream)
+            .await
+            .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         drop(writer.await.unwrap());
     }
 
     #[test]
     fn early_data_decodes_either_base64_alphabet() {
-        assert_eq!(decode_early_data("aGk"), Some(b"hi".to_vec()));
-        assert_eq!(decode_early_data("+/8="), Some(vec![0xfb, 0xff]));
+        assert_eq!(decode_early_data(b"aGk"), Some(b"hi".to_vec()));
+        assert_eq!(decode_early_data(b"+/8="), Some(vec![0xfb, 0xff]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn write_timeout_stream_forwards_vectored_writes_and_times_out_when_stalled() {
+        struct VectoredStallStream {
+            block: bool,
+            vectored_calls: usize,
+        }
+        impl AsyncRead for VectoredStallStream {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+        impl AsyncWrite for VectoredStallStream {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn is_write_vectored(&self) -> bool {
+                true
+            }
+            fn poll_write_vectored(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                bufs: &[IoSlice<'_>],
+            ) -> Poll<io::Result<usize>> {
+                let this = self.get_mut();
+                this.vectored_calls += 1;
+                if this.block {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(Ok(bufs.iter().map(|b| b.len()).sum()))
+                }
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl concord_common::Stream for VectoredStallStream {
+            concord_common::stream_policy!(default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, into_split);
+        }
+
+        let mut ok_stream = WriteTimeoutStream::new(Box::new(VectoredStallStream {
+            block: false,
+            vectored_calls: 0,
+        }));
+        assert!(ok_stream.is_write_vectored());
+        let bufs = [IoSlice::new(b"head"), IoSlice::new(b"payload")];
+        let written =
+            std::future::poll_fn(|cx| Pin::new(&mut ok_stream).poll_write_vectored(cx, &bufs))
+                .await
+                .unwrap();
+        assert_eq!(written, 11);
+
+        let mut stalled = WriteTimeoutStream::new(Box::new(VectoredStallStream {
+            block: true,
+            vectored_calls: 0,
+        }));
+        assert!(stalled.is_write_vectored());
+        let start = tokio::time::Instant::now();
+        let err = std::future::poll_fn(|cx| Pin::new(&mut stalled).poll_write_vectored(cx, &bufs))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() >= HANDSHAKE_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ws_accept_shares_a_single_handshake_deadline_across_preface_and_head() {
+        let (mut client, server) = tokio::io::duplex(4096);
+        let carriers = HttpCarriers {
+            ws_path: Some("/ws".to_owned()),
+            grpc_service_name: None,
+            xhttp: None,
+        };
+        let on_stream: OnStream = Arc::new(|_, _| panic!("timed-out upgrade must not open stream"));
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let start = tokio::time::Instant::now();
+        let accept_task =
+            tokio::spawn(
+                async move { accept(Box::new(server), &carriers, &tasks, on_stream).await },
+            );
+
+        // Spend 10 s before sending the first non-H2 bytes, then stall the rest of the HTTP head.
+        // With a single shared HANDSHAKE_TIMEOUT (15 s) deadline, accept must time out at 15 s
+        // rather than granting a fresh 15 s window (25 s total) for the HTTP head phase.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        client.write_all(b"GET /ws HTTP/1.1\r\n").await.unwrap();
+        let err = accept_task.await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            start.elapsed() < HANDSHAKE_TIMEOUT + Duration::from_secs(1),
+            "accept stacked separate deadlines: elapsed {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_websocket_only_listener_bounds_a_stalled_upgrade_reply() {
+        // The reply does not fit the buffer and the client never reads it.
+        let (mut client, server) = tokio::io::duplex(32);
+        let carriers = HttpCarriers {
+            ws_path: Some("/ws".to_owned()),
+            ..HttpCarriers::default()
+        };
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let on_stream: OnStream = Arc::new(|_, _| panic!("timed-out upgrade must not open stream"));
+        let accepting =
+            tokio::spawn(
+                async move { accept(Box::new(server), &carriers, &tasks, on_stream).await },
+            );
+        client
+            .write_all(b"GET /ws HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        let err = accepting.await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() <= HANDSHAKE_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn xhttp_cohosted_first_ws_upgrade_shares_accept_deadline() {
+        use tokio_util::sync::CancellationToken;
+        use tokio_util::task::TaskTracker;
+
+        let xhttp = XhttpServer::new(concord_common::xhttp::XhttpServerOptions {
+            path: "/xhttp".into(),
+            ..Default::default()
+        });
+        let carriers = HttpCarriers {
+            ws_path: Some("/ws".to_owned()),
+            grpc_service_name: None,
+            xhttp: Some(xhttp),
+        };
+        let tracker = TaskTracker::new();
+        let token = CancellationToken::new();
+        let tasks = Tasks::current(tracker.clone(), token.clone());
+        let on_stream: OnStream = Arc::new(|_, _| panic!("timed-out upgrade must not open stream"));
+
+        // Tiny 32 B duplex stalls upgrade_parsed's 101 Switching Protocols reply write.
+        let (mut client, server) = tokio::io::duplex(32);
+        let accept_task = tokio::spawn({
+            let tasks = tasks.clone();
+            async move { accept(Box::new(server), &carriers, &tasks, on_stream).await }
+        });
+
+        // Let accept() start at t=0 and arm its 15 s deadline before advancing 10 s.
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let ws_head = b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+        let writer = tokio::spawn(async move {
+            client.write_all(ws_head).await.unwrap();
+            client
+        });
+        accept_task.await.unwrap().unwrap();
+        let _client = writer.await.unwrap();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(tracker.len(), 1, "serve_h1 should be blocked writing 101");
+
+        tokio::time::advance(Duration::from_millis(4900)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(tracker.len(), 1, "first WS upgrade closed too early");
+
+        tokio::time::advance(Duration::from_millis(200)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            tracker.is_empty(),
+            "xhttp-cohosted first WS upgrade must share accept's 15 s deadline (not reset to 25 s)"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn h2_handshake_shares_first_settings_and_accept_deadline() {
+        use tokio_util::sync::CancellationToken;
+        use tokio_util::task::TaskTracker;
+
+        // Case 1: 1.5 s before 9-byte SETTINGS header + stalled server SETTINGS flush -> closes at 2 s.
+        let carriers = HttpCarriers {
+            ws_path: None,
+            grpc_service_name: Some("grpc".to_owned()),
+            xhttp: None,
+        };
+        let tracker = TaskTracker::new();
+        let token = CancellationToken::new();
+        let tasks = Tasks::current(tracker.clone(), token.clone());
+        let on_stream: OnStream = Arc::new(|_, _| panic!("timed-out H2 must not open stream"));
+
+        // Tiny 8 B duplex stalls h2::server::handshake's server SETTINGS flush while client never reads.
+        let (mut client, server) = tokio::io::duplex(8);
+        let accept_task = tokio::spawn({
+            let carriers = carriers.clone();
+            let tasks = tasks.clone();
+            let on_stream = on_stream.clone();
+            async move { accept(Box::new(server), &carriers, &tasks, on_stream).await }
+        });
+
+        let preface_writer = tokio::spawn(async move {
+            client.write_all(H2_PREFACE).await.unwrap();
+            client
+        });
+        let mut client = preface_writer.await.unwrap();
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_millis(1500)).await;
+        let settings_writer = tokio::spawn(async move {
+            client
+                .write_all(&[0, 0, 0, SETTINGS_FRAME, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            client
+        });
+        accept_task.await.unwrap().unwrap();
+        let _client = settings_writer.await.unwrap();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(tracker.len(), 1);
+
+        tokio::time::advance(Duration::from_millis(400)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(tracker.len(), 1, "H2 handshake closed too early");
+
+        tokio::time::advance(Duration::from_millis(200)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            tracker.is_empty(),
+            "H2 handshake must share FIRST_SETTINGS deadline with first_settings header read"
+        );
+        drop(_client);
+
+        // Case 2: 14 s spent before preface + SETTINGS header -> only 1 s left under 15 s cap.
+        let (mut client, server) = tokio::io::duplex(8);
+        let accept_task =
+            tokio::spawn(
+                async move { accept(Box::new(server), &carriers, &tasks, on_stream).await },
+            );
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(14)).await;
+        let writer = tokio::spawn(async move {
+            client.write_all(H2_PREFACE).await.unwrap();
+            client
+                .write_all(&[0, 0, 0, SETTINGS_FRAME, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            client
+        });
+        accept_task.await.unwrap().unwrap();
+        let _client = writer.await.unwrap();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(tracker.len(), 1);
+
+        tokio::time::advance(Duration::from_millis(900)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(tracker.len(), 1, "H2 handshake closed before 15 s cap");
+
+        tokio::time::advance(Duration::from_millis(200)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            tracker.is_empty(),
+            "H2 handshake must respect outer 15 s HANDSHAKE_TIMEOUT cap"
+        );
+        drop(_client);
+    }
+
+    #[test]
+    fn a_dropped_stream_guard_uncounts_its_stream() {
+        let count = Arc::new(watch::channel(0usize).0);
+        let counted = count_stream(&count);
+        assert_eq!(*count.borrow(), 1);
+        drop(counted);
+        assert_eq!(*count.borrow(), 0);
     }
 }

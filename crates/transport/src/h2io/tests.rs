@@ -1,14 +1,18 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Poll, Wake, Waker};
 
+use std::time::Duration;
+
 use concord_common::stream_buffer::ReadBufferOptions;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+use tokio::time::Instant;
 
 use super::*;
 use crate::RESET_DRAIN;
 
 mod cancellation;
 mod direct_write;
+mod opening;
 
 struct PanicWake;
 
@@ -20,6 +24,14 @@ impl Wake for PanicWake {
 
 pub(crate) fn panic_waker() -> Waker {
     Waker::from(Arc::new(PanicWake))
+}
+
+struct OnDrop<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
 }
 
 #[tokio::test]
@@ -246,7 +258,7 @@ async fn owned_data_preserves_storage_and_partial_reads_under_flow_control() {
 }
 
 #[tokio::test]
-async fn the_drop_hook_runs_once_after_both_halves_are_gone() {
+async fn a_held_value_drops_once_after_both_halves_are_gone() {
     let (client, server) = tokio::io::duplex(1 << 16);
     tokio::spawn(async move {
         let mut conn = h2::server::handshake(server).await.unwrap();
@@ -259,9 +271,9 @@ async fn the_drop_hook_runs_once_after_both_halves_are_gone() {
     let (response, send) = sender.send_request(http::Request::new(()), false).unwrap();
     let runs = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&runs);
-    let body = H2Body::new(send, Incoming::Response(response)).on_drop(move || {
+    let body = H2Body::new(send, Incoming::Response(response)).holding(OnDrop(move || {
         counter.fetch_add(1, Ordering::SeqCst);
-    });
+    }));
     let (read, write) = Box::new(body).into_split();
     drop(read);
     assert_eq!(runs.load(Ordering::SeqCst), 0);
@@ -280,6 +292,7 @@ async fn client_builder_advertises_the_reference_frame_size_and_windows() {
     assert_eq!(settings.get(&2), Some(&0));
     assert_eq!(settings.get(&4), Some(&(4 << 20)));
     assert_eq!(settings.get(&5), Some(&(1 << 20)));
+    assert_eq!(settings.get(&6), Some(&(10 << 20)));
     assert_eq!(update, 1 << 30);
     drop(sender);
     driver.abort();
@@ -327,7 +340,7 @@ async fn h2_reader_drains_ready_frames_in_one_read_and_keeps_tail() {
     assert_eq!(&first, b"aaaabbbbcc");
     assert_eq!(reader.pending.as_ref(), b"cc");
     if let Incoming::Body(recv) = &mut reader.incoming {
-        assert_eq!(recv.flow_control().used_capacity(), 0);
+        assert_eq!(recv.flow_control().used_capacity(), 2);
     } else {
         panic!("expected open body");
     }
@@ -337,6 +350,87 @@ async fn h2_reader_drains_ready_frames_in_one_read_and_keeps_tail() {
     assert_eq!(n, 2);
     assert_eq!(tail.get(..n), Some(b"cc".as_slice()));
     assert!(reader.pending.is_empty());
+    if let Incoming::Body(recv) = &mut reader.incoming {
+        assert_eq!(recv.flow_control().used_capacity(), 0);
+    } else {
+        panic!("expected open body");
+    }
+
+    driver.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn h2_reader_drop_releases_unread_pending_capacity() {
+    let (near, far) = duplex(1 << 16);
+    let server = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(far).await.unwrap();
+        let (_req, mut respond) = conn.accept().await.unwrap().unwrap();
+        let mut send = respond
+            .send_response(http::Response::new(()), false)
+            .unwrap();
+        send.send_data(Bytes::from_static(b"aaaa"), false).unwrap();
+        send.send_data(Bytes::from_static(b"bbbb"), false).unwrap();
+        send.send_data(Bytes::from_static(b"cccc"), false).unwrap();
+        while conn.accept().await.is_some() {}
+    });
+    let (mut sender, conn) = client_builder().handshake::<_, Bytes>(near).await.unwrap();
+    let driver = tokio::spawn(conn);
+    let (response, _send) = sender.send_request(http::Request::new(()), false).unwrap();
+    let response = response.await.unwrap();
+    let mut reader = H2Reader::new(Incoming::Body(response.into_body()));
+    wait_buffered(&mut reader, 12).await;
+
+    let mut first = [0u8; 10];
+    assert_eq!(reader.read(&mut first).await.unwrap(), 10);
+    let fc = match &mut reader.incoming {
+        Incoming::Body(recv) => recv.flow_control().clone(),
+        _ => panic!("expected open body"),
+    };
+    assert_eq!(fc.used_capacity(), 2);
+
+    drop(reader);
+    assert_eq!(fc.used_capacity(), 0);
+
+    driver.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn h2_reader_ended_releases_unread_pending_capacity() {
+    let (near, far) = duplex(1 << 16);
+    let server = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(far).await.unwrap();
+        let (_req, mut respond) = conn.accept().await.unwrap().unwrap();
+        let mut send = respond
+            .send_response(http::Response::new(()), false)
+            .unwrap();
+        send.send_data(Bytes::from_static(b"aaaa"), false).unwrap();
+        send.send_data(Bytes::from_static(b"bbbb"), false).unwrap();
+        send.send_data(Bytes::from_static(b"cccc"), false).unwrap();
+        while conn.accept().await.is_some() {}
+    });
+    let (mut sender, conn) = client_builder().handshake::<_, Bytes>(near).await.unwrap();
+    let driver = tokio::spawn(conn);
+    let (response, _send) = sender.send_request(http::Request::new(()), false).unwrap();
+    let response = response.await.unwrap();
+    let ended = Arc::new(Ended::default());
+    let mut reader = H2Reader::new(Incoming::Body(response.into_body()));
+    reader.ended = Some(ended.clone());
+    wait_buffered(&mut reader, 12).await;
+
+    let mut first = [0u8; 10];
+    assert_eq!(reader.read(&mut first).await.unwrap(), 10);
+    let fc = match &mut reader.incoming {
+        Incoming::Body(recv) => recv.flow_control().clone(),
+        _ => panic!("expected open body"),
+    };
+    assert_eq!(fc.used_capacity(), 2);
+
+    ended.end();
+    let mut tail = [0u8; 4];
+    assert_eq!(reader.read(&mut tail).await.unwrap(), 0);
+    assert_eq!(fc.used_capacity(), 0);
 
     driver.abort();
     server.abort();
@@ -484,7 +578,11 @@ async fn a_silent_peer_is_dropped_though_streams_keep_opening() {
         .await
         .unwrap();
     let activity = Activity::new();
-    spawn_checked_connection(&concord_common::Tasks::default(), conn, activity.clone());
+    spawn_checked_connection(
+        &concord_common::Tasks::current(Default::default(), Default::default()),
+        conn,
+        activity.clone(),
+    );
     for _ in 0..4 {
         tokio::time::sleep(Duration::from_secs(5)).await;
         activity.before_stream();
@@ -506,7 +604,11 @@ async fn a_peer_that_answers_pings_stays_up() {
         .await
         .unwrap();
     let activity = Activity::new();
-    spawn_checked_connection(&concord_common::Tasks::default(), conn, activity.clone());
+    spawn_checked_connection(
+        &concord_common::Tasks::current(Default::default(), Default::default()),
+        conn,
+        activity.clone(),
+    );
     for _ in 0..8 {
         tokio::time::sleep(Duration::from_secs(5)).await;
         activity.before_stream();
@@ -531,7 +633,7 @@ async fn a_peer_that_only_sends_window_updates_is_not_pinged_to_death() {
             }
         }
     });
-    let tasks = concord_common::Tasks::default();
+    let tasks = concord_common::Tasks::current(Default::default(), Default::default());
     let (_sender, activity) = checked_handshake(&client_builder(), Box::new(near), &tasks)
         .await
         .unwrap();
@@ -717,6 +819,15 @@ async fn split_handshake_writes_preface_settings_and_window_update_at_once() {
 
 type RawFrame = (u8, u8, Vec<u8>);
 
+async fn read_raw_frame(far: &mut DuplexStream) -> io::Result<RawFrame> {
+    let mut header = [0; 9];
+    far.read_exact(&mut header).await?;
+    let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+    let mut payload = vec![0; length];
+    far.read_exact(&mut payload).await?;
+    Ok((header[3], header[4], payload))
+}
+
 /// Plays a server that sends empty SETTINGS and no WINDOW_UPDATE, and returns the client's frames
 /// after the preface up to the one `last` picks.
 async fn raw_frames(mut far: DuplexStream, last: impl Fn(&[RawFrame]) -> bool) -> Vec<RawFrame> {
@@ -725,12 +836,7 @@ async fn raw_frames(mut far: DuplexStream, last: impl Fn(&[RawFrame]) -> bool) -
     far.read_exact(&mut preface).await.unwrap();
     let mut frames = Vec::new();
     while !last(&frames) {
-        let mut header = [0; 9];
-        far.read_exact(&mut header).await.unwrap();
-        let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
-        let mut payload = vec![0; length];
-        far.read_exact(&mut payload).await.unwrap();
-        frames.push((header[3], header[4], payload));
+        frames.push(read_raw_frame(&mut far).await.unwrap());
     }
     frames
 }

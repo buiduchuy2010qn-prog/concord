@@ -5,6 +5,7 @@ mod h3;
 mod packet_up;
 mod padding;
 mod request;
+pub(crate) mod server;
 mod transport;
 
 use std::io;
@@ -17,10 +18,11 @@ use concord_common::{BoxStream, Stream, Tasks};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio_util::task::AbortOnDropHandle;
 
-use config::{SessionIds, Settings, effective_mode, session_id_generator};
+use config::{Draw, Mode, SessionIds, Settings, effective_mode, session_id_generator};
 pub use config::{XhttpOptions, XhttpReuse};
 use packet_up::PacketUp;
 use request::RequestFactory;
+pub use server::XhttpServer;
 use transport::{Lease, Maker, Pending, ReuseManager, Transport};
 
 use crate::DialFn;
@@ -55,13 +57,6 @@ pub struct XhttpDownload {
     pub dial: XhttpDial,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Mode {
-    StreamOne,
-    StreamUp,
-    PacketUp,
-}
-
 struct Side {
     factory: Arc<RequestFactory>,
     make: Maker,
@@ -69,11 +64,24 @@ struct Side {
 }
 
 impl Side {
-    fn lease(&self) -> Lease {
-        self.lease_streams(1)
+    async fn download(
+        &self,
+        lease: &Lease,
+        session: &str,
+        scope: &crate::DialScope,
+    ) -> io::Result<Pending> {
+        let req = self.factory.stream_request("GET", session, false);
+        lease.start_download(&req, scope).await
     }
 
-    fn lease_streams(&self, need: usize) -> Lease {
+    fn lease(&self, scope: &crate::DialScope) -> Lease {
+        self.lease_streams(1, scope)
+    }
+
+    fn lease_streams(&self, need: usize, scope: &crate::DialScope) -> Lease {
+        if scope.is_barred() {
+            return Lease::owned((self.make)());
+        }
         match &self.manager {
             Some(manager) => manager.lease(need),
             None => Lease::owned((self.make)()),
@@ -97,11 +105,10 @@ fn side(
     opts: &XhttpOptions,
     settings: Settings,
     browser: &browser::Browser,
-    http1: bool,
     dial: XhttpDial,
     tasks: &Tasks,
 ) -> io::Result<Side> {
-    let period = opts.keep_alive_period;
+    let (http1, period) = (opts.http1, opts.keep_alive_period);
     let tasks = tasks.clone();
     let make: Maker = match dial {
         XhttpDial::Tcp(dial) => {
@@ -128,16 +135,7 @@ impl XhttpClient {
         download: Option<XhttpDownload>,
         tasks: Tasks,
     ) -> io::Result<Arc<XhttpClient>> {
-        let mode = match effective_mode(&opts, download.is_some()) {
-            "stream-one" => Mode::StreamOne,
-            "stream-up" => Mode::StreamUp,
-            "packet-up" => Mode::PacketUp,
-            other => {
-                return Err(invalid(format!(
-                    "xhttp mode {other} is not implemented yet"
-                )));
-            }
-        };
+        let mode = effective_mode(&opts, download.is_some())?;
         if mode == Mode::StreamOne && download.is_some() {
             return Err(invalid(
                 r#"xhttp mode "stream-one" cannot be used with download-settings"#,
@@ -146,14 +144,7 @@ impl XhttpClient {
         let settings = Settings::resolve(&opts)?;
         let ids = session_id_generator(&opts)?;
         let browser = browser::Browser::new();
-        let up = side(
-            &opts,
-            settings.clone(),
-            &browser,
-            opts.http1,
-            dial.into(),
-            &tasks,
-        )?;
+        let up = side(&opts, settings.clone(), &browser, dial.into(), &tasks)?;
         let down = download
             .map(|download| {
                 let mut down_opts = opts.clone();
@@ -163,12 +154,10 @@ impl XhttpClient {
                 down_opts.reuse = download.reuse;
                 down_opts.keep_alive_period = download.keep_alive_period;
                 down_opts.http1 = download.http1;
-                let down_settings = Settings::resolve(&down_opts)?;
                 side(
                     &down_opts,
-                    down_settings,
+                    settings.clone(),
                     &browser,
-                    download.http1,
                     download.dial,
                     &tasks,
                 )
@@ -185,10 +174,14 @@ impl XhttpClient {
     }
 
     pub async fn dial(&self) -> io::Result<BoxStream> {
+        self.dial_with(&crate::DialScope::default()).await
+    }
+
+    pub async fn dial_with(&self, scope: &crate::DialScope) -> io::Result<BoxStream> {
         match self.mode {
-            Mode::StreamOne => self.dial_stream_one().await,
-            Mode::StreamUp => self.dial_stream_up().await,
-            Mode::PacketUp => self.dial_packet_up().await,
+            Mode::StreamOne => self.dial_stream_one(scope).await,
+            Mode::StreamUp => self.dial_stream_up(scope).await,
+            Mode::PacketUp => self.dial_packet_up(scope).await,
         }
     }
 
@@ -201,13 +194,13 @@ impl XhttpClient {
         }
     }
 
-    async fn dial_stream_one(&self) -> io::Result<BoxStream> {
-        let lease = self.up.lease();
+    async fn dial_stream_one(&self, scope: &crate::DialScope) -> io::Result<BoxStream> {
+        let lease = self.up.lease(scope);
         let req = self
             .up
             .factory
             .stream_request(self.up.factory.uplink_method(), "", true);
-        let (writer, pending) = lease.stream(&req).await?;
+        let (writer, pending) = lease.stream(&req, scope).await?;
         Ok(Box::new(XhttpConn::new(
             writer,
             checked(pending, "stream-one", |status| (200..300).contains(&status)),
@@ -215,24 +208,36 @@ impl XhttpClient {
         )))
     }
 
-    async fn start_download(&self, session: &str) -> io::Result<(Pending, Lease)> {
-        let down = self.down.as_ref().unwrap_or(&self.up);
-        let need = if self.down.is_none() { 2 } else { 1 };
-        let lease = down.lease_streams(need);
-        let req = down.factory.stream_request("GET", session, false);
-        let pending = lease.start_download(&req).await?;
-        Ok((pending, lease))
+    /// The download request's answer, its lease, and the upload's own lease where the two
+    /// directions do not share one connection.
+    async fn open_session(
+        &self,
+        session: &str,
+        scope: &crate::DialScope,
+    ) -> io::Result<(Pending, Lease, Option<Lease>)> {
+        Ok(match &self.down {
+            Some(down) => {
+                let lease = down.lease_streams(1, scope);
+                let pending = down.download(&lease, session, scope).await?;
+                (pending, lease, Some(self.up.lease(scope)))
+            }
+            None => {
+                let lease = self.up.lease_streams(2, scope);
+                let pending = self.up.download(&lease, session, scope).await?;
+                (pending, lease, None)
+            }
+        })
     }
 
-    async fn dial_stream_up(&self) -> io::Result<BoxStream> {
+    async fn dial_stream_up(&self, scope: &crate::DialScope) -> io::Result<BoxStream> {
         let session = self.ids.generate();
-        let (download, down_lease) = self.start_download(&session).await?;
-        let (up_lease, same) = self.upload_lease(&down_lease);
+        let (download, down_lease, up_lease) = self.open_session(&session, scope).await?;
         let req = self
             .up
             .factory
             .stream_request(self.up.factory.uplink_method(), &session, true);
-        let (writer, response) = up_lease.stream(&req).await?;
+        let upload = up_lease.as_ref().unwrap_or(&down_lease);
+        let (writer, response) = upload.stream(&req, scope).await?;
         let failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let watch = failure.clone();
         let task = self.tasks.spawn(async move {
@@ -258,9 +263,7 @@ impl XhttpClient {
         });
         let mut keep: Vec<Box<dyn Send>> =
             vec![Box::new(AbortOnDropHandle::new(task)), Box::new(down_lease)];
-        if !same {
-            keep.push(Box::new(up_lease));
-        }
+        keep.extend(up_lease.map(|lease| Box::new(lease) as Box<dyn Send>));
         Ok(Box::new(XhttpConn::new(
             writer,
             checked(download, "stream-up download", |status| status == 200),
@@ -268,21 +271,13 @@ impl XhttpClient {
         )))
     }
 
-    fn upload_lease(&self, download: &Lease) -> (Lease, bool) {
-        if self.down.is_none() {
-            (Lease::owned(download.shared()), true)
-        } else {
-            (self.up.lease(), false)
-        }
-    }
-
-    async fn dial_packet_up(&self) -> io::Result<BoxStream> {
+    async fn dial_packet_up(&self, scope: &crate::DialScope) -> io::Result<BoxStream> {
         let session = self.ids.generate();
-        let (download, down_lease) = self.start_download(&session).await?;
-        let (up_lease, _) = self.upload_lease(&down_lease);
+        let (download, down_lease, up_lease) = self.open_session(&session, scope).await?;
         let writer = PacketUp::start(
             self.up.factory.clone(),
-            up_lease,
+            up_lease.unwrap_or_else(|| Lease::owned(down_lease.shared())),
+            scope.clone(),
             session,
             self.settings.sc_max_each_post_bytes.rand(),
             self.settings.sc_min_posts_interval_ms,
@@ -576,7 +571,13 @@ mod tests {
             reuse: Some(XhttpReuse::default()),
             ..XhttpOptions::default()
         };
-        let client = XhttpClient::new(opts, dial, None, Tasks::default()).unwrap();
+        let client = XhttpClient::new(
+            opts,
+            dial,
+            None,
+            Tasks::current(Default::default(), Default::default()),
+        )
+        .unwrap();
 
         let mut conn1 = client.dial().await.unwrap();
         let mut mark = [0u8; 1];

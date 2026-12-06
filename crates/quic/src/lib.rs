@@ -2,7 +2,6 @@
 
 mod bbr;
 mod congestion;
-mod datagram;
 mod obfs;
 mod release;
 mod session_socket;
@@ -24,20 +23,19 @@ use quinn::{AsyncUdpSocket, Endpoint, RecvStream, SendStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub use self::bbr::{BbrProfile, factory as bbr_factory};
-pub use self::congestion::{Brutal, Switch, SwitchFactory};
-pub use self::datagram::CappedFrame;
+pub use self::congestion::{Brutal, SwitchFactory};
 pub use self::obfs::GeckoRange;
 use self::obfs::{Gecko, Salamander, WeChat, XPlus};
 pub use self::release::{Released, release_endpoint};
 pub use self::session_socket::SessionSocket;
 pub use self::sessions::{Fragment, Inbox, Sessions};
 pub use self::shared::{DatagramHub, SharedConn};
-pub use self::socket::Hop;
+pub use self::socket::{Hop, SocketOpener};
 use self::socket::{Obfs, WrappedSocket};
 pub use self::tasks::{TrackedRuntime, close_on_stop};
 pub use self::transport::{
-    CONN_WINDOW, DEFAULT_CWND, MAX_IDLE, SERVER_STREAMS, STREAM_WINDOW, Transport, bbr_window,
-    or_default,
+    CONN_WINDOW, DEFAULT_CWND, DEFAULT_SEND_WINDOW, MAX_IDLE, SERVER_STREAMS, STREAM_WINDOW,
+    Transport, bbr_window, or_default,
 };
 
 /// quic-go's starting point, which mihomo's QUIC clients share: a 100 ms initial RTT
@@ -46,10 +44,12 @@ pub use self::transport::{
 pub fn transport_config() -> quinn::TransportConfig {
     let mut config = quinn::TransportConfig::default();
     config
-        .initial_rtt(Duration::from_millis(100))
+        .initial_rtt(INITIAL_RTT)
         .congestion_controller_factory(Arc::new(cubic()));
     config
 }
+
+pub(crate) const INITIAL_RTT: Duration = Duration::from_millis(100);
 
 /// quic-go's `InitialPacketSize`, the datagram size its congestion controllers count in.
 pub const INITIAL_PACKET_SIZE: u64 = 1280;
@@ -59,8 +59,17 @@ const DATAGRAM_QUEUE: usize = 128;
 
 /// quinn counts its datagram receive buffer in bytes, so quic-go's queue of datagrams
 /// becomes that many frames of the size the connection advertises.
-pub fn datagram_buffer(frame: u64) -> usize {
+fn datagram_buffer(frame: u64) -> usize {
     DATAGRAM_QUEUE.saturating_mul(usize::try_from(frame).unwrap_or(usize::MAX))
+}
+
+/// Configures DATAGRAM receive buffering and explicit `max_datagram_frame_size` on `config`
+/// from one frame budget (saturating above `VarInt::MAX`).
+pub fn configure_datagrams(config: &mut quinn::TransportConfig, frame: u64) {
+    let limit = quinn::VarInt::from_u64(frame).unwrap_or(quinn::VarInt::MAX);
+    config
+        .datagram_receive_buffer_size(Some(datagram_buffer(frame)))
+        .max_datagram_frame_size(limit);
 }
 
 pub fn cubic() -> CubicConfig {
@@ -84,6 +93,7 @@ pub struct QuicConn {
     pub conn: quinn::Connection,
     endpoint: Endpoint,
     pub tasks: Tasks,
+    congestion: Option<Arc<SwitchFactory>>,
 }
 
 impl QuicConn {
@@ -92,7 +102,17 @@ impl QuicConn {
             conn,
             endpoint,
             tasks,
+            congestion: None,
         }
+    }
+
+    pub fn with_congestion(mut self, congestion: Arc<SwitchFactory>) -> Self {
+        self.congestion = Some(congestion);
+        self
+    }
+
+    pub fn congestion(&self) -> Option<&Arc<SwitchFactory>> {
+        self.congestion.as_ref()
     }
 }
 
@@ -142,7 +162,7 @@ impl ObfsSpec {
 pub fn wrap_socket(
     raw: Arc<dyn AsyncUdpSocket>,
     obfs: &ObfsSpec,
-    hop: Option<(u16, Hop)>,
+    hop: Option<(u16, Hop, Option<SocketOpener>)>,
     tasks: &Tasks,
 ) -> Arc<dyn AsyncUdpSocket> {
     match (obfs, hop) {
@@ -154,24 +174,36 @@ pub fn wrap_socket(
     }
 }
 
-/// A QUIC server on a listener's socket, its datagrams through `obfs`, and what tells
-/// [`release_endpoint`] the socket is gone.
-pub fn server_endpoint(
+/// Runs a QUIC server on the listener's socket and returns its release notification.
+/// `setup` builds the endpoint and server configs, caller state, and any raw-socket
+/// wrapper that must run below `obfs`.
+pub fn server_endpoint_custom<F, T>(
     socket: std::net::UdpSocket,
-    config: quinn::ServerConfig,
     obfs: &ObfsSpec,
     tasks: &Tasks,
-) -> io::Result<(Endpoint, Released)> {
+    setup: F,
+) -> io::Result<(Endpoint, Released, T)>
+where
+    F: FnOnce(
+        Arc<dyn AsyncUdpSocket>,
+    ) -> (
+        Arc<dyn AsyncUdpSocket>,
+        quinn::EndpointConfig,
+        quinn::ServerConfig,
+        T,
+    ),
+{
     use quinn::Runtime;
     let (raw, gone) = release::hold(quinn::TokioRuntime.wrap_udp_socket(socket)?);
+    let (raw, endpoint_config, config, state) = setup(raw);
     let wrapped = wrap_socket(raw, obfs, None, tasks);
     let endpoint = Endpoint::new_with_abstract_socket(
-        quinn::EndpointConfig::default(),
+        endpoint_config,
         Some(config),
         wrapped.clone(),
         Arc::new(TrackedRuntime(tasks.clone())),
     )?;
-    Ok((endpoint, Released::new(wrapped, gone)))
+    Ok((endpoint, Released::new(wrapped, gone), state))
 }
 
 /// A bidirectional QUIC stream as a byte stream.

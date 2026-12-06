@@ -1,29 +1,27 @@
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bytes::Bytes;
 use concord_common::sync::lock;
 use concord_common::{BoxStream, Tasks};
 use futures_util::future::BoxFuture;
 use http::{Method, Request, Uri};
-use tokio::sync::watch;
-use tokio::time::timeout;
+use tokio::time::Instant;
 
 use super::MuxSession;
 use crate::h2io::{
     Activity, H2Body, INITIAL_MAX_SEND_STREAMS, Incoming, STREAM_WINDOW, SafeSender, StreamGuard,
-    h2_io_error, handshake_split, reserve_stream, spawn_connection,
+    by_deadline, h2_io_error, handshake_split, open_timed_out, reserve_stream, spawn_connection,
 };
 use crate::server;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// x/net/http2's server `prefaceTimeout`, which sing-mux's h2mux server runs on.
 const PREFACE: Duration = Duration::from_secs(10);
-// sing-mux sets the h2mux transport's `MaxReadFrameSize` to sing's 32 KiB buffer size; the
+// sing-mux sets the h2mux transport's `MaxReadFrameSize` to sing's buffer size; the
 // connection window is the Go HTTP/2 client's default.
-const MAX_FRAME_SIZE: u32 = 32 * 1024;
+const MAX_FRAME_SIZE: u32 = super::SING_BUFFER;
 const CONN_WINDOW: u32 = 65_535 + (1 << 30);
 
 pub(super) fn client_builder() -> h2::client::Builder {
@@ -43,37 +41,15 @@ pub(super) fn client_builder() -> h2::client::Builder {
 pub(super) async fn serve(io: BoxStream, on_stream: &(dyn Fn(BoxStream) + Send + Sync)) {
     let mut builder = server::server_builder();
     builder.max_frame_size(MAX_FRAME_SIZE);
-    let handshake = builder.handshake::<_, Bytes>(io);
-    let Ok(Ok(mut connection)) = timeout(PREFACE, handshake).await else {
-        return;
-    };
-    let (count, mut open) = watch::channel(0usize);
-    let count = Arc::new(count);
-    loop {
-        let accepted = tokio::select! {
-            accepted = connection.accept() => accepted,
-            () = server::idle(&mut open) => break,
-        };
-        let Some(Ok((request, mut respond))) = accepted else {
+    let deadline = Instant::now() + PREFACE;
+    server::serve_h2_streams(builder, io, deadline, |request, mut respond, count| {
+        let Ok(send) = respond.send_response(http::Response::new(()), false) else {
             return;
         };
-        let Ok(response) = http::Response::builder().status(200).body(()) else {
-            continue;
-        };
-        let Ok(send) = respond.send_response(response, false) else {
-            continue;
-        };
-        count.send_modify(|n| *n += 1);
-        let closed = Arc::clone(&count);
         let body = H2Body::new(send, Incoming::Body(request.into_body()))
-            .on_drop(move || closed.send_modify(|n| *n = n.saturating_sub(1)));
+            .holding(server::count_stream(count));
         on_stream(Box::new(body));
-    }
-    connection.graceful_shutdown();
-    let _ = timeout(
-        server::GOAWAY_GRACE,
-        std::future::poll_fn(|cx| connection.poll_closed(cx)),
-    )
+    })
     .await;
 }
 
@@ -81,11 +57,14 @@ pub(super) struct H2MuxSession {
     sender: Mutex<SafeSender>,
     activity: Arc<Activity>,
     streams: Arc<AtomicUsize>,
-    retired: AtomicBool,
+    tasks: Tasks,
+    open_timeout: Duration,
 }
 
 impl H2MuxSession {
-    pub async fn new(io: BoxStream, tasks: &Tasks) -> io::Result<Self> {
+    /// `open_timeout` bounds each stream's open, from asking for it to its response, as
+    /// sing-mux's `TCPTimeout` does (`h2mux.go:215-223`).
+    pub async fn new(io: BoxStream, tasks: &Tasks, open_timeout: Duration) -> io::Result<Self> {
         let (sender, conn) = handshake_split(&client_builder(), io).await?;
         let activity = Activity::new();
         activity.touch();
@@ -94,7 +73,8 @@ impl H2MuxSession {
             sender: Mutex::new(SafeSender::new(sender)),
             activity,
             streams: Arc::new(AtomicUsize::new(0)),
-            retired: AtomicBool::new(false),
+            tasks: tasks.clone(),
+            open_timeout,
         })
     }
 }
@@ -106,11 +86,11 @@ impl MuxSession for H2MuxSession {
 
     fn open_reserved(&self, guard: Option<StreamGuard>) -> BoxFuture<'_, io::Result<BoxStream>> {
         Box::pin(async move {
+            let deadline = Instant::now() + self.open_timeout;
             let guard = guard.unwrap_or_else(|| reserve_stream(&self.streams));
             let sender = lock(&self.sender)
                 .clone_sender()
                 .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?;
-            let mut sender = sender.ready().await.map_err(h2_io_error)?;
             let uri: Uri = "localhost"
                 .parse()
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
@@ -119,10 +99,14 @@ impl MuxSession for H2MuxSession {
                 .uri(uri)
                 .body(())
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+            let mut sender = by_deadline(deadline, sender.ready())
+                .await
+                .ok_or_else(|| open_timed_out("stream"))?
+                .map_err(h2_io_error)?;
             let (response, send) = sender.send_request(request, false).map_err(h2_io_error)?;
-            let body = H2Body::new(send, Incoming::Response(response))
-                .with_activity(self.activity.clone())
-                .on_drop(move || drop(guard));
+            let (body, owner) = H2Body::opening(send, response, deadline, Box::new(only_ok));
+            drop(self.tasks.spawn(owner));
+            let body = body.with_activity(self.activity.clone()).holding(guard);
             Ok(Box::new(body) as BoxStream)
         })
     }
@@ -136,20 +120,222 @@ impl MuxSession for H2MuxSession {
     }
 
     fn is_closed(&self) -> bool {
-        self.retired.load(Ordering::Relaxed)
-            || self.activity.ended()
-            || lock(&self.sender).max_streams().is_none()
+        !self.activity.running() || lock(&self.sender).max_streams().is_none()
     }
 
     fn close(&self) {
-        self.retired.store(true, Ordering::Relaxed);
+        self.activity.close();
     }
 
     fn can_take_new_request(&self) -> bool {
-        !self.retired.load(Ordering::Relaxed)
-            && !self.activity.ended()
+        self.activity.running()
             && lock(&self.sender)
                 .max_streams()
                 .is_some_and(|limit| self.streams() < limit)
+    }
+}
+
+/// sing-mux takes a stream only on exactly 200 (`h2mux.go:229-232`).
+fn only_ok(head: &http::response::Parts) -> io::Result<()> {
+    if head.status == http::StatusCode::OK {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "unexpected status: {}",
+        head.status
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use concord_common::serve::HANDSHAKE_TIMEOUT;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
+
+    use super::*;
+
+    enum Answer {
+        Status(u16),
+        /// 200 and a byte once `go` fires, then `sent`.
+        OkWhen {
+            go: oneshot::Receiver<()>,
+            sent: oneshot::Sender<()>,
+        },
+        Nothing,
+        ReportReset(oneshot::Sender<h2::Reason>),
+    }
+
+    /// Answers every request as told and keeps each stream open.
+    async fn peer(io: DuplexStream, answer: Answer) {
+        let Ok(mut conn) = h2::server::handshake(io).await else {
+            return;
+        };
+        let mut answer = Some(answer);
+        let (mut sending, mut silent) = (Vec::new(), Vec::new());
+        while let Some(Ok((_request, mut respond))) = conn.accept().await {
+            match answer.take().expect("one stream") {
+                Answer::Status(status) => {
+                    let response = http::Response::builder().status(status).body(()).unwrap();
+                    let mut send = respond.send_response(response, false).unwrap();
+                    let _ = send.send_data(Bytes::from_static(b"x"), false);
+                    sending.push(send);
+                }
+                Answer::OkWhen { go, sent } => {
+                    tokio::spawn(async move {
+                        let _ = go.await;
+                        let response = http::Response::builder().status(200).body(()).unwrap();
+                        if let Ok(mut send) = respond.send_response(response, false) {
+                            let _ = send.send_data(Bytes::from_static(b"x"), false);
+                            let _ = sent.send(());
+                            std::future::pending::<()>().await;
+                        }
+                    });
+                }
+                Answer::Nothing => silent.push(respond),
+                Answer::ReportReset(report) => {
+                    tokio::spawn(async move {
+                        let reset = std::future::poll_fn(|cx| respond.poll_reset(cx)).await;
+                        let _ = report.send(reset.unwrap());
+                    });
+                }
+            }
+        }
+    }
+
+    async fn session(answer: Answer) -> H2MuxSession {
+        let (near, far) = duplex(1 << 16);
+        tokio::spawn(peer(far, answer));
+        let tasks = Tasks::new(
+            Default::default(),
+            Default::default(),
+            tokio::runtime::Handle::current(),
+        );
+        H2MuxSession::new(Box::new(near), &tasks, Duration::from_secs(5))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_the_session_ends_a_stream_it_handed_out() {
+        let session = session(Answer::Status(200)).await;
+        let mut stream = session.open().await.unwrap();
+        let mut byte = [0u8; 1];
+        stream.read_exact(&mut byte).await.unwrap();
+        session.close();
+        let read = timeout(Duration::from_secs(1), stream.read(&mut byte)).await;
+        assert!(matches!(read, Ok(Err(_))), "{read:?}");
+        assert!(session.activity.ended());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_answered_other_than_200_fails() {
+        let session = session(Answer::Status(204)).await;
+        let mut stream = session.open().await.unwrap();
+        let read = timeout(Duration::from_secs(1), stream.read(&mut [0u8; 1])).await;
+        assert!(matches!(read, Ok(Err(_))), "{read:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_never_answered_fails_at_the_open_timeout() {
+        let session = session(Answer::Nothing).await;
+        let mut stream = session.open().await.unwrap();
+        let read = timeout(Duration::from_secs(10), stream.read(&mut [0u8; 1])).await;
+        let err = read
+            .expect("the read outlived the open timeout")
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_read_takes_a_response_that_came_in_time() {
+        let (go, go_rx) = oneshot::channel();
+        let (sent_tx, sent) = oneshot::channel();
+        let answer = Answer::OkWhen {
+            go: go_rx,
+            sent: sent_tx,
+        };
+        let session = session(answer).await;
+        let mut stream = session.open().await.unwrap();
+        go.send(()).unwrap();
+        sent.await.unwrap();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let mut byte = [0u8; 1];
+        stream.read_exact(&mut byte).await.unwrap();
+        assert_eq!(&byte, b"x");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_read_fails_on_a_response_that_came_after_the_open_timeout() {
+        let (go, go_rx) = oneshot::channel();
+        let (sent_tx, _sent) = oneshot::channel();
+        let answer = Answer::OkWhen {
+            go: go_rx,
+            sent: sent_tx,
+        };
+        let session = session(answer).await;
+        let mut stream = session.open().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        go.send(()).unwrap();
+        let err = stream.read(&mut [0u8; 1]).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_dropped_while_it_opens_is_cancelled_at_once() {
+        let (reset_tx, reset_rx) = oneshot::channel();
+        let session = session(Answer::ReportReset(reset_tx)).await;
+        let mut stream = session.open().await.unwrap();
+        stream.write_all(b"early").await.unwrap();
+        drop(stream);
+        let reset = timeout(Duration::from_secs(1), reset_rx).await;
+        assert_eq!(reset.expect("no reset").unwrap(), h2::Reason::CANCEL);
+    }
+
+    /// The peer sees the CANCEL on a stream kept but no longer polled, whether or not its write
+    /// half was shut down first.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_left_unpolled_is_reset_at_the_open_timeout() {
+        for shut_down in [false, true] {
+            let (reset_tx, reset_rx) = oneshot::channel();
+            let session = session(Answer::ReportReset(reset_tx)).await;
+            let mut stream = session.open().await.unwrap();
+            stream.write_all(b"early").await.unwrap();
+            if shut_down {
+                stream.shutdown().await.unwrap();
+            }
+            let reset = timeout(Duration::from_secs(10), reset_rx).await;
+            assert_eq!(reset.expect("no reset").unwrap(), h2::Reason::CANCEL);
+            let read = stream.read(&mut [0u8; 1]).await.unwrap_err();
+            assert_eq!(read.kind(), io::ErrorKind::TimedOut);
+            let err = stream.write_all(b"late").await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        }
+    }
+
+    /// A client that opens a stream and then reads nothing is dropped once the server's
+    /// writes have stalled for `HANDSHAKE_TIMEOUT`.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_whose_writes_stall_closes_the_connection() {
+        let (mut client, io) = duplex(256);
+        let streams = Mutex::new(Vec::new());
+        let writer = async move {
+            let mut head = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+            head.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+            head.extend_from_slice(&[0, 0, 20, 1, 4, 0, 0, 0, 1]);
+            head.extend_from_slice(b"\x02\x07CONNECT\x01\x09localhost");
+            let ping = [0, 0, 8, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            head.extend(ping.repeat(64));
+            let _ = client.write_all(&head).await;
+            std::future::pending::<()>().await;
+        };
+        let keep = |stream| lock(&streams).push(stream);
+        let served = timeout(HANDSHAKE_TIMEOUT * 2, serve(Box::new(io), &keep));
+        tokio::select! {
+            served = served => served.expect("the stalled connection stayed open"),
+            () = writer => unreachable!(),
+        }
+        assert_eq!(lock(&streams).len(), 1);
     }
 }

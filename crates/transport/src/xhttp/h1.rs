@@ -12,8 +12,10 @@ use super::request::Built;
 use super::{BoxRead, BoxWrite};
 use crate::DialFn;
 use crate::http1::{HeadReader, ResponseHead, invalid};
+use crate::outgoing::Outgoing;
 
 const MAX_LINE: usize = 4096;
+pub(crate) const MAX_TRAILER_BYTES: usize = 4096;
 
 #[derive(Clone, Copy)]
 enum Framing {
@@ -64,7 +66,7 @@ enum ChunkState {
     Size,
     Data(u64),
     DataEnd,
-    Trailer,
+    Trailer(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +75,13 @@ enum Kind {
     Chunked(ChunkState),
     UntilClose,
     Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequestFraming {
+    Empty,
+    Length(u64),
+    Chunked,
 }
 
 /// A response body as `net/http` frames it: by length, chunked, or until the
@@ -85,6 +94,26 @@ pub(crate) struct H1Body<R> {
 }
 
 impl<R: AsyncRead + Unpin> H1Body<R> {
+    pub(crate) fn for_request(io: R, rest: Vec<u8>, framing: RequestFraming) -> H1Body<R> {
+        let kind = match framing {
+            RequestFraming::Empty | RequestFraming::Length(0) => Kind::Done,
+            RequestFraming::Length(n) => Kind::Length(n),
+            RequestFraming::Chunked => Kind::Chunked(ChunkState::Size),
+        };
+        H1Body {
+            io,
+            inbuf: rest,
+            pos: 0,
+            kind,
+        }
+    }
+
+    pub(crate) fn into_parts(self) -> (R, Option<Vec<u8>>) {
+        let rest = (self.kind == Kind::Done)
+            .then(|| self.inbuf.get(self.pos..).unwrap_or_default().to_vec());
+        (self.io, rest)
+    }
+
     fn new(io: R, rest: Vec<u8>, head: &ResponseHead) -> H1Body<R> {
         let chunked = head
             .header("Transfer-Encoding")
@@ -113,9 +142,19 @@ impl<R: AsyncRead + Unpin> H1Body<R> {
         self.inbuf.get(self.pos..).unwrap_or_default()
     }
 
+    #[cfg(test)]
+    pub(crate) fn inbuf_capacity(&self) -> usize {
+        self.inbuf.capacity()
+    }
+
     fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         if self.pos >= self.inbuf.len() {
             self.inbuf.clear();
+            self.pos = 0;
+        } else if self.pos > 0 {
+            let remaining = self.inbuf.len() - self.pos;
+            self.inbuf.copy_within(self.pos.., 0);
+            self.inbuf.truncate(remaining);
             self.pos = 0;
         }
         let mut chunk = [0u8; 4096];
@@ -203,10 +242,13 @@ impl<R: AsyncRead + Unpin> AsyncRead for H1Body<R> {
                     let line = ready!(this.poll_line(cx))?;
                     let text = String::from_utf8_lossy(&line);
                     let digits = text.split(';').next().unwrap_or_default().trim();
+                    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Poll::Ready(Err(invalid("invalid chunk size")));
+                    }
                     let size = u64::from_str_radix(digits, 16)
                         .map_err(|_| invalid("invalid chunk size"))?;
                     this.kind = Kind::Chunked(if size == 0 {
-                        ChunkState::Trailer
+                        ChunkState::Trailer(0)
                     } else {
                         ChunkState::Data(size)
                     });
@@ -231,10 +273,16 @@ impl<R: AsyncRead + Unpin> AsyncRead for H1Body<R> {
                     }
                     this.kind = Kind::Chunked(ChunkState::Size);
                 }
-                Kind::Chunked(ChunkState::Trailer) => {
+                Kind::Chunked(ChunkState::Trailer(bytes)) => {
                     let line = ready!(this.poll_line(cx))?;
+                    let next_bytes = bytes.saturating_add(line.len().saturating_add(2));
+                    if next_bytes > MAX_TRAILER_BYTES {
+                        return Poll::Ready(Err(invalid("chunked trailer too large")));
+                    }
                     if line.is_empty() {
                         this.kind = Kind::Done;
+                    } else {
+                        this.kind = Kind::Chunked(ChunkState::Trailer(next_bytes));
                     }
                 }
             }
@@ -242,29 +290,53 @@ impl<R: AsyncRead + Unpin> AsyncRead for H1Body<R> {
     }
 }
 
-struct Chunked<W> {
+enum FlushMode {
+    Buffered,
+    PerChunk { flush_due: bool },
+}
+
+pub(crate) struct Chunked<W> {
     inner: W,
-    out: Vec<u8>,
-    out_off: usize,
-    inflight: Option<usize>,
+    out: Outgoing,
+    flush: FlushMode,
     finished: bool,
 }
 
 impl<W: AsyncWrite + Unpin> Chunked<W> {
-    fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while let Some(pending) = self.out.get(self.out_off..) {
-            if pending.is_empty() {
-                break;
-            }
-            let n = ready!(Pin::new(&mut self.inner).poll_write(cx, pending))?;
-            if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
-            self.out_off += n;
+    pub(crate) fn buffered(inner: W) -> Self {
+        Chunked {
+            inner,
+            out: Outgoing::new(),
+            flush: FlushMode::Buffered,
+            finished: false,
         }
-        self.out.clear();
-        self.out_off = 0;
-        Poll::Ready(Ok(()))
+    }
+
+    pub(crate) fn per_chunk(inner: W) -> Self {
+        Chunked {
+            inner,
+            out: Outgoing::new(),
+            flush: FlushMode::PerChunk { flush_due: false },
+            finished: false,
+        }
+    }
+
+    fn clear_flush_due(&mut self) {
+        if let FlushMode::PerChunk { flush_due } = &mut self.flush {
+            *flush_due = false;
+        }
+    }
+
+    fn poll_drain_and_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.out.poll_drain(&mut self.inner, cx))?;
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => {
+                self.clear_flush_due();
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(err)) => Poll::Ready(Err(self.out.fail(err))),
+        }
     }
 }
 
@@ -275,41 +347,55 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for Chunked<W> {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if let Some(done) = this.inflight {
-            ready!(this.poll_drain(cx))?;
-            this.inflight = None;
-            return Poll::Ready(Ok(done));
-        }
         if this.finished {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         if data.is_empty() {
+            this.out.check_state()?;
             return Poll::Ready(Ok(0));
         }
-        this.out
-            .extend_from_slice(format!("{:x}\r\n", data.len()).as_bytes());
-        this.out.extend_from_slice(data);
-        this.out.extend_from_slice(b"\r\n");
-        this.inflight = Some(data.len());
-        ready!(this.poll_drain(cx))?;
-        this.inflight = None;
-        Poll::Ready(Ok(data.len()))
+        if let FlushMode::PerChunk { flush_due: true } = this.flush {
+            ready!(this.poll_drain_and_flush(cx))?;
+        }
+        let written = ready!(this.out.poll_write_record(
+            &mut this.inner,
+            cx,
+            data,
+            usize::MAX,
+            |out, chunk| {
+                out.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+                out.extend_from_slice(chunk);
+                out.extend_from_slice(b"\r\n");
+            },
+        ))?;
+        if let FlushMode::PerChunk { flush_due } = &mut this.flush
+            && this.out.is_active()
+        {
+            if this.out.is_empty() {
+                match Pin::new(&mut this.inner).poll_flush(cx) {
+                    Poll::Ready(Ok(())) => {}
+                    Poll::Pending => *flush_due = true,
+                    Poll::Ready(Err(err)) => this.out.defer_error(err),
+                }
+            } else {
+                *flush_due = true;
+            }
+        }
+        Poll::Ready(Ok(written))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        ready!(this.poll_drain(cx))?;
-        Pin::new(&mut this.inner).poll_flush(cx)
+        self.get_mut().poll_drain_and_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        this.out.check_state()?;
         if !this.finished {
             this.finished = true;
-            this.out.extend_from_slice(b"0\r\n\r\n");
+            this.out.queue_raw(b"0\r\n\r\n");
         }
-        ready!(this.poll_drain(cx))?;
-        Pin::new(&mut this.inner).poll_flush(cx)
+        this.poll_drain_and_flush(cx)
     }
 }
 
@@ -328,14 +414,19 @@ impl H1Transport {
         }
     }
 
-    async fn connection(&self, allow_idle: bool) -> io::Result<(BoxStream, bool)> {
-        if allow_idle {
-            let reused = lock(&self.idle).pop();
-            if let Some(conn) = reused {
-                return Ok((conn, true));
-            }
+    async fn connection(
+        &self,
+        allow_idle: bool,
+        scope: &crate::DialScope,
+    ) -> io::Result<(BoxStream, bool)> {
+        if allow_idle
+            && !scope.is_barred()
+            && let Some(conn) = lock(&self.idle).pop()
+        {
+            return Ok((conn, true));
         }
-        Ok(((self.dial)().await?, false))
+        let conn = scope.scoped((self.dial)()).await?;
+        Ok((conn, false))
     }
 
     async fn exchange(
@@ -362,12 +453,19 @@ impl H1Transport {
         ))
     }
 
-    pub async fn fixed(&self, req: &Built, body: Vec<u8>) -> io::Result<u16> {
+    pub async fn fixed(
+        &self,
+        req: &Built,
+        body: Vec<u8>,
+        scope: &crate::DialScope,
+    ) -> io::Result<u16> {
         let mut attempts = 0;
         let (status, mut response, keep_alive) = loop {
-            let (conn, reused) = self.connection(true).await?;
+            let (conn, reused) = self.connection(true, scope).await?;
             match self.exchange(req, &body, conn).await {
-                Ok(done) => break done,
+                Ok((status, response, keep_alive)) => {
+                    break (status, response, keep_alive);
+                }
                 Err(err) if reused && attempts == 0 => {
                     attempts += 1;
                     tracing::debug!("retrying on a fresh connection after {err}");
@@ -377,7 +475,10 @@ impl H1Transport {
         };
         let mut sink = [0u8; 1024];
         while response.read(&mut sink).await? > 0 {}
-        if keep_alive && let Some(conn) = response.into_reusable() {
+        if !scope.is_barred()
+            && keep_alive
+            && let Some(conn) = response.into_reusable()
+        {
             lock(&self.idle).push(conn);
         }
         Ok(status)
@@ -386,8 +487,9 @@ impl H1Transport {
     pub async fn download(
         &self,
         req: &Built,
+        scope: &crate::DialScope,
     ) -> io::Result<BoxFuture<'static, io::Result<(u16, BoxRead)>>> {
-        let (mut conn, _) = self.connection(true).await?;
+        let (mut conn, _) = self.connection(true, scope).await?;
         conn.write_all(&write_head(req, Framing::None)).await?;
         conn.flush().await?;
         Ok(Box::pin(async move {
@@ -403,8 +505,9 @@ impl H1Transport {
     pub async fn stream(
         &self,
         req: &Built,
+        scope: &crate::DialScope,
     ) -> io::Result<(BoxWrite, BoxFuture<'static, io::Result<(u16, BoxRead)>>)> {
-        let (mut conn, _) = self.connection(false).await?;
+        let (mut conn, _) = self.connection(false, scope).await?;
         conn.write_all(&write_head(req, Framing::Chunked)).await?;
         conn.flush().await?;
         let (mut read, write) = conn.into_split();
@@ -416,13 +519,7 @@ impl H1Transport {
             let body: BoxRead = Box::new(H1Body::new(read, reader.into_rest(), &head));
             Ok((status, body))
         });
-        let writer: BoxWrite = Box::new(Chunked {
-            inner: write,
-            out: Vec::new(),
-            out_off: 0,
-            inflight: None,
-            finished: false,
-        });
+        let writer: BoxWrite = Box::new(Chunked::buffered(write));
         Ok((writer, response))
     }
 }
@@ -552,14 +649,14 @@ mod tests {
         };
         assert_eq!(
             transport
-                .fixed(&factory_req, b"one".to_vec())
+                .fixed(&factory_req, b"one".to_vec(), &crate::DialScope::default())
                 .await
                 .unwrap(),
             200
         );
         assert_eq!(
             transport
-                .fixed(&factory_req, b"two!".to_vec())
+                .fixed(&factory_req, b"two!".to_vec(), &crate::DialScope::default())
                 .await
                 .unwrap(),
             200
@@ -576,13 +673,7 @@ mod tests {
     #[tokio::test]
     async fn a_large_write_is_one_chunk() {
         let (near, mut far) = duplex(1 << 18);
-        let mut chunked = Chunked {
-            inner: near,
-            out: Vec::new(),
-            out_off: 0,
-            inflight: None,
-            finished: false,
-        };
+        let mut chunked = Chunked::buffered(near);
         let payload = vec![9u8; 100_000];
         assert_eq!(chunked.write(&payload).await.unwrap(), payload.len());
         let mut wire = vec![0u8; 7 + payload.len() + 2];
@@ -616,7 +707,10 @@ mod tests {
             req.finish();
             req
         };
-        let (mut writer, response) = transport.stream(&req).await.unwrap();
+        let (mut writer, response) = transport
+            .stream(&req, &crate::DialScope::default())
+            .await
+            .unwrap();
         let mut server = server;
         writer.write_all(b"up-data").await.unwrap();
         writer.flush().await.unwrap();
@@ -647,5 +741,105 @@ mod tests {
         let mut tail = vec![0u8; 5];
         server.read_exact(&mut tail).await.unwrap();
         assert_eq!(tail, b"0\r\n\r\n");
+    }
+
+    #[test]
+    fn chunked_cancelled_write_with_replacement_preserves_both_chunks() {
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        for per_chunk in [false, true] {
+            let inner = crate::outgoing::GateWriter::new(6);
+            let mut chunked = if per_chunk {
+                Chunked::per_chunk(inner)
+            } else {
+                Chunked::buffered(inner)
+            };
+            let first = Pin::new(&mut chunked).poll_write(&mut cx, b"FIRST-LONG");
+            if matches!(first, Poll::Ready(Ok(10))) {
+                let cancelled = Pin::new(&mut chunked).poll_write(&mut cx, b"CANCELLED!");
+                assert!(cancelled.is_pending(), "per_chunk={per_chunk}");
+            } else {
+                assert!(first.is_pending(), "per_chunk={per_chunk}");
+            }
+
+            chunked.inner.budget = usize::MAX;
+            let second = Pin::new(&mut chunked).poll_write(&mut cx, b"HI");
+            assert!(
+                matches!(second, Poll::Ready(Ok(2))),
+                "per_chunk={per_chunk}, got {second:?}"
+            );
+            assert!(matches!(
+                Pin::new(&mut chunked).poll_flush(&mut cx),
+                Poll::Ready(Ok(()))
+            ));
+            assert_eq!(
+                chunked.inner.written, b"a\r\nFIRST-LONG\r\n2\r\nHI\r\n",
+                "per_chunk={per_chunk}"
+            );
+        }
+
+        // Also cover per_chunk when the chunk itself drained but inner poll_flush was Pending.
+        let mut inner = crate::outgoing::GateWriter::new(usize::MAX);
+        inner.flush_pending = true;
+        let mut chunked = Chunked::per_chunk(inner);
+        assert!(matches!(
+            Pin::new(&mut chunked).poll_write(&mut cx, b"FIRST-LONG"),
+            Poll::Ready(Ok(10))
+        ));
+        assert!(
+            Pin::new(&mut chunked)
+                .poll_write(&mut cx, b"CANCELLED!")
+                .is_pending()
+        );
+        chunked.inner.flush_pending = false;
+        assert!(matches!(
+            Pin::new(&mut chunked).poll_write(&mut cx, b"HI"),
+            Poll::Ready(Ok(2))
+        ));
+        assert_eq!(chunked.inner.written, b"a\r\nFIRST-LONG\r\n2\r\nHI\r\n");
+        assert!(chunked.inner.flushes >= 2);
+    }
+
+    #[test]
+    fn chunked_per_chunk_single_write_drains_on_flush_and_defers_inline_flush_error() {
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // Single backpressured chunk completes cleanly on flush without needing a second write.
+        let mut chunked = Chunked::per_chunk(crate::outgoing::GateWriter::new(5));
+        assert!(matches!(
+            Pin::new(&mut chunked).poll_write(&mut cx, b"HELLO"),
+            Poll::Ready(Ok(5))
+        ));
+        assert!(Pin::new(&mut chunked).poll_flush(&mut cx).is_pending());
+        chunked.inner.budget = usize::MAX;
+        assert!(matches!(
+            Pin::new(&mut chunked).poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(chunked.inner.written, b"5\r\nHELLO\r\n");
+        assert_eq!(chunked.inner.flushes, 1);
+
+        // Inline flush error after a chunk was written is deferred once and closes the writer.
+        let mut inner = crate::outgoing::GateWriter::new(usize::MAX);
+        inner.flush_err = Some(io::ErrorKind::ConnectionReset);
+        let mut chunked = Chunked::per_chunk(inner);
+        assert!(matches!(
+            Pin::new(&mut chunked).poll_write(&mut cx, b"ONE"),
+            Poll::Ready(Ok(3))
+        ));
+        assert_eq!(chunked.inner.written, b"3\r\nONE\r\n");
+        chunked.inner.flush_err = None;
+        let next = Pin::new(&mut chunked).poll_flush(&mut cx);
+        assert!(
+            matches!(next, Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::ConnectionReset),
+            "expected deferred ConnectionReset, got {next:?}"
+        );
+        let after = Pin::new(&mut chunked).poll_write(&mut cx, b"TWO");
+        assert!(
+            matches!(after, Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe),
+            "expected BrokenPipe after closed, got {after:?}"
+        );
+        assert_eq!(chunked.inner.written, b"3\r\nONE\r\n");
     }
 }

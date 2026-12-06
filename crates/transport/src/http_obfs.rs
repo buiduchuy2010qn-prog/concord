@@ -3,11 +3,12 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
 use concord_common::BoxStream;
-use concord_common::layered::{Layered, ReadLayer, WriteLayer, poll_drain};
+use concord_common::layered::{Layered, ReadLayer, WriteLayer};
 use rand::RngExt;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::http1::{HeadReader, HeaderMap, escape_path};
+use crate::outgoing::Outgoing;
 
 #[derive(Clone, Debug, Default)]
 pub struct HttpOptions {
@@ -31,19 +32,11 @@ pub(crate) fn wrap(io: BoxStream, opts: &HttpOptions, host: &str) -> BoxStream {
 }
 
 pub(crate) fn wrap_with(io: BoxStream, build: RequestBuilder) -> BoxStream {
-    let read = ResponseHead {
-        head: Some(HeadReader::default()),
-        rest: Vec::new(),
-        rest_off: 0,
-    };
-    let write = FirstRequest {
-        build,
-        written: false,
-        out: Vec::new(),
-        out_off: 0,
-        inflight: None,
-    };
-    Box::new(Layered::new(io, read, write))
+    Box::new(Layered::new(
+        io,
+        HeadStrip::drop_head(),
+        FirstRequest::new(build),
+    ))
 }
 
 fn request_for(opts: &HttpOptions, host_default: &str, body: &[u8]) -> Vec<u8> {
@@ -90,14 +83,38 @@ fn request_for(opts: &HttpOptions, host_default: &str, body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The response head in front of the first read is dropped; everything after is raw.
-struct ResponseHead {
+pub(crate) type HeadCheck = fn(&[u8]) -> io::Result<()>;
+
+/// The HTTP head in front of the first read is stripped (and optionally validated); everything
+/// after is raw.
+pub(crate) struct HeadStrip {
     head: Option<HeadReader>,
+    validate: Option<HeadCheck>,
     rest: Vec<u8>,
     rest_off: usize,
 }
 
-impl ReadLayer for ResponseHead {
+impl HeadStrip {
+    pub(crate) fn drop_head() -> Self {
+        HeadStrip {
+            head: Some(HeadReader::default()),
+            validate: None,
+            rest: Vec::new(),
+            rest_off: 0,
+        }
+    }
+
+    pub(crate) fn validated(reader: HeadReader, validate: HeadCheck) -> Self {
+        HeadStrip {
+            head: Some(reader),
+            validate: Some(validate),
+            rest: Vec::new(),
+            rest_off: 0,
+        }
+    }
+}
+
+impl ReadLayer for HeadStrip {
     fn poll_read<R: AsyncRead + Unpin + ?Sized>(
         &mut self,
         io: &mut R,
@@ -105,7 +122,10 @@ impl ReadLayer for ResponseHead {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         if let Some(reader) = self.head.as_mut() {
-            ready!(reader.poll_head(cx, io))?;
+            let head = ready!(reader.poll_head(cx, io))?;
+            if let Some(check) = self.validate {
+                check(&head)?;
+            }
             self.rest = self
                 .head
                 .take()
@@ -124,13 +144,21 @@ impl ReadLayer for ResponseHead {
     }
 }
 
-/// The first write goes out as the body of an HTTP/1.1 request; everything after is raw.
-struct FirstRequest {
+/// The first write goes out through `build`; everything after is raw.
+pub(crate) struct FirstRequest {
     build: RequestBuilder,
     written: bool,
-    out: Vec<u8>,
-    out_off: usize,
-    inflight: Option<usize>,
+    out: Outgoing,
+}
+
+impl FirstRequest {
+    pub(crate) fn new(build: RequestBuilder) -> Self {
+        FirstRequest {
+            build,
+            written: false,
+            out: Outgoing::new(),
+        }
+    }
 }
 
 impl WriteLayer for FirstRequest {
@@ -140,24 +168,16 @@ impl WriteLayer for FirstRequest {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if let Some(done) = self.inflight {
-            ready!(poll_drain(io, cx, &mut self.out, &mut self.out_off))?;
-            self.inflight = None;
-            return Poll::Ready(Ok(done));
-        }
-        ready!(poll_drain(io, cx, &mut self.out, &mut self.out_off))?;
-        if data.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
         if self.written {
-            return Pin::new(io).poll_write(cx, data);
+            return self.out.poll_write_passthrough(io, cx, data);
         }
-        self.out = (self.build)(data);
-        self.written = true;
-        self.inflight = Some(data.len());
-        ready!(poll_drain(io, cx, &mut self.out, &mut self.out_off))?;
-        self.inflight = None;
-        Poll::Ready(Ok(data.len()))
+        let build = &self.build;
+        let written = &mut self.written;
+        self.out
+            .poll_write_record(io, cx, data, usize::MAX, |out, chunk| {
+                *out = build(chunk);
+                *written = true;
+            })
     }
 
     fn poll_flush<W: AsyncWrite + Unpin + ?Sized>(
@@ -165,7 +185,7 @@ impl WriteLayer for FirstRequest {
         io: &mut W,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        ready!(poll_drain(io, cx, &mut self.out, &mut self.out_off))?;
+        ready!(self.out.poll_drain(io, cx))?;
         Pin::new(io).poll_flush(cx)
     }
 
@@ -174,7 +194,7 @@ impl WriteLayer for FirstRequest {
         io: &mut W,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        ready!(poll_drain(io, cx, &mut self.out, &mut self.out_off))?;
+        ready!(self.out.poll_drain(io, cx))?;
         Pin::new(io).poll_shutdown(cx)
     }
 }
@@ -221,6 +241,7 @@ mod tests {
         let (client, mut server) = duplex(8192);
         let mut conn = wrap(Box::new(client), &HttpOptions::default(), "198.51.100.1");
         conn.write_all(b"x").await.unwrap();
+        conn.flush().await.unwrap();
         let mut got = vec![0u8; 100];
         let n = server.read(&mut got).await.unwrap();
         assert_eq!(
@@ -237,5 +258,34 @@ mod tests {
         drop(server);
         let mut buf = [0u8; 4];
         assert!(conn.read(&mut buf).await.is_err());
+    }
+
+    #[test]
+    fn first_request_cancelled_write_with_replacement_preserves_both_writes() {
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut io = crate::outgoing::GateWriter::new(6);
+        let mut write = FirstRequest::new(Box::new(|chunk| {
+            let mut out = b"HEAD:".to_vec();
+            out.extend_from_slice(chunk);
+            out
+        }));
+
+        let first = write.poll_write(&mut io, &mut cx, b"FIRST-LONG");
+        if matches!(first, Poll::Ready(Ok(10))) {
+            let cancelled = write.poll_write(&mut io, &mut cx, b"CANCELLED!");
+            assert!(cancelled.is_pending());
+        } else {
+            assert!(first.is_pending());
+        }
+
+        io.budget = usize::MAX;
+        let second = write.poll_write(&mut io, &mut cx, b"HI");
+        assert!(matches!(second, Poll::Ready(Ok(2))), "got {second:?}");
+        assert!(matches!(
+            write.poll_flush(&mut io, &mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(io.written, b"HEAD:FIRST-LONGHI");
     }
 }

@@ -136,7 +136,10 @@ mod ws_server {
 }
 
 fn ws_stack(opts: WsOptions) -> TransportStack {
-    TransportStack::new(vec![Layer::Ws(opts)], Default::default())
+    TransportStack::new(
+        vec![Layer::Ws(opts)],
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    )
 }
 
 type SeenHeaders = (String, String, String, String);
@@ -406,15 +409,20 @@ async fn grpc_follows_the_gun_server_contract_and_shares_a_connection() {
             ..GrpcOptions::default()
         },
         dial,
-        Default::default(),
+        concord_common::Tasks::current(Default::default(), Default::default()),
     );
-    let stack = TransportStack::new(vec![Layer::Grpc(client)], Default::default());
+    let stack = TransportStack::new(
+        vec![Layer::Grpc(client)],
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    );
     assert!(stack.owns_dial());
     let mut first = stack.apply_owned("node.example.com").await.unwrap();
     let mut second = stack.apply_owned("node.example.com").await.unwrap();
     let big = pattern(70_000);
     first.write_all(&big).await.unwrap();
+    first.flush().await.unwrap();
     second.write_all(b"small").await.unwrap();
+    second.flush().await.unwrap();
     let mut got = vec![0u8; big.len()];
     first.read_exact(&mut got).await.unwrap();
     assert_eq!(got, big);
@@ -460,7 +468,7 @@ async fn grpc_survives_a_malformed_server_message() {
             ..GrpcOptions::default()
         },
         dial,
-        Default::default(),
+        concord_common::Tasks::current(Default::default(), Default::default()),
     );
     let mut conn = client.dial().await.unwrap();
     let mut buf = [0u8; 8];
@@ -527,12 +535,13 @@ async fn grpc_round_trips_large_single_messages_above_32kib_and_1mib() {
             ..GrpcOptions::default()
         },
         dial,
-        Default::default(),
+        concord_common::Tasks::current(Default::default(), Default::default()),
     );
     let mut conn = client.dial().await.unwrap();
     let medium = pattern(64 * 1024);
     let large = pattern(1 << 20);
     conn.write_all(&medium).await.unwrap();
+    conn.flush().await.unwrap();
     let mut got_medium = vec![0u8; medium.len()];
     conn.read_exact(&mut got_medium).await.unwrap();
     assert_eq!(got_medium, medium);
@@ -727,10 +736,13 @@ async fn xhttp_roundtrip(mode: &str) -> Arc<XhttpServer> {
         xhttp_opts(mode),
         xhttp_dial(server.clone()),
         None,
-        Default::default(),
+        concord_common::Tasks::current(Default::default(), Default::default()),
     )
     .unwrap();
-    let stack = TransportStack::new(vec![Layer::Xhttp(client)], Default::default());
+    let stack = TransportStack::new(
+        vec![Layer::Xhttp(client)],
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    );
     let conn = stack.apply_owned("cdn.example.com").await.unwrap();
     let payload = pattern(120_000);
     let (mut rd, mut wr) = tokio::io::split(conn);
@@ -764,8 +776,13 @@ async fn xhttp_packet_up_shutdown_flushes_without_waiting_for_interval() {
     let server = Arc::new(XhttpServer::default());
     let mut opts = xhttp_opts("packet-up");
     opts.sc_min_posts_interval_ms = "5000".into();
-    let client =
-        XhttpClient::new(opts, xhttp_dial(server.clone()), None, Default::default()).unwrap();
+    let client = XhttpClient::new(
+        opts,
+        xhttp_dial(server.clone()),
+        None,
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    )
+    .unwrap();
     let mut conn = client.dial().await.unwrap();
     conn.write_all(b"flush-now").await.unwrap();
     tokio::time::timeout(std::time::Duration::from_millis(500), conn.shutdown())
@@ -800,8 +817,13 @@ async fn xhttp_stream_one_uses_a_single_request() {
     let server = Arc::new(XhttpServer::default());
     let mut opts = xhttp_opts("stream-one");
     opts.path = "/xh/".into();
-    let client =
-        XhttpClient::new(opts, xhttp_dial(server.clone()), None, Default::default()).unwrap();
+    let client = XhttpClient::new(
+        opts,
+        xhttp_dial(server.clone()),
+        None,
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    )
+    .unwrap();
     let mut conn = client.dial().await.unwrap();
     conn.write_all(b"hello stream-one").await.unwrap();
     let mut got = [0u8; 16];
@@ -826,13 +848,21 @@ async fn xhttp_rejects_unknown_modes_and_bad_ranges() {
             xhttp_opts("mekya"),
             xhttp_dial(server.clone()),
             None,
-            Default::default()
+            concord_common::Tasks::current(Default::default(), Default::default())
         )
         .is_err()
     );
     let mut opts = xhttp_opts("packet-up");
     opts.sc_max_each_post_bytes = "0".into();
-    assert!(XhttpClient::new(opts, xhttp_dial(server), None, Default::default()).is_err());
+    assert!(
+        XhttpClient::new(
+            opts,
+            xhttp_dial(server),
+            None,
+            concord_common::Tasks::current(Default::default(), Default::default())
+        )
+        .is_err()
+    );
 }
 
 #[tokio::test]
@@ -840,7 +870,13 @@ async fn xhttp_server_errors_reach_the_reader() {
     let server = Arc::new(XhttpServer::default());
     let mut opts = xhttp_opts("packet-up");
     opts.path = "/other".into();
-    let client = XhttpClient::new(opts, xhttp_dial(server), None, Default::default()).unwrap();
+    let client = XhttpClient::new(
+        opts,
+        xhttp_dial(server),
+        None,
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    )
+    .unwrap();
     let mut conn = client.dial().await.unwrap();
     let mut buf = [0u8; 1];
     let err = conn.read(&mut buf).await.unwrap_err();

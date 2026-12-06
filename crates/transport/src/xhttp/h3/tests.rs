@@ -43,14 +43,18 @@ async fn xhttp_h3_fixed_body_cancellation_resets_a_blocked_send() {
             Ok((conn, Arc::new(client) as Arc<dyn Send + Sync>))
         })
     });
-    let transport = H3Transport::new(dial, Default::default());
+    let transport = H3Transport::new(
+        dial,
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    );
     let request = Built::test_new(
         "POST",
         "localhost",
         "/packet/0",
         crate::http1::HeaderMap::default(),
     );
-    let mut fixed = Box::pin(transport.fixed(&request, vec![0x42; 32 * 1024]));
+    let scope = crate::DialScope::default();
+    let mut fixed = Box::pin(transport.fixed(&request, vec![0x42; 32 * 1024], &scope));
     tokio::select! {
         result = &mut fixed => panic!("body unexpectedly completed: {result:?}"),
         _ = ready_rx => {},
