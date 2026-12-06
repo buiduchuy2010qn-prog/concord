@@ -201,7 +201,8 @@ impl Assembler {
         // `self.end - self.bytes_read` as an upper bound of buffered unique
         // bytes. This will cause a defragmentation if the amount of duplicate
         // bytes exceedes a proportion of the receive window size.
-        let buffered = self.buffered.min((self.end - self.bytes_read) as usize);
+        // Concord: casting the span before taking the minimum truncates it on 32-bit targets.
+        let buffered = (self.buffered as u64).min(self.end - self.bytes_read) as usize;
         let over_allocation = self.allocated - buffered;
         // Rationale: on the one hand, we want to defragment rarely, ideally never
         // in non-pathological scenarios. However, a pathological or malicious

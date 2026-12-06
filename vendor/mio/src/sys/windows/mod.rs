@@ -17,6 +17,12 @@ use overlapped::Overlapped;
 mod selector;
 pub use selector::Selector;
 
+// Concord: timer and named-pipe keys are odd; AFD uses one non-zero even key.
+// Null-overlapped events are classified before the completion key is inspected.
+pub(super) const TIMER_KEY: usize = 1;
+#[cfg(feature = "net")]
+pub(super) const CONNECT_EX_KEY: usize = 0;
+
 // Macros must be defined before the modules that use them
 cfg_net! {
     /// Helper macro to execute a system call that returns an `io::Result`.
@@ -34,6 +40,8 @@ cfg_net! {
     }
 
     mod net;
+    // Concord: overlapped `ConnectEx` over mio's IOCP; see `connect_ex`.
+    pub(crate) mod connect_ex;
 
     pub(crate) mod tcp;
     pub(crate) mod udp;

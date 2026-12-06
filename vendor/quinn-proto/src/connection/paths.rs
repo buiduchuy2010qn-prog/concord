@@ -12,6 +12,10 @@ use crate::{Duration, Instant, TIMER_GRANULARITY, TransportConfig, congestion, p
 #[cfg(feature = "qlog")]
 use qlog::events::quic::MetricsUpdated;
 
+// Concord: enter the phase after the sender has been out of work for one pacing quantum
+// plus timer granularity (sing-box quic-go sent_packet_handler.go:142,373).
+const APP_LIMITED_THRESHOLD: Duration = Duration::from_millis(1).saturating_add(TIMER_GRANULARITY);
+
 /// Description of a particular network path
 pub(super) struct PathData {
     pub(super) remote: SocketAddr,
@@ -40,6 +44,7 @@ pub(super) struct PathData {
     /// Used in persistent congestion determination.
     pub(super) first_packet_after_rtt_sample: Option<(SpaceId, u64)>,
     pub(super) in_flight: InFlight,
+    idle_since: Option<Instant>,
     /// Number of the first packet sent on this path
     ///
     /// Used to determine whether a packet was sent on an earlier path. Insufficient to determine if
@@ -67,6 +72,51 @@ impl PathData {
             .congestion_controller_factory
             .clone()
             .build(now, config.get_initial_mtu());
+        Self::with_congestion(
+            remote,
+            allow_mtud,
+            peer_max_udp_payload_size,
+            generation,
+            now,
+            config,
+            congestion,
+        )
+    }
+
+    // Concord: path migration uses build_migrated so switchable controllers can carry state
+    // while PathData::new and PathData::reset keep fresh-build semantics.
+    pub(super) fn migrated(
+        remote: SocketAddr,
+        allow_mtud: bool,
+        peer_max_udp_payload_size: Option<u16>,
+        generation: u64,
+        now: Instant,
+        config: &TransportConfig,
+    ) -> Self {
+        let congestion = config
+            .congestion_controller_factory
+            .clone()
+            .build_migrated(now, config.get_initial_mtu());
+        Self::with_congestion(
+            remote,
+            allow_mtud,
+            peer_max_udp_payload_size,
+            generation,
+            now,
+            config,
+            congestion,
+        )
+    }
+
+    fn with_congestion(
+        remote: SocketAddr,
+        allow_mtud: bool,
+        peer_max_udp_payload_size: Option<u16>,
+        generation: u64,
+        now: Instant,
+        config: &TransportConfig,
+        congestion: Box<dyn congestion::Controller>,
+    ) -> Self {
         Self {
             remote,
             rtt: RttEstimator::new(config.initial_rtt),
@@ -100,11 +150,18 @@ impl PathData {
                 ),
             first_packet_after_rtt_sample: None,
             in_flight: InFlight::new(),
+            idle_since: None,
             first_packet: None,
             #[cfg(feature = "qlog")]
             recovery_metrics: RecoveryMetrics::default(),
             generation,
         }
+    }
+
+    // Concord: clear path challenge token and pending flag together (RFC 9000 §8.2.3).
+    pub(super) fn cancel_challenge(&mut self) {
+        self.challenge = None;
+        self.challenge_pending = false;
     }
 
     pub(super) fn from_previous(
@@ -129,6 +186,7 @@ impl PathData {
             mtud: prev.mtud.clone(),
             first_packet_after_rtt_sample: prev.first_packet_after_rtt_sample,
             in_flight: InFlight::new(),
+            idle_since: None,
             first_packet: None,
             #[cfg(feature = "qlog")]
             recovery_metrics: prev.recovery_metrics.clone(),
@@ -140,6 +198,7 @@ impl PathData {
     ///
     /// This is useful when it is known the underlying path has changed.
     pub(super) fn reset(&mut self, now: Instant, config: &TransportConfig) {
+        self.idle_since = None;
         self.rtt = RttEstimator::new(config.initial_rtt);
         self.congestion = config
             .congestion_controller_factory
@@ -163,6 +222,16 @@ impl PathData {
     /// Returns the path's current MTU
     pub(super) fn current_mtu(&self) -> u16 {
         self.mtud.current_mtu()
+    }
+
+    // Concord: the path owns the time at which its sender became idle.
+    pub(super) fn observe_idle(&mut self, since: Option<Instant>) {
+        self.idle_since = since.map(|now| self.idle_since.unwrap_or(now));
+    }
+
+    pub(super) fn idle_long_enough(&self, now: Instant) -> bool {
+        self.idle_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= APP_LIMITED_THRESHOLD)
     }
 
     /// Account for transmission of `packet` with number `pn` in `space`
@@ -356,69 +425,100 @@ impl RttEstimator {
 
 #[derive(Default)]
 pub(crate) struct PathResponses {
-    pending: Vec<PathResponse>,
+    records: Vec<PathResponse>,
 }
 
 impl PathResponses {
     pub(crate) fn push(&mut self, packet: u64, token: u64, remote: SocketAddr) {
-        /// Arbitrary permissive limit to prevent abuse
-        const MAX_PATH_RESPONSES: usize = 16;
-        let response = PathResponse {
-            packet,
-            token,
-            remote,
-        };
-        let existing = self.pending.iter_mut().find(|x| x.remote == remote);
-        if let Some(existing) = existing {
+        let response = Some((packet, token));
+        if let Some(existing) = self.records.iter_mut().find(|x| x.remote == remote) {
             // Update a queued response
-            if existing.packet <= packet {
-                *existing = response;
+            if existing.response.is_none_or(|(queued, _)| queued <= packet) {
+                existing.response = response;
             }
             return;
         }
-        if self.pending.len() < MAX_PATH_RESPONSES {
-            self.pending.push(response);
-        } else {
+        let record = PathResponse {
+            remote,
+            response,
+            allowance: 0,
+        };
+        if !self.insert(record) {
             // We don't expect to ever hit this with well-behaved peers, so we don't bother dropping
             // older challenges.
             trace!("ignoring excessive PATH_CHALLENGE");
         }
     }
 
-    pub(crate) fn pop_off_path(&mut self, remote: SocketAddr) -> Option<(u64, SocketAddr)> {
-        let response = *self.pending.last()?;
-        if response.remote == remote {
-            // We don't bother searching further because we expect that the on-path response will
-            // get drained in the immediate future by a call to `pop_on_path`
-            return None;
+    // Concord: what an address sends pays for what is sent back to it before it is validated (RFC
+    // 9000 §8.2.2), whether or not its challenge has arrived yet.
+    pub(crate) fn on_datagram_received(&mut self, remote: SocketAddr, len: usize) {
+        let allowance = len.saturating_mul(3);
+        match self.records.iter_mut().find(|x| x.remote == remote) {
+            Some(x) => x.allowance = x.allowance.saturating_add(allowance),
+            None => {
+                self.insert(PathResponse {
+                    remote,
+                    response: None,
+                    allowance,
+                });
+            }
         }
-        self.pending.pop();
-        Some((response.token, response.remote))
+    }
+
+    fn insert(&mut self, record: PathResponse) -> bool {
+        /// Arbitrary permissive limit to prevent abuse
+        const MAX_PATH_RESPONSES: usize = 16;
+        if self.records.len() < MAX_PATH_RESPONSES {
+            self.records.push(record);
+        } else if let Some(idle) = self.records.iter_mut().find(|x| x.response.is_none()) {
+            *idle = record;
+        } else {
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn on_datagram_sent(&mut self, remote: SocketAddr, len: usize) {
+        if let Some(x) = self.records.iter_mut().find(|x| x.remote == remote) {
+            x.allowance = x.allowance.saturating_sub(len);
+        }
+    }
+
+    /// Returns the token, destination and allowance of a response for another path than `remote`
+    pub(crate) fn pop_off_path(&mut self, remote: SocketAddr) -> Option<(u64, SocketAddr, usize)> {
+        // Concord: search past on-path responses, which wait for as long as the current path is
+        // limited by anti-amplification.
+        self.records
+            .iter_mut()
+            .rev()
+            .filter(|x| x.remote != remote)
+            .find_map(|x| Some((x.response.take()?.1, x.remote, x.allowance)))
     }
 
     pub(crate) fn pop_on_path(&mut self, remote: SocketAddr) -> Option<u64> {
-        let response = *self.pending.last()?;
-        if response.remote != remote {
+        let index = self.records.iter().rposition(|x| x.response.is_some())?;
+        if self.records[index].remote != remote {
             // We don't bother searching further because we expect that the off-path response will
             // get drained in the immediate future by a call to `pop_off_path`
             return None;
         }
-        self.pending.pop();
-        Some(response.token)
+        self.records.remove(index).response.map(|(_, token)| token)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.pending.is_empty()
+        self.records.iter().all(|x| x.response.is_none())
     }
 }
 
 #[derive(Copy, Clone)]
 struct PathResponse {
-    /// The packet number the corresponding PATH_CHALLENGE was received in
-    packet: u64,
-    token: u64,
-    /// The address the corresponding PATH_CHALLENGE was received from
+    /// The address the datagrams and the PATH_CHALLENGE came from
     remote: SocketAddr,
+    /// The unanswered PATH_CHALLENGE: the packet number it was received in, and its token
+    response: Option<(u64, u64)>,
+    /// Concord: bytes that may still be sent to `remote` while it is not validated
+    allowance: usize,
 }
 
 /// Summary statistics of packets that have been sent on a particular path, but which have not yet

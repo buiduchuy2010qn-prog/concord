@@ -1,12 +1,12 @@
 use super::recv::RecvHeaderBlockError;
 use super::store::{self, Entry, Resolve, Store};
 use super::{Buffer, BufferStatus, Config, Counts, Prioritized, Recv, Send, Stream, StreamId};
-use crate::codec::{CodecWrite, SendError, UserError};
+use crate::codec::{CodecWrite, FrameSink, SendError, UserError};
 use crate::ext::Protocol;
 use crate::frame::{self, Frame, Reason};
 use crate::proto::{
-    self, peer, DirectWriter, DirectWriterState, Error, Initiator, Open, Peer, WindowSize,
-    WriteOwner, MAX_WINDOW_SIZE,
+    self, peer, DirectWriter, DirectWriterState, Error, Initiator, Open, Peer, Phase, WindowSize,
+    MAX_WINDOW_SIZE,
 };
 use crate::{client, server};
 
@@ -14,15 +14,8 @@ use bytes::{Buf, Bytes};
 use http::{HeaderMap, Request, Response};
 use std::task::{Context, Poll, Waker};
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::{fmt, io};
-
-// Concord: tracks an in-flight direct write across Poll::Pending on a split-I/O client.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DirectInFlight {
-    PendingFlush,
-    Data(usize),
-}
 
 #[derive(Debug)]
 pub(crate) struct Streams<B, P>
@@ -145,15 +138,14 @@ where
     }
 
     // Concord: constructor for opt-in split-I/O client connections.
-    pub fn new_with_direct_writer(config: Config, direct_writer: Arc<DirectWriter<B>>) -> Self {
-        let peer = P::r#dyn();
-
-        Streams {
-            inner: Inner::new(peer, config),
-            send_buffer: Arc::new(SendBuffer::new()),
-            direct_writer: Some(direct_writer),
-            _p: ::std::marker::PhantomData,
-        }
+    pub fn new_split(
+        config: Config,
+        sink: Box<dyn FrameSink<Prioritized<B>>>,
+    ) -> (Self, Arc<DirectWriter<B>>) {
+        let mut streams = Self::new(config);
+        let writer = Arc::new(DirectWriter::new(sink));
+        streams.direct_writer = Some(writer.clone());
+        (streams, writer)
     }
 
     pub fn set_target_connection_window_size(&mut self, size: WindowSize) -> Result<(), Reason> {
@@ -273,8 +265,8 @@ where
     // when streams have no pending WINDOW_UPDATE / HEADERS / RST_STREAM writes.
     pub(crate) fn register_conn_task_if_idle(&self, cx: &Context) -> bool {
         let mut me = self.inner.lock().unwrap();
-        let has_pending = me.actions.recv.has_pending_window_updates()
-            || me.actions.send.has_pending(&me.counts);
+        let has_pending =
+            me.actions.recv.has_pending_window_updates() || me.actions.send.has_pending(&me.counts);
         if !has_pending {
             me.actions.task = Some(cx.waker().clone());
         }
@@ -881,6 +873,12 @@ impl Inner {
         }
 
         Ok(())
+    }
+
+    /// Records a connection error and hands back the connection task to wake.
+    fn fail<B>(&mut self, send_buffer: &SendBuffer<B>, err: proto::Error) -> Option<Waker> {
+        self.handle_error(send_buffer, err);
+        self.actions.task.take()
     }
 
     fn handle_error<B>(&mut self, send_buffer: &SendBuffer<B>, err: proto::Error) -> StreamId {
@@ -1590,49 +1588,69 @@ impl<B> StreamRef<B> {
         self.direct_writer.is_some()
     }
 
-    /// Called when `SendStream` is dropped: removes any queued waiter and hands a writer
-    /// this stream owns to `Connection` as `Abandoned`, which finishes and reclaims the
-    /// frame in flight so wire framing stays intact for sibling streams.
+    /// Called when `SendStream` is dropped: removes queued/flush waiter entries (or drops the
+    /// sink if the writer mutex was poisoned) and wakes `SplitConnection` if residual bytes
+    /// remain in `sink` so wire framing stays intact for sibling streams.
     pub(crate) fn abandon_direct_write(&mut self) {
         let Some(writer) = &self.direct_writer else {
             return;
         };
-        let Some((wake, need_conn_task)) = writer
-            .lock_unless_poisoned()
-            .map(|mut state| state.on_stream_drop(self.opaque.key))
-        else {
-            return;
-        };
-        if let Some(w) = wake {
-            w.wake();
+        if writer.on_stream_drop(self.opaque.key) {
+            self.wake_connection_task();
         }
-        if need_conn_task {
-            let conn_task = self
-                .opaque
-                .inner
-                .lock()
-                .ok()
-                .and_then(|mut me| me.actions.task.take());
-            if let Some(w) = conn_task {
-                w.wake();
-            }
+    }
+
+    fn wake_connection_task(&self) {
+        let conn_task = self
+            .opaque
+            .inner
+            .lock()
+            .ok()
+            .and_then(|mut me| me.actions.task.take());
+        if let Some(w) = conn_task {
+            w.wake();
         }
     }
 }
 
 impl<B: Buf> StreamRef<B> {
-    fn record_direct_io_error(&self, io_err: io::Error) -> crate::Error {
+    fn record_direct_io_error_locked(&self, io_err: io::Error) -> (crate::Error, Option<Waker>) {
         let err = proto::Error::Io(io_err.kind(), Some(io_err.to_string()));
         let ret = crate::Error::from_io(io_err);
-        let wake = {
-            let mut me = self.opaque.inner.lock().unwrap();
-            me.handle_error(&self.send_buffer, err);
-            me.actions.task.take()
-        };
-        if let Some(w) = wake {
+        let wake = self
+            .opaque
+            .inner
+            .lock()
+            .unwrap()
+            .fail(&self.send_buffer, err);
+        (ret, wake)
+    }
+
+    fn fail_direct_writer(
+        state: std::sync::MutexGuard<'_, DirectWriterState<B>>,
+        err: crate::Error,
+        conn_task: Option<Waker>,
+    ) -> crate::Error {
+        DirectWriterState::drop_sink(state);
+        if let Some(w) = conn_task {
             w.wake();
         }
-        ret
+        err
+    }
+
+    fn park_write(&self, cx: &Context, mut state: std::sync::MutexGuard<'_, DirectWriterState<B>>) {
+        state.register_write_waiter(self.opaque.key, cx.waker());
+        DirectWriterState::unlock_pending(state);
+    }
+
+    fn park_flush(
+        &self,
+        cx: &Context,
+        mut state: std::sync::MutexGuard<'_, DirectWriterState<B>>,
+        target: u64,
+    ) {
+        state.register_flush_waiter(self.opaque.key, target, cx.waker());
+        DirectWriterState::unlock_pending(state);
     }
 
     fn current_stream_send_error(stream: &store::Ptr) -> crate::Error {
@@ -1655,65 +1673,118 @@ impl<B: Buf> StreamRef<B> {
         crate::Error::from_io(io::Error::from(io::ErrorKind::BrokenPipe))
     }
 
-    /// Flushes the frame this stream put in the sink; on `Ready` the writer is released.
-    fn finish_direct_flush(
+    /// Flushes any residual frame currently buffered in `sink`, reclaiming it and advancing
+    /// `flush_seq` on completion. On error, records the real I/O error before failing the writer.
+    fn poll_flush_sink_for_stream(
         &self,
         cx: &Context,
-        mut state: MutexGuard<'_, DirectWriterState<B>>,
-        in_flight: &mut Option<DirectInFlight>,
-        pending: DirectInFlight,
+        state: &mut DirectWriterState<B>,
+    ) -> Poll<Result<(), (crate::Error, Option<Waker>)>> {
+        let mut flush_cx = Context::from_waker(cx.waker());
+        match state.poll_flush_sink(&mut flush_cx, |sink| {
+            let mut me = self.opaque.inner.lock().unwrap();
+            me.reclaim_written_frame(&self.send_buffer, sink);
+        }) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Ready(Err(io_err)) => {
+                Poll::Ready(Err(self.record_direct_io_error_locked(io_err)))
+            }
+        }
+    }
+
+    /// Acquires `writer` with an empty, ready `sink` for a new direct frame, draining any
+    /// residual in-flight frame first and yielding to `SplitConnection` if it is waiting.
+    fn prepare_direct_writer<'a>(
+        &self,
+        cx: &Context,
+        writer: &'a DirectWriter<B>,
+    ) -> Poll<Result<std::sync::MutexGuard<'a, DirectWriterState<B>>, crate::Error>> {
+        let mut state = writer.lock();
+        if state.phase() != Some(Phase::Open) {
+            drop(state);
+            return Poll::Ready(Err(self.lost_writer_error()));
+        }
+        if state.needs_flush() {
+            // Concord: if `SplitConnection` is already watching `IoFanout` for this pending
+            // flush, park as a single-wakeup write waiter instead of hammering `sink.flush`.
+            if state.conn_is_watching_io() {
+                self.park_write(cx, state);
+                return Poll::Pending;
+            }
+            match self.poll_flush_sink_for_stream(cx, &mut state) {
+                Poll::Pending => {
+                    self.park_write(cx, state);
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err((ret, conn_task))) => {
+                    return Poll::Ready(Err(Self::fail_direct_writer(state, ret, conn_task)));
+                }
+                Poll::Ready(Ok(())) => {}
+            }
+        }
+        if state.conn_is_waiting() {
+            state.register_write_waiter(self.opaque.key, cx.waker());
+            DirectWriterState::release(state);
+            return Poll::Pending;
+        }
+        Poll::Ready(Ok(state))
+    }
+
+    /// Drives any in-flight direct write up to `*flush_target` to completion on the outbound
+    /// `AsyncWrite`, letting either this stream or `SplitConnection` finish the sink flush.
+    pub(crate) fn poll_flush_direct(
+        &mut self,
+        cx: &Context,
+        flush_target: &mut u64,
     ) -> Poll<Result<(), crate::Error>> {
-        match state.sink.flush(&mut Context::from_waker(cx.waker())) {
+        let target = *flush_target;
+        if target == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let writer = self.direct_writer.as_ref();
+        // Only a direct write sets a target.
+        let writer = writer.expect("a flush target implies a split writer");
+        let mut state = writer.lock();
+        if state.flush_seq >= target || (!state.streams_shut_out() && !state.needs_flush()) {
+            *flush_target = 0;
+            DirectWriterState::release(state);
+            return Poll::Ready(Ok(()));
+        }
+        if state.streams_shut_out() {
+            drop(state);
+            return Poll::Ready(Err(self.lost_writer_error()));
+        }
+        if state.conn_is_watching_io() {
+            self.park_flush(cx, state, target);
+            return Poll::Pending;
+        }
+        match self.poll_flush_sink_for_stream(cx, &mut state) {
             Poll::Pending => {
-                *in_flight = Some(pending);
+                self.park_flush(cx, state, target);
                 Poll::Pending
             }
-            Poll::Ready(Err(io_err)) => {
-                DirectWriterState::fail(state);
-                *in_flight = None;
-                Poll::Ready(Err(self.record_direct_io_error(io_err)))
+            Poll::Ready(Err((ret, conn_task))) => {
+                Poll::Ready(Err(Self::fail_direct_writer(state, ret, conn_task)))
             }
             Poll::Ready(Ok(())) => {
-                state.reclaim_flushed(|sink| {
-                    let mut me = self.opaque.inner.lock().unwrap();
-                    me.reclaim_written_frame(&self.send_buffer, sink);
-                });
+                debug_assert!(state.flush_seq >= target || !state.needs_flush());
                 DirectWriterState::release(state);
-                *in_flight = None;
+                *flush_target = 0;
                 Poll::Ready(Ok(()))
             }
         }
     }
 
-    /// Drives an already-started direct frame (DATA or pending HEADERS/control flush)
-    /// to completion on the outbound `AsyncWrite`.
-    pub(crate) fn poll_flush_direct(
-        &mut self,
-        cx: &Context,
-        in_flight: &mut Option<DirectInFlight>,
-    ) -> Poll<Result<(), crate::Error>> {
-        let Some(pending) = *in_flight else {
-            return Poll::Ready(Ok(()));
-        };
-        let Some(writer) = &self.direct_writer else {
-            *in_flight = None;
-            return Poll::Ready(Ok(()));
-        };
-        let state = writer.lock();
-        if state.owner != Some(WriteOwner::Stream(self.opaque.key)) {
-            drop(state);
-            *in_flight = None;
-            return Poll::Ready(Err(self.lost_writer_error()));
-        }
-        self.finish_direct_flush(cx, state, in_flight, pending)
-    }
-
     /// Writes at most one HTTP/2 DATA frame (`min(len, peer_max_frame_size, peer_window)`)
-    /// directly onto the outbound `AsyncWrite` and flushes it before returning `Ready`.
+    /// directly onto the outbound `AsyncWrite`. Any residual frame in `sink` is flushed before
+    /// `make_buf` is invoked (so `Pending` consumes zero caller bytes); once the new frame is
+    /// accepted into `sink`, an inline flush is attempted and `Ready(take)` is returned
+    /// immediately (waking `SplitConnection` to finish any partial flush on `WouldBlock`).
     pub(crate) fn poll_write_direct<F>(
         &mut self,
         cx: &Context,
-        in_flight: &mut Option<DirectInFlight>,
+        flush_target: &mut u64,
         len: usize,
         end_of_stream: bool,
         make_buf: F,
@@ -1721,6 +1792,9 @@ impl<B: Buf> StreamRef<B> {
     where
         F: FnOnce(usize) -> B,
     {
+        if len == 0 && !end_of_stream {
+            return Poll::Ready(Ok(0));
+        }
         let writer = self
             .direct_writer
             .clone()
@@ -1729,30 +1803,28 @@ impl<B: Buf> StreamRef<B> {
         let mut make_buf = Some(make_buf);
 
         loop {
-            if let Some(pending) = *in_flight {
-                ready!(self.poll_flush_direct(cx, in_flight))?;
-                match pending {
-                    DirectInFlight::Data(written) => return Poll::Ready(Ok(written)),
-                    DirectInFlight::PendingFlush => continue,
+            let mut state = ready!(self.prepare_direct_writer(cx, &writer))?;
+            let action = {
+                let sink = state.sink_mut().expect("checked in prepare");
+                let action = self.next_direct_action(cx, sink, len, end_of_stream);
+                if let DirectAction::WriteData {
+                    stream_id,
+                    take,
+                    eos,
+                } = action
+                {
+                    let payload = make_buf.take().expect("make_buf called once")(take);
+                    debug_assert_eq!(payload.remaining(), take);
+                    let mut frame =
+                        frame::Data::new(stream_id, Prioritized::direct(payload, eos, key));
+                    frame.set_end_stream(eos);
+                    sink.buffer(Frame::Data(frame))
+                        .expect("direct DATA frame within max_frame_size");
                 }
-            }
+                action
+            };
 
-            if len == 0 && !end_of_stream {
-                return Poll::Ready(Ok(0));
-            }
-
-            let mut state = writer.lock();
-            if state.broken {
-                drop(state);
-                return Poll::Ready(Err(self.lost_writer_error()));
-            }
-            if !state.can_stream_acquire(key) {
-                state.enqueue_waiter(key, cx.waker());
-                return Poll::Pending;
-            }
-            state.owner = Some(WriteOwner::Stream(key));
-
-            match self.next_direct_action(cx, &mut state, len, end_of_stream) {
+            match action {
                 DirectAction::Error(err) => {
                     DirectWriterState::release(state);
                     return Poll::Ready(Err(err));
@@ -1762,27 +1834,44 @@ impl<B: Buf> StreamRef<B> {
                     return Poll::Pending;
                 }
                 DirectAction::FlushPending => {
-                    state.is_direct_data_frame = false;
-                    let pending = DirectInFlight::PendingFlush;
-                    ready!(self.finish_direct_flush(cx, state, in_flight, pending))?;
+                    match self.poll_flush_sink_for_stream(cx, &mut state) {
+                        Poll::Pending => {
+                            self.park_write(cx, state);
+                            self.wake_connection_task();
+                            return Poll::Pending;
+                        }
+                        Poll::Ready(Err((ret, conn_task))) => {
+                            return Poll::Ready(Err(Self::fail_direct_writer(
+                                state, ret, conn_task,
+                            )));
+                        }
+                        Poll::Ready(Ok(())) => DirectWriterState::release(state),
+                    }
                 }
-                DirectAction::WriteData {
-                    stream_id,
-                    take,
-                    eos,
-                } => {
-                    let payload = make_buf.take().expect("make_buf called once")(take);
-                    debug_assert_eq!(payload.remaining(), take);
-                    let mut frame = frame::Data::new(stream_id, Prioritized::direct(payload, eos, key));
-                    frame.set_end_stream(eos);
-                    state.is_direct_data_frame = true;
-                    state
-                        .sink
-                        .buffer(Frame::Data(frame))
-                        .expect("direct DATA frame within max_frame_size");
-                    let pending = DirectInFlight::Data(take);
-                    ready!(self.finish_direct_flush(cx, state, in_flight, pending))?;
-                    return Poll::Ready(Ok(take));
+                DirectAction::WriteData { take, .. } => {
+                    let my_seq = state.flush_seq.wrapping_add(1);
+                    *flush_target = my_seq;
+                    match self.poll_flush_sink_for_stream(cx, &mut state) {
+                        Poll::Pending => {
+                            DirectWriterState::unlock_pending(state);
+                            // Concord: bytes are accepted into `sink`; wake `SplitConnection` so
+                            // the residual frame finishes flushing even if the caller never polls
+                            // this stream again.
+                            self.wake_connection_task();
+                            return Poll::Ready(Ok(take));
+                        }
+                        Poll::Ready(Err((ret, conn_task))) => {
+                            // The frame is accepted, so this call reports it; the target stays
+                            // unmet and the recorded error reaches the next flush or write.
+                            Self::fail_direct_writer(state, ret, conn_task);
+                            return Poll::Ready(Ok(take));
+                        }
+                        Poll::Ready(Ok(())) => {
+                            *flush_target = 0;
+                            DirectWriterState::release(state);
+                            return Poll::Ready(Ok(take));
+                        }
+                    }
                 }
             }
         }
@@ -1794,12 +1883,12 @@ impl<B: Buf> StreamRef<B> {
     fn next_direct_action(
         &self,
         cx: &Context,
-        state: &mut DirectWriterState<B>,
+        sink: &mut dyn crate::codec::FrameSink<Prioritized<B>>,
         len: usize,
         end_of_stream: bool,
     ) -> DirectAction {
         let key = self.opaque.key;
-        let max_frame = state.sink.max_send_frame_size();
+        let max_frame = sink.max_send_frame_size();
         let mut me = self.opaque.inner.lock().unwrap();
         let me = &mut *me;
         // A received GOAWAY sets the connection error yet leaves streams up to its last
@@ -1810,8 +1899,8 @@ impl<B: Buf> StreamRef<B> {
         }
         if stream.is_pending_open || !stream.pending_send.is_empty() {
             drop(stream);
-            return match me.buffer_pending(&self.send_buffer, &mut *state.sink) {
-                Ok(_) if state.sink.is_write_empty() => {
+            return match me.buffer_pending(&self.send_buffer, sink) {
+                Ok(_) if sink.is_write_empty() => {
                     // Stream is blocked on peer max_concurrent_streams.
                     me.store.resolve(key).wait_send(cx);
                     DirectAction::Pending

@@ -602,6 +602,11 @@ impl Endpoint {
             });
         }
 
+        // Concord: decryption shortens the payload, so measure the datagram first (RFC 9000 §8.1).
+        let datagram_len = incoming.packet.header_data.len()
+            + incoming.packet.payload.len()
+            + incoming.rest.as_ref().map_or(0, |x| x.len());
+
         if incoming
             .crypto
             .packet
@@ -668,7 +673,7 @@ impl Endpoint {
 
         match conn.handle_first_packet(
             incoming.received_at,
-            incoming.addresses.remote,
+            datagram_len,
             incoming.ecn,
             packet_number,
             incoming.packet,
@@ -1224,6 +1229,11 @@ impl Incoming {
     /// The original destination connection ID sent by the client
     pub fn orig_dst_cid(&self) -> &ConnectionId {
         &self.token.orig_dst_cid
+    }
+
+    /// Concord: the source connection ID sent in the client's Initial packet.
+    pub fn initial_src_cid(&self) -> &ConnectionId {
+        &self.packet.header.src_cid
     }
 }
 

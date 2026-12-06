@@ -4386,3 +4386,62 @@ fn preferred_address() {
     let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server_config);
     pair.connect();
 }
+
+// Concord: anti-amplification credit of whole datagrams (RFC 9000 §8.1).
+
+/// A long-header packet for `cid` that the receiver has no keys for.
+fn discarded_packet(cid: &[u8], len: usize) -> Vec<u8> {
+    let mut packet = vec![0xd0];
+    packet.extend_from_slice(&1u32.to_be_bytes());
+    packet.push(cid.len() as u8);
+    packet.extend_from_slice(cid);
+    packet.push(0);
+    packet.extend_from_slice(&(0x4000 | len as u16).to_be_bytes());
+    packet.resize(packet.len() + len, 0);
+    packet
+}
+
+#[test]
+fn anti_amplification_credits_the_whole_first_datagram() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.begin_connect(client_config());
+    pair.drive_client();
+    let datagram = &mut pair.server.inbound[0].2;
+    let dcid = datagram[6..6 + datagram[5] as usize].to_vec();
+    datagram.extend_from_slice(&discarded_packet(&dcid, 300));
+    let len = datagram.len() as u64;
+    pair.server.inbound.truncate(1);
+    pair.drive_server();
+    let server_ch = pair.server.assert_accept();
+    assert_eq!(pair.server_conn_mut(server_ch).total_recvd(), len);
+}
+
+#[test]
+fn anti_amplification_credits_a_migrating_datagram_whole_on_the_new_path() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+
+    pair.client.addr = SocketAddr::new(
+        Ipv4Addr::new(127, 0, 0, 1).into(),
+        CLIENT_PORTS.lock().unwrap().next().unwrap(),
+    );
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive_client();
+    assert_eq!(pair.server.inbound.len(), 1);
+    let ping = pair.server.inbound[0].2.clone();
+    let cid_len = RandomConnectionIdGenerator::default().cid_len();
+    let mut datagram = discarded_packet(&ping[1..1 + cid_len], 100);
+    datagram.extend_from_slice(&ping);
+    let len = datagram.len() as u64;
+    pair.server.inbound[0].2 = datagram.as_slice().into();
+    pair.drive_server();
+
+    assert_eq!(
+        pair.server_conn_mut(server_ch).remote_address(),
+        pair.client.addr
+    );
+    assert_eq!(pair.server_conn_mut(server_ch).total_recvd(), len);
+}

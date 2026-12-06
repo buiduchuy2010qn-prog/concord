@@ -5,13 +5,17 @@ use std::sync::Arc;
 use rand::{RngExt, SeedableRng};
 use rand_pcg::Pcg32;
 
+use crate::Instant;
 use crate::congestion::ControllerMetrics;
 use crate::congestion::bbr::bw_estimation::BandwidthEstimation;
 use crate::congestion::bbr::min_max::MinMax;
 use crate::connection::RttEstimator;
-use crate::{Duration, Instant};
 
-use super::{BASE_DATAGRAM_SIZE, Controller, ControllerFactory};
+use super::{
+    AckedSendTime, AppLimitedUpdate, BASE_DATAGRAM_SIZE, Controller, ControllerFactory, SendState,
+};
+pub use rtt::{BbrRtt, ProbeRttModel, Quiescence};
+mod rtt;
 
 mod bw_estimation;
 mod min_max;
@@ -43,10 +47,7 @@ pub struct Bbr {
     init_cwnd: u64,
     min_cwnd: u64,
     prev_in_flight_count: u64,
-    exit_probe_rtt_at: Option<Instant>,
-    probe_rtt_last_started_at: Option<Instant>,
-    min_rtt: Duration,
-    exiting_quiescence: bool,
+    rtt: BbrRtt,
     pacing_rate: u64,
     max_acked_packet_number: u64,
     max_sent_packet_number: u64,
@@ -64,6 +65,7 @@ impl Bbr {
     /// Construct a state using the given `config` and current time `now`
     pub fn new(config: Arc<BbrConfig>, current_mtu: u16) -> Self {
         let initial_window = config.initial_window;
+        let rtt = BbrRtt::new(config.quiescence);
         Self {
             config,
             current_mtu: current_mtu as u64,
@@ -84,10 +86,7 @@ impl Bbr {
             init_cwnd: initial_window,
             min_cwnd: calculate_min_window(current_mtu as u64),
             prev_in_flight_count: 0,
-            exit_probe_rtt_at: None,
-            probe_rtt_last_started_at: None,
-            min_rtt: Default::default(),
-            exiting_quiescence: false,
+            rtt,
             pacing_rate: 0,
             max_acked_packet_number: 0,
             max_sent_packet_number: 0,
@@ -160,7 +159,7 @@ impl Bbr {
         // In most cases, the cycle is advanced after an RTT passes.
         let mut should_advance_gain_cycling = self
             .last_cycle_start
-            .map(|last_cycle_start| now.duration_since(last_cycle_start) > self.min_rtt)
+            .map(|last_cycle_start| now.duration_since(last_cycle_start) > self.rtt.duration())
             .unwrap_or(false);
         // If the pacing gain is above 1.0, the connection is trying to probe the
         // bandwidth by increasing the number of bytes in flight to at least
@@ -210,60 +209,9 @@ impl Bbr {
         }
     }
 
-    fn is_min_rtt_expired(&self, now: Instant, app_limited: bool) -> bool {
-        !app_limited
-            && self
-                .probe_rtt_last_started_at
-                .map(|last| now.saturating_duration_since(last) > Duration::from_secs(10))
-                .unwrap_or(true)
-    }
-
-    fn maybe_enter_or_exit_probe_rtt(
-        &mut self,
-        now: Instant,
-        is_round_start: bool,
-        bytes_in_flight: u64,
-        app_limited: bool,
-    ) {
-        let min_rtt_expired = self.is_min_rtt_expired(now, app_limited);
-        if min_rtt_expired && !self.exiting_quiescence && self.mode != Mode::ProbeRtt {
-            self.mode = Mode::ProbeRtt;
-            self.pacing_gain = 1.0;
-            // Do not decide on the time to exit ProbeRtt until the
-            // |bytes_in_flight| is at the target small value.
-            self.exit_probe_rtt_at = None;
-            self.probe_rtt_last_started_at = Some(now);
-        }
-
-        if self.mode == Mode::ProbeRtt {
-            match self.exit_probe_rtt_at {
-                None => {
-                    // If the window has reached the appropriate size, schedule exiting
-                    // ProbeRtt.  The CWND during ProbeRtt is
-                    // kMinimumCongestionWindow, but we allow an extra packet since QUIC
-                    // checks CWND before sending a packet.
-                    if bytes_in_flight < self.get_probe_rtt_cwnd() + self.current_mtu {
-                        const K_PROBE_RTT_TIME: Duration = Duration::from_millis(200);
-                        self.exit_probe_rtt_at = Some(now + K_PROBE_RTT_TIME);
-                    }
-                }
-                Some(exit_time) if is_round_start && now >= exit_time => {
-                    if !self.is_at_full_bandwidth {
-                        self.enter_startup_mode();
-                    } else {
-                        self.enter_probe_bandwidth_mode(now);
-                    }
-                }
-                Some(_) => {}
-            }
-        }
-
-        self.exiting_quiescence = false;
-    }
-
     fn get_target_cwnd(&self, gain: f32) -> u64 {
         let bw = self.max_bandwidth.get_estimate();
-        let bdp = self.min_rtt.as_micros() as u64 * bw;
+        let bdp = self.rtt.duration().as_micros() as u64 * bw;
         let bdpf = bdp as f64;
         let cwnd = ((gain as f64 * bdpf) / 1_000_000f64) as u64;
         // BDP estimate will be zero if no bandwidth samples are available yet.
@@ -294,9 +242,9 @@ impl Bbr {
 
         // Pace at the rate of initial_window / RTT as soon as RTT measurements are
         // available.
-        if self.pacing_rate == 0 && self.min_rtt.as_nanos() != 0 {
-            self.pacing_rate =
-                BandwidthEstimation::bw_from_delta(self.init_cwnd, self.min_rtt).unwrap();
+        let min_rtt = self.rtt.duration();
+        if self.pacing_rate == 0 && min_rtt.as_nanos() != 0 {
+            self.pacing_rate = BandwidthEstimation::bw_from_delta(self.init_cwnd, min_rtt).unwrap();
             return;
         }
 
@@ -391,26 +339,64 @@ impl Bbr {
     }
 }
 
+impl ProbeRttModel for Bbr {
+    fn bbr_rtt(&mut self) -> &mut BbrRtt {
+        &mut self.rtt
+    }
+
+    fn in_probe_rtt(&self) -> bool {
+        self.mode == Mode::ProbeRtt
+    }
+
+    fn probe_rtt_exit_threshold(&self) -> u64 {
+        // Allow one packet because QUIC checks the window before sending it.
+        self.get_probe_rtt_cwnd() + self.current_mtu
+    }
+
+    fn enter_probe_rtt(&mut self) {
+        self.mode = Mode::ProbeRtt;
+        self.pacing_gain = 1.0;
+    }
+
+    fn exit_probe_rtt(&mut self, now: Instant) {
+        if self.is_at_full_bandwidth {
+            self.enter_probe_bandwidth_mode(now);
+        } else {
+            self.enter_startup_mode();
+        }
+    }
+}
+
 impl Controller for Bbr {
-    fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
-        self.max_sent_packet_number = last_packet_number;
-        self.max_bandwidth.on_sent(now, bytes);
+    fn on_transmit(&mut self, now: Instant, state: SendState) {
+        self.rtt.on_transmit(state, |bytes, last_packet_number| {
+            self.max_sent_packet_number = last_packet_number;
+            self.max_bandwidth.on_sent(now, bytes);
+        });
+    }
+
+    fn is_app_limited(&self) -> bool {
+        self.rtt.is_app_limited()
+    }
+
+    fn update_app_limited(&mut self, update: AppLimitedUpdate) -> bool {
+        self.rtt.update_app_limited(update)
     }
 
     fn on_ack(
         &mut self,
         now: Instant,
-        sent: Instant,
+        sent: AckedSendTime,
         bytes: u64,
         app_limited: bool,
-        rtt: &RttEstimator,
+        _rtt: &RttEstimator,
     ) {
+        let Some(sent) = self.rtt.on_ack(now, sent) else {
+            return;
+        };
         self.max_bandwidth
             .on_ack(now, sent, bytes, self.round_count, app_limited);
         self.acked_bytes += bytes;
-        if self.is_min_rtt_expired(now, app_limited) || self.min_rtt > rtt.min() {
-            self.min_rtt = rtt.min();
-        }
     }
 
     fn on_end_acks(
@@ -419,6 +405,7 @@ impl Controller for Bbr {
         in_flight: u64,
         app_limited: bool,
         largest_packet_num_acked: Option<u64>,
+        next_packet_numbers: [u64; 3],
     ) {
         let bytes_acked = self.max_bandwidth.bytes_acked_this_window();
         let excess_acked = self.ack_aggregation.update_ack_aggregation_bytes(
@@ -444,6 +431,9 @@ impl Controller for Bbr {
 
         self.update_recovery_state(is_round_start);
 
+        // Concord: settle batch min_rtt before gain cycling and ProbeRTT mode transitions.
+        let probe_rtt_due = self.rtt.finish_ack_batch(now);
+
         if self.mode == Mode::ProbeBw {
             self.update_gain_cycle_phase(now, in_flight);
         }
@@ -454,7 +444,13 @@ impl Controller for Bbr {
 
         self.maybe_exit_startup_or_drain(now, in_flight);
 
-        self.maybe_enter_or_exit_probe_rtt(now, is_round_start, in_flight, app_limited);
+        self.settle_probe_rtt(
+            now,
+            is_round_start,
+            in_flight,
+            probe_rtt_due,
+            next_packet_numbers,
+        );
 
         // After the model is updated, recalculate the pacing rate and congestion window.
         self.calculate_pacing_rate();
@@ -492,13 +488,12 @@ impl Controller for Bbr {
     }
 
     fn metrics(&self) -> ControllerMetrics {
-        ControllerMetrics {
-            congestion_window: self.window(),
-            ssthresh: None,
-            pacing_rate: Some(self.pacing_rate * 8),
-            // Concord: the existing diagnostic rate does not opt BBR in to explicit pacing.
-            ..ControllerMetrics::default()
-        }
+        // Concord: the existing diagnostic rate does not opt BBR in to explicit pacing; use
+        // field assignment over Default so non_exhaustive ControllerMetrics compiles in workspace tests.
+        let mut metrics = ControllerMetrics::default();
+        metrics.congestion_window = self.window();
+        metrics.pacing_rate = Some(self.pacing_rate * 8);
+        metrics
     }
 
     fn clone_box(&self) -> Box<dyn Controller> {
@@ -518,9 +513,16 @@ impl Controller for Bbr {
 #[derive(Debug, Clone)]
 pub struct BbrConfig {
     initial_window: u64,
+    quiescence: Quiescence,
 }
 
 impl BbrConfig {
+    /// Concord: select the protocol's send-side quiescence rule.
+    pub fn quiescence(&mut self, rule: Quiescence) -> &mut Self {
+        self.quiescence = rule;
+        self
+    }
+
     /// Default limit on the amount of outstanding data in bytes.
     ///
     /// Recommended value: `min(10 * max_datagram_size, max(2 * max_datagram_size, 14720))`
@@ -534,6 +536,7 @@ impl Default for BbrConfig {
     fn default() -> Self {
         Self {
             initial_window: K_MAX_INITIAL_CONGESTION_WINDOW * BASE_DATAGRAM_SIZE,
+            quiescence: Quiescence::default(),
         }
     }
 }
@@ -651,3 +654,227 @@ const K_MAX_INITIAL_CONGESTION_WINDOW: u64 = 200;
 
 const PROBE_RTT_BASED_ON_BDP: bool = true;
 const DRAIN_TO_TARGET: bool = true;
+
+// Concord: direct mode/min_rtt/quiescence unit tests for stock BBR via real Controller callbacks.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Duration;
+    #[allow(
+        unused_imports,
+        reason = "brings TestRttEstimator into scope when compiled from workspace test harness"
+    )]
+    use crate::connection::*;
+    use AckedSendTime::{Acked, Inferred};
+
+    const PACKET: u64 = 1200;
+    const EMPTY_AFTER_SEND: SendState = SendState {
+        app_limited_with_empty_flight: false,
+        empty_flight_after_send: true,
+        accounted: None,
+    };
+
+    fn stock_bbr() -> Bbr {
+        let mut cfg = BbrConfig::default();
+        cfg.initial_window(32 * PACKET);
+        Bbr::new(Arc::new(cfg), 1252)
+    }
+
+    fn sent_packet(number: u64, facts: SendState) -> SendState {
+        SendState {
+            accounted: Some((PACKET, number)),
+            ..facts
+        }
+    }
+
+    fn exiting_quiescence(rtt: &BbrRtt) -> bool {
+        format!("{rtt:?}").contains("exiting_quiescence: true")
+    }
+
+    #[test]
+    fn application_limited_phase_checks_the_acknowledged_packet_space() {
+        let mut rtt = BbrRtt::new(Quiescence::AppLimited);
+        assert!(rtt.update_app_limited(AppLimitedUpdate::Mark([0, 20, 5])));
+        rtt.update_app_limited(AppLimitedUpdate::Acked(
+            super::super::SpaceId::Handshake,
+            19,
+        ));
+        rtt.update_app_limited(AppLimitedUpdate::Acked(super::super::SpaceId::Data, 4));
+        assert!(rtt.is_app_limited());
+        rtt.update_app_limited(AppLimitedUpdate::Acked(super::super::SpaceId::Data, 5));
+        assert!(!rtt.is_app_limited());
+    }
+
+    #[test]
+    fn first_positive_sample_after_consumed_quiescence_stays_in_startup() {
+        let rtt = RttEstimator::new(Duration::from_millis(333));
+        let t0 = Instant::now();
+        let mut bbr = stock_bbr();
+
+        bbr.on_transmit(t0, sent_packet(1, EMPTY_AFTER_SEND));
+        bbr.on_transmit(
+            t0 + Duration::from_millis(1),
+            sent_packet(2, EMPTY_AFTER_SEND),
+        );
+        assert!(exiting_quiescence(&bbr.rtt));
+
+        // Consume exiting_quiescence with a zero-delta ACK batch while keeping in_flight > 0,
+        // isolating the initial min_rtt == None check from send-side quiescence suppression.
+        bbr.on_ack(t0, Acked(t0), PACKET, false, &rtt);
+        bbr.on_end_acks(t0, PACKET, false, Some(1), [0; 3]);
+        assert_eq!(bbr.mode, Mode::Startup);
+        assert_eq!(bbr.rtt.duration(), Duration::ZERO);
+        assert!(!exiting_quiescence(&bbr.rtt));
+
+        // First positive RTT sample must initialize min_rtt and stay in Mode::Startup.
+        let t_init = t0 + Duration::from_millis(40);
+        bbr.on_ack(
+            t_init,
+            Acked(t0 + Duration::from_millis(1)),
+            PACKET,
+            false,
+            &rtt,
+        );
+        bbr.on_end_acks(t_init, PACKET, false, Some(2), [0; 3]);
+        assert_eq!(bbr.mode, Mode::Startup);
+        assert_eq!(bbr.rtt.duration(), Duration::from_millis(39));
+    }
+
+    #[test]
+    fn continuous_non_idle_app_limited_transfer_enters_and_exits_probe_rtt() {
+        let rtt = RttEstimator::new(Duration::from_millis(333));
+        let t0 = Instant::now();
+        let mut bbr = stock_bbr();
+
+        bbr.on_transmit(t0, sent_packet(1, EMPTY_AFTER_SEND));
+        bbr.on_transmit(
+            t0 + Duration::from_millis(1),
+            sent_packet(2, EMPTY_AFTER_SEND),
+        );
+        let t_init = t0 + Duration::from_millis(40);
+        bbr.on_ack(t_init, Acked(t0), PACKET, false, &rtt);
+        bbr.on_end_acks(t_init, PACKET, false, Some(1), [0; 3]);
+        assert_eq!(bbr.mode, Mode::Startup);
+        assert!(!exiting_quiescence(&bbr.rtt));
+
+        // Continuous in_flight > 0 past 10 s with app_limited=true must enter Mode::ProbeRtt.
+        let busy = SendState::default();
+        let t_send_exp = t_init + Duration::from_secs(11);
+        bbr.on_transmit(t_send_exp, sent_packet(3, busy));
+        assert!(!exiting_quiescence(&bbr.rtt));
+        let t_exp = t_send_exp + Duration::from_millis(60);
+        bbr.on_ack(t_exp, Acked(t_send_exp), PACKET, true, &rtt);
+        bbr.on_end_acks(t_exp, PACKET, true, Some(3), [0; 3]);
+        assert_eq!(bbr.mode, Mode::ProbeRtt);
+        assert_eq!(bbr.rtt.duration(), Duration::from_millis(60));
+
+        // Past 200 ms + round_start with a larger RTT sample (70 ms > 60 ms) exits ProbeRtt
+        // and refreshes min_rtt timestamp to t_exit.
+        let t_send_exit = t_exp + Duration::from_millis(210);
+        bbr.on_transmit(t_send_exit, sent_packet(4, busy));
+        let t_exit = t_send_exit + Duration::from_millis(70);
+        bbr.on_ack(t_exit, Acked(t_send_exit), PACKET, false, &rtt);
+        bbr.on_end_acks(t_exit, PACKET, false, Some(4), [0; 3]);
+        assert_eq!(bbr.mode, Mode::Startup);
+        assert_eq!(bbr.rtt.duration(), Duration::from_millis(60));
+    }
+
+    #[test]
+    fn zero_in_flight_uses_the_transmit_even_when_last_ack_left_bytes_in_flight() {
+        let now = Instant::now();
+        let rtt = RttEstimator::new(Duration::from_millis(333));
+        let mut bbr = stock_bbr();
+
+        bbr.on_transmit(now, sent_packet(1, EMPTY_AFTER_SEND));
+        bbr.on_ack(now, Acked(now), PACKET, false, &rtt);
+        bbr.on_end_acks(now, PACKET, false, Some(1), [0; 3]);
+
+        // The remaining handshake packet was discarded without another ACK.
+        bbr.on_transmit(now, sent_packet(2, EMPTY_AFTER_SEND));
+        assert!(exiting_quiescence(&bbr.rtt));
+    }
+
+    #[test]
+    fn hysteria2_requires_application_limited_state_at_zero_in_flight() {
+        let mut config = BbrConfig::default();
+        config.quiescence(Quiescence::AppLimited);
+        let mut bbr = Bbr::new(Arc::new(config), 1252);
+        let now = Instant::now();
+
+        bbr.on_transmit(now, sent_packet(0, EMPTY_AFTER_SEND));
+        assert!(!exiting_quiescence(&bbr.rtt));
+        bbr.on_transmit(now, sent_packet(1, SendState::default()));
+        assert!(!exiting_quiescence(&bbr.rtt));
+        bbr.on_transmit(
+            now,
+            SendState {
+                accounted: Some((PACKET, 2)),
+                ..SendState {
+                    app_limited_with_empty_flight: true,
+                    empty_flight_after_send: false,
+                    accounted: None,
+                }
+            },
+        );
+        assert!(exiting_quiescence(&bbr.rtt));
+    }
+
+    #[test]
+    fn retry_ack_does_not_supply_bbr_delivery_or_rtt_samples() {
+        let now = Instant::now();
+        let rtt = RttEstimator::new(Duration::from_millis(333));
+        let mut bbr = stock_bbr();
+        bbr.on_transmit(now, sent_packet(0, EMPTY_AFTER_SEND));
+        bbr.on_ack(
+            now + Duration::from_millis(10),
+            Inferred(now),
+            PACKET,
+            false,
+            &rtt,
+        );
+        assert_eq!(bbr.acked_bytes, 0);
+        let retry_send = now + Duration::from_millis(15);
+        bbr.on_transmit(retry_send, sent_packet(1, SendState::default()));
+        let real_ack = retry_send + Duration::from_millis(50);
+        bbr.on_ack(real_ack, Acked(retry_send), PACKET, false, &rtt);
+        bbr.on_end_acks(real_ack, 0, false, Some(1), [0; 3]);
+        assert_eq!(bbr.rtt.duration(), Duration::from_millis(50));
+    }
+
+    #[test]
+    fn exiting_quiescence_and_retry_inferred_ack_behave_consistently() {
+        let rtt = RttEstimator::new(Duration::from_millis(333));
+        let t0 = Instant::now();
+        let mut bbr = stock_bbr();
+
+        // Retry inferred delivery cannot initialize the RTT sample.
+        bbr.on_transmit(t0, sent_packet(0, EMPTY_AFTER_SEND));
+        bbr.on_ack(
+            t0 + Duration::from_millis(10),
+            Inferred(t0),
+            PACKET,
+            false,
+            &rtt,
+        );
+        let t_retry = t0 + Duration::from_millis(12);
+        bbr.on_transmit(t_retry, sent_packet(1, EMPTY_AFTER_SEND));
+        let t_init = t_retry + Duration::from_millis(50);
+        bbr.on_ack(t_init, Acked(t_retry), PACKET, false, &rtt);
+        bbr.on_end_acks(t_init, 0, false, Some(1), [0; 3]);
+        assert_eq!(bbr.mode, Mode::Startup);
+        assert_eq!(bbr.rtt.duration(), Duration::from_millis(50));
+        assert!(!exiting_quiescence(&bbr.rtt));
+
+        // Idle > 10 s -> send sets exiting_quiescence; non-app-limited ACK refreshes min_rtt
+        // without entering Mode::ProbeRtt.
+        let t_resume = t_init + Duration::from_secs(11);
+        bbr.on_transmit(t_resume, sent_packet(2, EMPTY_AFTER_SEND));
+        assert!(exiting_quiescence(&bbr.rtt));
+        let t_ack = t_resume + Duration::from_millis(55);
+        bbr.on_ack(t_ack, Acked(t_resume), PACKET, false, &rtt);
+        bbr.on_end_acks(t_ack, PACKET, false, Some(2), [0; 3]);
+        assert_eq!(bbr.mode, Mode::Startup);
+        assert_eq!(bbr.rtt.duration(), Duration::from_millis(55));
+        assert!(!exiting_quiescence(&bbr.rtt));
+    }
+}
