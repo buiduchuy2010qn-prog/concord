@@ -1,3 +1,5 @@
+use crate::error::FormatError;
+use concord_common::budget::BudgetExceeded;
 use std::sync::Arc;
 
 use super::*;
@@ -179,7 +181,7 @@ fn classification_picks_the_behavior_the_entries_fit() {
     );
 }
 
-use super::convert::classify;
+use super::convert::{classify, mrs_text};
 
 #[test]
 fn compile_reads_each_source_format() {
@@ -230,6 +232,104 @@ fn compile_reads_each_source_format() {
 }
 
 #[test]
+fn format_detection_preserves_the_original_yaml_merge_syntax() {
+    let result = compile_rule_set(
+        b"payload:\n  - example.org\nx: {<<: {a: 1}, <<: {b: 2}}\n",
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        result.info,
+        SetInfo {
+            format: Format::Yaml,
+            behavior: Behavior::Domain
+        }
+    );
+    assert_eq!(dump_mrs(&result.mrs.unwrap()).unwrap(), "example.org\n");
+
+    let result =
+        compile_rule_set(b"!!merge '<<': {payload: [a.example, b.example]}", false).unwrap();
+    assert_eq!(
+        result.info,
+        SetInfo {
+            format: Format::Text,
+            behavior: Behavior::Classical
+        }
+    );
+    assert!(result.mrs.is_none());
+}
+
+#[test]
+fn mrs_dump_budget_counts_each_line_and_newline() {
+    for (source, expected, text) in [
+        (
+            &b"example.com\nexample.net"[..],
+            MrsBehavior::Domain,
+            "example.com\nexample.net\n",
+        ),
+        (
+            &b"10.0.0.0/8\n2001:db8::/32"[..],
+            MrsBehavior::IpCidr,
+            "10.0.0.0/8\n2001:db8::/32\n",
+        ),
+    ] {
+        let mrs = compile_rule_set(source, false).unwrap().mrs.unwrap();
+        let size = text.len() as u64;
+        assert_eq!(mrs_text(&mrs, expected, size).unwrap(), text);
+        let first_line = text.lines().next().unwrap().len() as u64 + 1;
+        let limit = match expected {
+            MrsBehavior::Domain => (first_line - 1) / 2,
+            MrsBehavior::IpCidr => first_line - 1,
+        };
+        let staging_limit = if expected == MrsBehavior::Domain {
+            limit * 2
+        } else {
+            limit
+        };
+        assert_eq!(
+            mrs_text(&mrs, expected, limit),
+            Err(FormatError::Budget(BudgetExceeded {
+                limit: staging_limit,
+                attempted: first_line
+            })),
+        );
+    }
+}
+
+#[test]
+fn mrs_dump_checks_output_after_combining_domain_patterns() {
+    let bytes = compile_rule_set(b"+.example.com", false)
+        .unwrap()
+        .mrs
+        .unwrap();
+    let expected = "+.example.com\n";
+    let size = expected.len() as u64;
+    assert_eq!(
+        mrs_text(&bytes, MrsBehavior::Domain, size).unwrap(),
+        expected
+    );
+    assert_eq!(
+        mrs_text(&bytes, MrsBehavior::Domain, size - 1),
+        Err(FormatError::Budget(BudgetExceeded {
+            limit: size - 1,
+            attempted: size
+        })),
+    );
+}
+
+#[test]
+fn mrs_dump_stops_at_first_line_over_the_output_limit() {
+    let bytes = compile_rule_set(b"a\nb\nc\nd", false).unwrap().mrs.unwrap();
+    assert_eq!(
+        mrs_text(&bytes, MrsBehavior::Domain, 5),
+        Err(FormatError::Budget(BudgetExceeded {
+            limit: 5,
+            attempted: 6
+        })),
+    );
+}
+
+#[test]
 fn compile_rejects_unusable_sources() {
     let cases: [(&str, &[u8], CompileSetError); 4] = [
         ("empty yaml", b"payload: []\n", CompileSetError::Empty),
@@ -275,12 +375,14 @@ fn an_empty_source_stays_classical_when_allowed() {
 
 #[test]
 fn a_compiled_file_loads_back_into_a_set() {
+    let limit = concord_common::budget::DEFAULT_MRS_INFLATE_LIMIT;
     let compiled = compile_rule_set(b"10.0.0.0/8\n192.168.0.0/16\n1.1.1.1\n", false).unwrap();
-    let parsed = RuleSet::parse(
+    let parsed = RuleSet::parse_bounded(
         Behavior::IpCidr,
         Format::Mrs,
         &compiled.mrs.unwrap(),
         &env(),
+        limit,
     )
     .unwrap();
     assert_eq!(parsed.set.count(), 3);
@@ -289,14 +391,15 @@ fn a_compiled_file_loads_back_into_a_set() {
     assert!(parsed.set.match_ip("1.1.1.1".parse().unwrap(), &geo));
     assert!(!parsed.set.match_ip("8.8.8.8".parse().unwrap(), &geo));
     assert_eq!(
-        RuleSet::parse(
+        RuleSet::parse_bounded(
             Behavior::Domain,
             Format::Mrs,
             &compile_rule_set(b"10.0.0.0/8\n", false)
                 .unwrap()
                 .mrs
                 .unwrap(),
-            &env()
+            &env(),
+            limit,
         )
         .err()
         .map(|e| e.to_string()),
@@ -312,8 +415,10 @@ fn dumping_a_non_mrs_file_reports_both_attempts() {
 
 #[test]
 fn a_domain_set_covers_the_domain_a_leading_dot_names() {
+    let limit = concord_common::budget::DEFAULT_MRS_INFLATE_LIMIT;
     let surge = b"# Surge DOMAIN-SET\n.example.com\nexact.test\n+.plus.test\n";
-    let parsed = RuleSet::parse(Behavior::Domain, Format::DomainSet, surge, &env()).unwrap();
+    let parsed =
+        RuleSet::parse_bounded(Behavior::Domain, Format::DomainSet, surge, &env(), limit).unwrap();
     for (host, matched) in [
         ("example.com", true),
         ("a.b.example.com", true),
@@ -323,7 +428,8 @@ fn a_domain_set_covers_the_domain_a_leading_dot_names() {
     ] {
         assert_eq!(host_matches(&parsed.set, host), matched, "{host}");
     }
-    let text = RuleSet::parse(Behavior::Domain, Format::Text, surge, &env()).unwrap();
+    let text =
+        RuleSet::parse_bounded(Behavior::Domain, Format::Text, surge, &env(), limit).unwrap();
     assert!(
         !host_matches(&text.set, "example.com"),
         "mihomo's text leaves the domain out"
@@ -332,33 +438,36 @@ fn a_domain_set_covers_the_domain_a_leading_dot_names() {
 
 #[test]
 fn providers_parse_text_and_yaml_and_report_skips() {
-    let parsed = RuleSet::parse(
+    let limit = concord_common::budget::DEFAULT_MRS_INFLATE_LIMIT;
+    let parsed = RuleSet::parse_bounded(
         Behavior::Domain,
         Format::Yaml,
         b"payload:\n  - '+.example.com'\n  - 'bad/domain'\n  - 'a..b'\n  - plain.org\n",
         &env(),
+        limit,
     )
     .unwrap();
     assert_eq!(parsed.set.count(), 2);
     assert_eq!(parsed.warnings.len(), 2);
     assert!(host_matches(&parsed.set, "www.example.com") && host_matches(&parsed.set, "plain.org"));
 
-    let ip = RuleSet::parse(
+    let ip = RuleSet::parse_bounded(
         Behavior::IpCidr,
         Format::Text,
         b"10.0.0.0/8\nnot-a-cidr\n",
         &env(),
+        limit,
     )
     .unwrap();
     assert_eq!(ip.set.count(), 1);
     assert_eq!(ip.warnings, ["invalid Ipcidr:[not-a-cidr]"]);
 
     assert_eq!(
-        RuleSet::parse(Behavior::Domain, Format::Yaml, b"- a.com", &env()).err(),
+        RuleSet::parse_bounded(Behavior::Domain, Format::Yaml, b"- a.com", &env(), limit).err(),
         Some(RuleSetError::NoPayload)
     );
     assert_eq!(
-        RuleSet::parse(Behavior::Classical, Format::Mrs, b"x", &env()).err(),
+        RuleSet::parse_bounded(Behavior::Classical, Format::Mrs, b"x", &env(), limit).err(),
         Some(RuleSetError::InvalidFormat)
     );
 }
@@ -382,12 +491,73 @@ fn classical_entries_lost_to_a_missing_geo_file_are_reported() {
 }
 
 #[test]
+fn a_classical_entry_that_does_not_compile_is_left_out_alone() {
+    let oversized = r"(?:\w{500}){500}";
+    assert!(concord_config::mitm::check_pattern(oversized).is_ok());
+    for merge in [1, 2, 1000] {
+        let mut env = env();
+        env.merge_min = merge;
+        let entries: Vec<String> = [
+            "DOMAIN-SUFFIX,example.com",
+            &format!("URL-REGEX,{oversized}"),
+            &format!("AND,((URL-REGEX,/ok),(URL-REGEX,{oversized}))"),
+            "DOMAIN-SUFFIX,example.org",
+        ]
+        .map(String::from)
+        .into();
+        let parsed = RuleSet::from_entries(Behavior::Classical, &entries, &env);
+        assert_eq!(parsed.set.count(), 2, "merge={merge}");
+        assert_eq!(parsed.warnings.len(), 2, "merge={merge}");
+        assert!(
+            parsed.warnings[0].contains("URL-REGEX"),
+            "{:?}",
+            parsed.warnings
+        );
+        assert!(parsed.warnings[1].contains("AND"), "{:?}", parsed.warnings);
+        assert!(!parsed.set.demands().http, "merge={merge}");
+        assert!(host_matches(&parsed.set, "a.example.com"), "merge={merge}");
+        assert!(host_matches(&parsed.set, "example.org"), "merge={merge}");
+    }
+}
+
+#[test]
+fn classical_warnings_follow_the_input_order() {
+    let oversized = r"(?:\w{500}){500}";
+    let mut entries: Vec<String> = [
+        "DOMAIN,ok.test",
+        "AND,((SCRIPT,ads),(DOMAIN,a.test))",
+        "MATCH,DIRECT",
+        "GEOSITE,cn",
+        "FOO,bar",
+        "IP-ASN,13335",
+        "RULE-SET,x",
+        "DOMAIN,ok2.test",
+    ]
+    .map(String::from)
+    .into();
+    entries.insert(4, format!("URL-REGEX,{oversized}"));
+    entries.insert(6, format!("OR,((URL-REGEX,/ok),(URL-REGEX,{oversized}))"));
+    let parsed = RuleSet::from_entries(Behavior::Classical, &entries, &env());
+    let bad: Vec<&String> = entries
+        .iter()
+        .filter(|entry| !entry.ends_with("ok.test") && !entry.ends_with("ok2.test"))
+        .collect();
+    assert_eq!(parsed.set.count(), 2);
+    assert_eq!(parsed.warnings.len(), bad.len(), "{:?}", parsed.warnings);
+    for (warning, entry) in parsed.warnings.iter().zip(bad) {
+        assert!(warning.contains(entry.as_str()), "{warning} vs {entry}");
+    }
+}
+
+#[test]
 fn classical_sets_skip_what_does_not_parse() {
-    let parsed = RuleSet::parse(
+    let limit = concord_common::budget::DEFAULT_MRS_INFLATE_LIMIT;
+    let parsed = RuleSet::parse_bounded(
         Behavior::Classical,
         Format::Text,
         b"DOMAIN-SUFFIX,example.com\nIP-CIDR,10.0.0.0/8,no-resolve\nMATCH,DIRECT\nFOO,bar\nDOMAIN,\nPROCESS-NAME,curl\nDOMAIN-REGEX,^a{1,3}\\.org$\n",
         &env(),
+        limit,
     )
     .unwrap();
     assert_eq!(parsed.set.count(), 4);

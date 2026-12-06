@@ -1,3 +1,4 @@
+use std::io::{Read, Seek, SeekFrom};
 use std::net::IpAddr;
 
 use super::dat::testing::site;
@@ -144,7 +145,7 @@ fn a_broken_mmdb_is_invalid() {
     std::fs::write(dir.path().join("geoip.metadb"), b"not a database").unwrap();
     assert!(matches!(
         store.ensure(GeoFile::Mmdb),
-        Err(GeoError::Invalid { .. })
+        Err(GeoError::InvalidMmdb { .. })
     ));
 }
 
@@ -165,14 +166,111 @@ fn site_slots_load_one_category_and_pick_up_reloads() {
     assert!(ads.matches("x.ads.example") && !ads.matches("plain.example"));
     let not_cn = store.site_slot("!cn").unwrap();
     assert!(not_cn.matches("google.com") && !not_cn.matches("baidu.com"));
-    assert!(
-        matches!(store.site_slot("missing"), Err(GeoError::Load(m)) if m.contains("code not found"))
-    );
+    assert!(matches!(
+        store.site_slot("missing"),
+        Err(GeoError::DecodeSite { source, .. }) if matches!(&*source, super::DatError::CodeNotFound)
+    ));
 
     std::fs::write(&path, site("cn", &[(2, "qq.com", &[])])).unwrap();
     store.reload(GeoFile::GeoSite).unwrap_err();
+    assert!(cn.matches("www.baidu.com") && !cn.matches("www.qq.com"));
+
+    // What no config holds any longer has no say.
+    drop(ads);
+    store.reload(GeoFile::GeoSite).unwrap();
     assert!(cn.matches("www.qq.com") && !cn.matches("www.baidu.com"));
+    assert!(not_cn.matches("baidu.com"));
     assert!(Arc::ptr_eq(&cn, &store.site_slot("cn").unwrap()));
+    drop((cn, not_cn));
+    assert!(!store.in_use(GeoFile::GeoSite));
+}
+
+fn locked(store: &GeoStore) -> bool {
+    matches!(
+        store.sites.try_lock(),
+        Err(std::sync::TryLockError::WouldBlock)
+    )
+}
+
+#[test]
+fn no_category_is_registered_between_reading_the_old_file_and_replacing_it() {
+    struct Locked(Weak<GeoStore>);
+    impl GeoOpener for Locked {
+        fn open_file(&self, path: &Path) -> std::io::Result<std::fs::File> {
+            let store = self.0.upgrade().unwrap();
+            assert!(locked(&store));
+            std::fs::File::open(path)
+        }
+    }
+    let (dir, store) = store();
+    let store = Arc::new(store);
+    let data = site("cn", &[(2, "baidu.com", &[])]);
+    std::fs::write(dir.path().join("GeoSite.dat"), &data).unwrap();
+    store.set_opener(Locked(Arc::downgrade(&store)));
+    let cn = store.site_slot("cn").unwrap();
+
+    let mut replaced = false;
+    store
+        .replace_sites(std::io::Cursor::new(&data), || {
+            replaced = locked(&store);
+            Ok::<(), ()>(())
+        })
+        .unwrap()
+        .unwrap();
+    assert!(replaced && !locked(&store));
+    assert!(cn.matches("www.baidu.com"));
+    store.reload(GeoFile::GeoSite).unwrap();
+}
+
+#[test]
+fn a_category_first_asked_for_while_the_others_are_built_comes_from_the_new_file() {
+    // Asks for `ads` at the second search of the candidate: the check of `cn` is the first,
+    // the first category's own the second.
+    struct Meanwhile<'a> {
+        candidate: std::io::Cursor<Vec<u8>>,
+        searches: usize,
+        store: &'a GeoStore,
+        asked: &'a mut Option<Arc<SiteSlot>>,
+    }
+    impl Read for Meanwhile<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.candidate.read(buf)
+        }
+    }
+    impl Seek for Meanwhile<'_> {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            if matches!(to, SeekFrom::End(0)) {
+                self.searches += 1;
+                if self.searches == 2 {
+                    *self.asked = Some(self.store.site_slot("ads").unwrap());
+                }
+            }
+            self.candidate.seek(to)
+        }
+    }
+    let both =
+        |cn: &str, ads: &str| [site("cn", &[(2, cn, &[])]), site("ads", &[(2, ads, &[])])].concat();
+    let (dir, store) = store();
+    let path = dir.path().join("GeoSite.dat");
+    std::fs::write(&path, both("a.cn", "old.ads")).unwrap();
+    let cn = store.site_slot("cn").unwrap();
+    let new = both("b.cn", "new.ads");
+    let mut asked = None;
+    store
+        .replace_sites(
+            Meanwhile {
+                candidate: std::io::Cursor::new(new.clone()),
+                searches: 0,
+                store: &store,
+                asked: &mut asked,
+            },
+            || std::fs::write(&path, &new),
+        )
+        .unwrap()
+        .unwrap();
+    let ads = asked.unwrap();
+    assert!(cn.matches("b.cn"));
+    assert!(ads.matches("new.ads") && !ads.matches("old.ads"));
 }
 
 #[test]
@@ -212,12 +310,25 @@ fn lan_covers_the_go_helper_set() {
 static MAPPED_OPENS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(unix)]
-fn open_counting_mappings(path: &Path) -> std::io::Result<Box<dyn AsRef<[u8]> + Send + Sync>> {
-    let file = concord_platform::mmap::MappedFile::open(path)?;
-    if file.is_mapped() {
-        MAPPED_OPENS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+struct CountingMmapOpener;
+
+#[cfg(unix)]
+impl GeoOpener for CountingMmapOpener {
+    fn open_bytes(&self, path: &Path) -> std::io::Result<Box<dyn AsRef<[u8]> + Send + Sync>> {
+        let file = concord_platform::mmap::MappedFile::open(path)?;
+        if file.is_mapped() {
+            MAPPED_OPENS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(Box::new(file))
     }
-    Ok(Box::new(file))
+}
+
+struct ReadOnlyMmapOpener;
+
+impl GeoOpener for ReadOnlyMmapOpener {
+    fn open_bytes(&self, path: &Path) -> std::io::Result<Box<dyn AsRef<[u8]> + Send + Sync>> {
+        concord_platform::mmap::open_read_only(path)
+    }
 }
 
 fn country_db(code: &str) -> Vec<u8> {
@@ -238,7 +349,7 @@ fn replace_atomically(dir: &Path, name: &str, bytes: &[u8]) {
 #[test]
 fn a_database_is_read_through_a_file_mapping() {
     let dir = tempfile::tempdir().unwrap();
-    let store = GeoStore::new(dir.path()).with_opener(open_counting_mappings);
+    let store = GeoStore::new(dir.path()).with_opener(CountingMmapOpener);
     std::fs::write(dir.path().join("geoip.metadb"), country_db("CN")).unwrap();
     store.reload(GeoFile::Mmdb).unwrap();
     assert!(store.has_country(addr("1.2.3.4"), "cn"));
@@ -253,9 +364,8 @@ fn a_database_is_read_through_a_file_mapping() {
 fn a_reload_answers_from_the_replaced_file_and_stores_stay_independent() {
     let dir = tempfile::tempdir().unwrap();
     let other = tempfile::tempdir().unwrap();
-    let open = concord_platform::mmap::open_read_only;
-    let store = GeoStore::new(dir.path()).with_opener(open);
-    let sibling = GeoStore::new(other.path()).with_opener(open);
+    let store = GeoStore::new(dir.path()).with_opener(ReadOnlyMmapOpener);
+    let sibling = GeoStore::new(other.path()).with_opener(ReadOnlyMmapOpener);
     std::fs::write(dir.path().join("geoip.metadb"), country_db("CN")).unwrap();
     std::fs::write(other.path().join("geoip.metadb"), country_db("JP")).unwrap();
     store.reload(GeoFile::Mmdb).unwrap();
@@ -363,7 +473,27 @@ fn a_mapped_database_answers_like_the_heap_copy() {
     let dir = tempfile::tempdir().unwrap();
     write_probe_databases(dir.path());
     let heap = probe_answers(&GeoStore::new(dir.path()));
-    let mapped = GeoStore::new(dir.path()).with_opener(concord_platform::mmap::open_read_only);
+    let mapped = GeoStore::new(dir.path()).with_opener(ReadOnlyMmapOpener);
     assert_eq!(probe_answers(&mapped), heap);
     assert_eq!(probe_answers(&mapped), heap, "after a second reload");
+}
+
+#[test]
+fn oversized_mmdb_and_asn_local_reads_preserve_budget_exceeded_source() {
+    use concord_common::budget::BudgetExceeded;
+
+    let (dir, store) = store();
+    for (file, name) in [(GeoFile::Mmdb, "geoip.metadb"), (GeoFile::Asn, "ASN.mmdb")] {
+        let path = dir.path().join(name);
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(DEFAULT_GEO_LIMIT + 1)
+            .unwrap();
+        let err = store.reload(file).unwrap_err();
+        assert_eq!(err.invalid_file(), Some(file));
+        let budget = std::error::Error::source(&err)
+            .and_then(|s| s.downcast_ref::<BudgetExceeded>())
+            .copied();
+        assert_eq!(budget.map(|b| b.limit), Some(DEFAULT_GEO_LIMIT), "{err}");
+    }
 }

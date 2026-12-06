@@ -236,7 +236,19 @@ fn decimal(mut n: u32, buf: &mut [u8; 10]) -> &str {
 }
 
 pub(super) fn invalid(file: super::GeoFile, message: String) -> GeoError {
-    GeoError::Invalid { file, message }
+    GeoError::InvalidMmdb {
+        file,
+        source: std::sync::Arc::from(Box::<dyn std::error::Error + Send + Sync>::from(message)),
+    }
+}
+
+pub(super) fn invalid_io(file: super::GeoFile, err: std::io::Error) -> GeoError {
+    let source: std::sync::Arc<dyn std::error::Error + Send + Sync> =
+        match concord_common::budget::BudgetExceeded::from_io(&err) {
+            Some(exceeded) => std::sync::Arc::new(exceeded),
+            None => std::sync::Arc::new(err),
+        };
+    GeoError::InvalidMmdb { file, source }
 }
 
 #[cfg(test)]

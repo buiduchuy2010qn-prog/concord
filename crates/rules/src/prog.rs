@@ -12,18 +12,13 @@ pub(crate) enum HostMatch {
 }
 
 impl HostMatch {
+    #[inline]
     pub(crate) fn matches(self, host: &str, payload: &str) -> bool {
         match self {
             HostMatch::Exact => host == payload,
             HostMatch::Suffix => has_domain_suffix(host, payload),
             HostMatch::Keyword => host.contains(payload),
         }
-    }
-}
-
-impl Op {
-    pub(crate) fn host(idx: u32, how: HostMatch, extended: bool) -> Op {
-        Op::Host { idx, how, extended }
     }
 }
 
@@ -135,6 +130,7 @@ impl Prog {
 
 /// Whether a lone domain rule holds for the flow's name, or for any of its names when the
 /// rule asks for `extended-matching`.
+#[inline]
 pub(crate) fn host_holds(ev: &Ev<'_>, how: HostMatch, extended: bool, payload: &str) -> bool {
     how.matches(ev.host, payload)
         || extended
@@ -145,20 +141,13 @@ pub(crate) fn host_holds(ev: &Ev<'_>, how: HostMatch, extended: bool, payload: &
                 .any(|host| how.matches(host, payload))
 }
 
-/// How to match a lone domain rule from its payload alone. The payload shows the rule
-/// to the user, so it only stands in for the condition when the two agree.
-pub(crate) fn host_match(def: &RuleDef, payload: Option<&str>) -> Option<HostMatch> {
-    let (how, pattern) = match &def.cond {
-        Cond::Domain(pattern) => (HostMatch::Exact, pattern),
-        Cond::DomainSuffix(pattern) => (HostMatch::Suffix, pattern),
-        Cond::DomainKeyword(pattern) => (HostMatch::Keyword, pattern),
-        _ => return None,
-    };
-    let payload = payload?;
-    let same = if pattern.is_ascii() {
-        payload.eq_ignore_ascii_case(pattern)
-    } else {
-        payload == pattern.to_lowercase()
-    };
-    same.then_some(how)
+/// How to match a lone domain rule from its payload alone: the table payload of these
+/// rules is their lowercased condition.
+pub(crate) fn host_match(def: &RuleDef) -> Option<HostMatch> {
+    match &def.cond {
+        Cond::Domain(_) => Some(HostMatch::Exact),
+        Cond::DomainSuffix(_) => Some(HostMatch::Suffix),
+        Cond::DomainKeyword(_) => Some(HostMatch::Keyword),
+        _ => None,
+    }
 }

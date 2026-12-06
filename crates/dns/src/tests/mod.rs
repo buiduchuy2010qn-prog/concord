@@ -1,4 +1,6 @@
 mod alloc;
+mod hardening;
+mod mesh;
 mod scripts;
 mod shared_dial;
 pub(super) mod support;
@@ -745,7 +747,11 @@ async fn a_burst_of_fake_ips_is_one_snapshot_that_keeps_every_mapping() {
     assert!(pool.pending().is_none());
 
     let (restored, _) = build(&cfg);
-    restored.restore_fake_ip(|name| (name == *file).then(|| bytes.clone()));
+    for (name, pool) in restored.fake_ip_pools() {
+        if name == *file {
+            assert!(pool.restore(bytes));
+        }
+    }
     for (host, addr) in &mapped {
         assert_eq!(
             restored.fake_ip_reverse(*addr).as_deref(),

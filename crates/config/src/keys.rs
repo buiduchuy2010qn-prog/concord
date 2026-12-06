@@ -53,9 +53,6 @@ const TOP_INERT: &[&str] = &[
 /// Where mihomo fetches `GeoIP.dat` for `geodata-mode`.
 const GEOX_INERT: &[&str] = &["geoip"];
 
-/// The host saves the selected nodes and hands them back with each profile it applies.
-const PROFILE_INERT: &[&str] = &["store-selected"];
-
 /// How mihomo's stacks run: which stack, gVisor's goroutines per channel, the most it hands the
 /// kernel in one GSO write, and which darwin syscalls move packets. Concord has one stack of its
 /// own.
@@ -73,12 +70,14 @@ pub const FALLBACK_FILTER_TIERS: Tiers = tiers(FALLBACK_FILTER, &[], &[], &[]);
 pub const TUN: Tiers = tiers(TUN_T0, TUN_T1, TUN_T2, TUN_INERT);
 pub const SNIFFER: Tiers = tiers(SNIFFER_T0, SNIFFER_T1, SNIFFER_T2, &[]);
 pub const NTP: Tiers = tiers(NTP_KEYS, &[], &[], &[]);
+pub const MESH: Tiers = tiers(&[], &["tailscale"], &[], &[]);
+pub const MESH_TAILSCALE: Tiers = tiers(&[], MESH_TAILSCALE_KEYS, &[], &[]);
 pub const GEOX: Tiers = tiers(GEOX_KEYS, &[], &[], GEOX_INERT);
 pub const PROFILE: Tiers = tiers(
-    &["store-fake-ip"],
+    &["store-fake-ip", "store-selected"],
     &[],
     &["smart-collector-size"],
-    PROFILE_INERT,
+    &[],
 );
 pub const GROUP: Tiers = tiers(
     GROUP_T0,
@@ -124,13 +123,15 @@ pub const GROUP_T0: &[&str] = &[
     "hash-key",
 ];
 
-pub const SECTIONS: [(&str, &Tiers); 8] = [
+pub const SECTIONS: [(&str, &Tiers); 10] = [
     ("", &TOP),
     ("dns", &DNS),
     ("dns.fallback-filter", &FALLBACK_FILTER_TIERS),
     ("tun", &TUN),
     ("sniffer", &SNIFFER),
     ("ntp", &NTP),
+    ("mesh", &MESH),
+    ("mesh.tailscale", &MESH_TAILSCALE),
     ("geox-url", &GEOX),
     ("profile", &PROFILE),
 ];
@@ -175,6 +176,7 @@ pub const TOP_T1: &[&str] = &[
     "tproxy-port",
     "sub-rules",
     "ntp",
+    "mesh",
     "tls",
     "experimental",
     "external-controller",
@@ -188,6 +190,10 @@ pub const TOP_T1: &[&str] = &[
     "ss-config",
     "vmess-config",
     "tuic-server",
+    "memory-watchdog",
+    "memory-limit",
+    "memory-safety-margin",
+    "memory-report-only",
 ];
 
 pub const TOP_T2: &[&str] = &[
@@ -334,6 +340,21 @@ pub const SNIFFER_T1: &[&str] = &[
 
 pub const SNIFFER_T2: &[&str] = &[];
 
+pub const MESH_TAILSCALE_KEYS: &[&str] = &[
+    "enable",
+    "hostname",
+    "auth-key",
+    "control-url",
+    "state-dir",
+    "ephemeral",
+    "accept-routes",
+    "exit-node",
+    "exit-node-allow-lan-access",
+    "dialer-proxy",
+    "interface-name",
+    "routing-mark",
+];
+
 pub const NTP_KEYS: &[&str] = &[
     "enable",
     "server",
@@ -376,6 +397,10 @@ pub fn general_defaults() -> Map {
         "keep-alive-idle": 0,
         "keep-alive-interval": 0,
         "disable-keep-alive": false,
+        "memory-watchdog": false,
+        "memory-limit": 0,
+        "memory-safety-margin": 0,
+        "memory-report-only": false,
         "proxy-providers": null,
         "rule-providers": null,
         "sub-rules": null,
@@ -484,6 +509,54 @@ pub fn profile_defaults() -> Map {
 }
 
 /// mihomo's other experimental keys tune quic-go, or, as `fingerprints`, are read by nothing.
+pub const EXPERIMENTAL_UNREAD: [&str; 3] =
+    ["fingerprints", "quic-go-disable-gso", "quic-go-disable-ecn"];
+
+type IsField = fn(&str) -> bool;
+
+/// The sections outside `SECTIONS`, each with whether a key is one of its fields, as the reader
+/// of the section defines them.
+pub(crate) const FIELD_SECTIONS: [(&str, IsField); 3] = [
+    ("tls", |key| {
+        tls_defaults().contains_key(key) || crate::tls::CUSTOM_CERTIFICATES.contains(&key)
+    }),
+    ("mitm", |key| {
+        struct_fields::<crate::mitm::MitmSection>().contains(&key)
+    }),
+    ("experimental", |key| {
+        experimental_defaults().contains_key(key) || EXPERIMENTAL_UNREAD.contains(&key)
+    }),
+];
+
+/// The keys a derived `Deserialize` struct reads, aliases included, as serde lists them.
+fn struct_fields<T: serde::de::DeserializeOwned>() -> &'static [&'static str] {
+    use serde::de::{Error, Visitor, value};
+    struct Fields<'a>(&'a mut &'static [&'static str]);
+    impl<'de> serde::Deserializer<'de> for Fields<'_> {
+        type Error = value::Error;
+        fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, value::Error> {
+            Err(value::Error::custom("not a struct"))
+        }
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            _: &'static str,
+            fields: &'static [&'static str],
+            _: V,
+        ) -> Result<V::Value, value::Error> {
+            *self.0 = fields;
+            Err(value::Error::custom("fields taken"))
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+            option unit unit_struct newtype_struct seq tuple tuple_struct map enum identifier
+            ignored_any
+        }
+    }
+    let mut fields: &'static [&'static str] = &[];
+    let _ = T::deserialize(Fields(&mut fields));
+    fields
+}
+
 pub fn experimental_defaults() -> Map {
     into_map(json!({
         "dialer-ip4p-convert": false,
@@ -513,6 +586,12 @@ pub fn mitm_defaults() -> Map {
         "script": null,
         "h2": false,
         "limits": {},
+    }))
+}
+
+pub fn mesh_tailscale_defaults() -> Map {
+    into_map(json!({
+        "enable": false,
     }))
 }
 

@@ -1,5 +1,3 @@
-mod url_host;
-
 use std::net::IpAddr;
 
 use indexmap::IndexMap;
@@ -47,8 +45,6 @@ pub enum UpstreamScheme {
     System,
     Dhcp(String),
     Rcode(Rcode),
-    /// `ts://<node>`: the resolver of the tailscale node of that name; `host` is the name.
-    Tailscale,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,6 +87,9 @@ fn pure_server(server: &str) -> String {
     }
 }
 
+/// Errors here and in [`parse_upstream`] quote nothing of the entry but the scheme before `://`:
+/// an unescaped `/`, `?` or `#` in a password puts part of it where a host, a port or a name is
+/// read.
 fn split_host_port(hostport: &str, default_port: u16) -> Result<(String, u16)> {
     if hostport.is_empty() {
         return Ok((String::new(), default_port));
@@ -98,11 +97,11 @@ fn split_host_port(hostport: &str, default_port: u16) -> Result<(String, u16)> {
     if let Some(rest) = hostport.strip_prefix('[') {
         let (host, after) = rest
             .split_once(']')
-            .ok_or_else(|| ConfigError::new(format!("missing ']' in address {hostport}")))?;
+            .ok_or_else(|| ConfigError::new("missing ']' in address"))?;
         return match after.strip_prefix(':') {
             None if after.is_empty() => Ok((host.to_string(), default_port)),
             Some(port) => Ok((host.to_string(), parse_port(port)?)),
-            None => Err(ConfigError::new(format!("invalid address {hostport}"))),
+            None => Err(ConfigError::new("invalid address")),
         };
     }
     match hostport.matches(':').count() {
@@ -111,22 +110,20 @@ fn split_host_port(hostport: &str, default_port: u16) -> Result<(String, u16)> {
             let (host, port) = hostport.split_once(':').unwrap_or((hostport, ""));
             Ok((host.to_string(), parse_port(port)?))
         }
-        _ => Err(ConfigError::new(format!(
-            "address {hostport}: too many colons in address"
-        ))),
+        _ => Err(ConfigError::new("too many colons in address")),
     }
 }
 
 fn parse_port(text: &str) -> Result<u16> {
     text.parse::<u16>()
-        .map_err(|_| ConfigError::new(format!("invalid port \":{text}\" after host")))
+        .map_err(|_| ConfigError::new("invalid port after host"))
 }
 
 pub fn parse_upstream(server: &str) -> Result<Upstream> {
     let normalized = pure_server(server);
     let (scheme, rest) = normalized
         .split_once("://")
-        .ok_or_else(|| ConfigError::new(format!("invalid DNS server {server}")))?;
+        .ok_or_else(|| ConfigError::new("invalid DNS server"))?;
     let scheme = scheme.to_ascii_lowercase();
     let (body, fragment) = match rest.split_once('#') {
         Some((body, fragment)) => (body, Some(fragment)),
@@ -199,23 +196,14 @@ pub fn parse_upstream(server: &str) -> Result<Upstream> {
             }
         }
         "rcode" => {
-            let name = authority.to_string();
-            let code = Rcode::parse(&name)
-                .ok_or_else(|| ConfigError::new(format!("unsupported RCode type: {name}")))?;
+            let name = hostport.to_string();
+            let code =
+                Rcode::parse(&name).ok_or_else(|| ConfigError::new("unsupported RCode type"))?;
             make(UpstreamScheme::Rcode(code), name, 0, String::new())
         }
-        "ts" | "tailscale" => {
-            let host = url_host::parse_url_host(hostport).map_err(|err| {
-                ConfigError::new(format!("parse {normalized:?}: {}", err.message))
-            })?;
-            if host.is_empty() {
-                return Err(ConfigError::new("missing Tailscale proxy name"));
-            }
-            make(UpstreamScheme::Tailscale, host, 0, String::new())
-        }
-        "et" | "easytier" => {
+        "et" | "easytier" | "ts" | "tailscale" => {
             return Err(ConfigError::new(format!(
-                "unsupported DNS scheme {scheme}://, easytier is not supported by this core"
+                "unsupported DNS scheme {scheme}://, it names a node this core sets aside"
             )));
         }
         other => {
@@ -225,12 +213,18 @@ pub fn parse_upstream(server: &str) -> Result<Upstream> {
     Ok(upstream)
 }
 
-/// An easytier server is reached through a node of that type, which this core sets aside, so the
-/// server is skipped; a list left with none answers REFUSED rather than letting the names go to
-/// another resolver.
-fn overlay(server: &str) -> bool {
+/// An easytier or tailscale server is asked through a node of that type, which this core has no
+/// DNS client for, so the server is skipped; a list left with none answers REFUSED rather than
+/// letting the names go to another resolver.
+fn overlay(server: &str) -> Option<&'static str> {
     let scheme = server.split_once("://").map_or("", |(scheme, _)| scheme);
-    ["et", "easytier"].contains(&scheme.to_ascii_lowercase().as_str())
+    match scheme.to_ascii_lowercase().as_str() {
+        "et" | "easytier" => Some("easytier DNS is not supported by this core"),
+        "ts" | "tailscale" => Some(
+            "DNS through a tailscale node is not supported by this core; the node still carries connections",
+        ),
+        _ => None,
+    }
 }
 
 fn fake_ip_range(text: &str, key: &str, v4: bool) -> Result<Option<IpCidr>> {
@@ -247,6 +241,27 @@ fn fake_ip_range(text: &str, key: &str, v4: bool) -> Result<Option<IpCidr>> {
     Ok(Some(cidr))
 }
 
+fn only_set_aside(servers: &[String]) -> bool {
+    !servers.is_empty() && servers.iter().all(|server| overlay(server).is_some())
+}
+
+fn fallback(
+    servers: &[String],
+    nameserver: &[String],
+    notes: &mut Vec<Ignored>,
+) -> Result<Vec<Upstream>> {
+    let fallback = parse_upstreams(servers, "dns.fallback", notes)?;
+    if fallback.is_empty() || !only_set_aside(nameserver) {
+        return Ok(fallback);
+    }
+    notes.push(Ignored {
+        code: "not_applied",
+        key: "dns.fallback".to_string(),
+        why: "dns.nameserver has no server this core asks, so its names are refused and not sent to the fallback".to_string(),
+    });
+    Ok(Vec::new())
+}
+
 pub fn parse_upstreams(
     servers: &[String],
     what: &str,
@@ -255,22 +270,18 @@ pub fn parse_upstreams(
     let mut out: Vec<Upstream> = Vec::with_capacity(servers.len());
     let mut skipped = false;
     for (index, server) in servers.iter().enumerate() {
-        if overlay(server) {
+        if let Some(why) = overlay(server) {
             skipped = true;
             notes.push(Ignored {
                 code: "not_applied",
                 key: format!("{what}[{index}]"),
-                why: format!("{server}: easytier DNS is not supported by this core"),
+                // Not the entry: it may carry credentials.
+                why: why.to_string(),
             });
             continue;
         }
         let upstream = parse_upstream(server)
-            .map_err(|err| {
-                ConfigError::new(format!(
-                    "DNS NameServer[{index}] format error: {}",
-                    err.message
-                ))
-            })
+            .map_err(|err| ConfigError::new(format!("DNS NameServer[{index}] format error: {err}")))
             .map_err(|err| err.prefixed(&format!("{what}: ")))?;
         if !out.iter().any(|existing| existing.same_target(&upstream)) {
             out.push(upstream);
@@ -493,10 +504,7 @@ fn fake_ip_rules(lines: &[String]) -> Result<Vec<RuleDef>> {
     let mut out = Vec::with_capacity(lines.len());
     for (index, line) in lines.iter().enumerate() {
         let rule = rule::parse_rule(line).map_err(|err| {
-            ConfigError::new(format!(
-                "dns.fake-ip-filter[{index}] [{line}] error: {}",
-                err.message
-            ))
+            ConfigError::new(format!("dns.fake-ip-filter[{index}] [{line}] error: {err}"))
         })?;
         let action = rule.target.to_lowercase();
         if action != "fake-ip" && action != "real-ip" {
@@ -530,41 +538,32 @@ fn cidr_entry(text: &str) -> Result<IpCidr> {
 }
 
 impl DnsConfig {
-    /// Every `dhcp://<interface>` upstream, by the key it was written under. The core runs it as
-    /// `system://`, so the interface is not bound.
-    pub fn dhcp_interfaces<'a>(&'a self) -> Vec<(&'static str, &'a str)> {
-        let lists: [(&'static str, &'a [Upstream]); 5] = [
+    /// The keys that hold a `dhcp://` upstream. The core runs it as `system://`, so the interface
+    /// is not bound.
+    pub fn dhcp_keys(&self) -> Vec<&'static str> {
+        let lists: [(&'static str, &[Upstream]); 5] = [
             ("dns.nameserver", &self.nameserver),
             ("dns.default-nameserver", &self.default_nameserver),
             ("dns.proxy-server-nameserver", &self.proxy_server_nameserver),
             ("dns.direct-nameserver", &self.direct_nameserver),
             ("dns.fallback", &self.fallback),
         ];
-        let policies: [(&'static str, &'a [PolicyEntry]); 2] = [
+        let policies: [(&'static str, &[PolicyEntry]); 2] = [
             ("dns.nameserver-policy", &self.nameserver_policy),
             (
                 "dns.proxy-server-nameserver-policy",
                 &self.proxy_server_nameserver_policy,
             ),
         ];
-        let mut found = Vec::new();
-        let mut note = |key: &'static str, upstream: &'a Upstream| {
-            if let UpstreamScheme::Dhcp(iface) = &upstream.scheme
-                && !found.contains(&(key, iface.as_str()))
-            {
-                found.push((key, iface.as_str()));
-            }
-        };
-        for (key, list) in lists {
-            list.iter().for_each(|upstream| note(key, upstream));
-        }
-        for (key, entries) in policies {
-            entries
-                .iter()
-                .flat_map(|entry| &entry.servers)
-                .for_each(|upstream| note(key, upstream));
-        }
-        found
+        let dhcp = |upstream: &Upstream| matches!(upstream.scheme, UpstreamScheme::Dhcp(_));
+        let listed = lists.into_iter().filter(|(_, list)| list.iter().any(dhcp));
+        let in_policies = policies
+            .into_iter()
+            .filter(|(_, entries)| entries.iter().flat_map(|entry| &entry.servers).any(dhcp));
+        listed
+            .map(|(key, _)| key)
+            .chain(in_policies.map(|(key, _)| key))
+            .collect()
     }
 
     pub fn from_map(map: &Map, ipv6: bool) -> Result<DnsConfig> {
@@ -612,7 +611,7 @@ impl DnsConfig {
             ..DnsConfig::default()
         };
         dns.nameserver = parse_upstreams(&nameserver_text, "dns.nameserver", &mut notes)?;
-        dns.fallback = parse_upstreams(&f.strings("fallback")?, "dns.fallback", &mut notes)?;
+        dns.fallback = fallback(&f.strings("fallback")?, &nameserver_text, &mut notes)?;
         dns.nameserver_policy = parse_policy(
             f.object("nameserver-policy")?,
             "dns.nameserver-policy",
@@ -646,10 +645,12 @@ impl DnsConfig {
             ));
         }
         dns.default_nameserver = parse_upstreams(&defaults, "dns.default-nameserver", &mut notes)?;
-        for (index, text) in defaults.iter().enumerate() {
-            if !parse_upstream(text).is_ok_and(|ns| ns.is_pure_ip()) {
+        let asked = |(_, text): &(usize, &String)| overlay(text).is_none();
+        for (index, text) in defaults.iter().enumerate().filter(asked) {
+            let server = parse_upstream(text)?;
+            if !server.is_pure_ip() {
                 return Err(ConfigError::new(format!(
-                    "dns.default-nameserver[{index}]: default nameserver should be pure IP: {text}"
+                    "dns.default-nameserver[{index}]: default nameserver should be pure IP"
                 )));
             }
         }
@@ -681,10 +682,7 @@ impl DnsConfig {
                 dns.fallback_filter
                     .ipcidr
                     .push(cidr_entry(text).map_err(|err| {
-                        ConfigError::new(format!(
-                            "DNS FallbackIP[{index}] format error: {}",
-                            err.message
-                        ))
+                        ConfigError::new(format!("DNS FallbackIP[{index}] format error: {err}"))
                     })?);
             }
         }
@@ -822,98 +820,10 @@ mod tests {
     }
 
     #[test]
-    fn a_tailscale_server_names_its_node() {
-        for (text, want) in [
-            ("ts://office", "office"),
-            ("tailscale://office", "office"),
-            ("ts://someone@office", "office"),
-            ("ts://%E5%AE%B6", "家"),
-            ("ts://%e5%ae%b6", "家"),
-            ("tailscale://%E5%AE%B6", "家"),
-            ("ts://家", "家"),
-            ("ts://someone@%E5%AE%B6", "家"),
-            ("ts://%E5%AE%B6:53", "家:53"),
-            ("ts://a%25b", "a%b"),
-            ("ts://a!b<c", "a!b<c"),
-            ("ts://[fe80::1]", "[fe80::1]"),
-            ("ts://[::ffff:1.2.3.4]", "[::ffff:1.2.3.4]"),
-            ("ts://[fe80::1%25en0]:53", "[fe80::1%en0]:53"),
-            ("ts://[fe80::1%25en%200]", "[fe80::1%en 0]"),
-            ("ts://[fe80::1%25家]", "[fe80::1%家]"),
-        ] {
-            let up = parse_upstream(text).unwrap();
-            assert_eq!(
-                (up.scheme, up.host.as_str()),
-                (UpstreamScheme::Tailscale, want),
-                "{text}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_tailscale_server_rejects_invalid_url_host_escapes_and_characters() {
-        for (bad, expected) in [
-            (
-                "ts://my%20node",
-                "parse \"ts://my%20node\": invalid URL escape \"%20\"",
-            ),
-            (
-                "ts://a%2Fb",
-                "parse \"ts://a%2Fb\": invalid URL escape \"%2F\"",
-            ),
-            (
-                "ts://a%ZZb",
-                "parse \"ts://a%ZZb\": invalid URL escape \"%ZZ\"",
-            ),
-            ("ts://a%2", "parse \"ts://a%2\": invalid URL escape \"%2\""),
-            ("ts://a%", "parse \"ts://a%\": invalid URL escape \"%\""),
-            (
-                "ts://my node",
-                "parse \"ts://my node\": invalid character \" \" in host name",
-            ),
-            (
-                "ts://node:abc",
-                "parse \"ts://node:abc\": invalid port \":abc\" after host",
-            ),
-            (
-                "ts://bad\tname",
-                "parse \"ts://bad\\tname\": net/url: invalid control character in URL",
-            ),
-            ("ts://%FF", "parse \"ts://%FF\": invalid UTF-8 in host name"),
-            ("ts://%E5", "parse \"ts://%E5\": invalid UTF-8 in host name"),
-            ("ts://a[b", "parse \"ts://a[b\": invalid IP-literal"),
-            (
-                "ts://[fe80::1",
-                "parse \"ts://[fe80::1\": missing ']' in host",
-            ),
-            ("ts://[]", "parse \"ts://[]\": invalid host"),
-            (
-                "ts://[1.2.3.4]",
-                "parse \"ts://[1.2.3.4]\": invalid IP-literal",
-            ),
-            (
-                "ts://[1.2.3.4%25en0]",
-                "parse \"ts://[1.2.3.4%25en0]\": invalid host",
-            ),
-            (
-                "ts://[fe80::1%25]",
-                "parse \"ts://[fe80::1%25]\": invalid host",
-            ),
-            (
-                "ts://[fe80::1%25%C3%A9]",
-                "parse \"ts://[fe80::1%25%C3%A9]\": invalid URL escape \"%C3\"",
-            ),
-        ] {
-            let err = parse_upstream(bad).unwrap_err();
-            assert_eq!(err.message, expected, "{bad}");
-        }
-    }
-
-    #[test]
     fn unsupported_forms_are_errors() {
         for bad in [
-            "ts://",
-            "ts://someone@",
+            "ts://node",
+            "tailscale://node",
             "et://node",
             "easytier://node",
             "ftp://x",
@@ -979,7 +889,7 @@ mod tests {
         }));
         assert!(
             bad.unwrap_err()
-                .message
+                .message()
                 .contains("only domain-based rules allowed")
         );
     }

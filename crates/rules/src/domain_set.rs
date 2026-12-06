@@ -137,7 +137,8 @@ fn get_bit(bitmap: &[u64], i: usize) -> bool {
 }
 
 impl DomainSet {
-    /// `None` when `keys` is empty, as mihomo's builder returns a nil set.
+    /// `None` when `keys` is empty or the trie would hold more than `u32::MAX` nodes, the bound
+    /// `read_bin` enforces through `validate_layout`.
     pub(crate) fn from_keys(mut keys: Vec<Vec<u8>>) -> Option<DomainSet> {
         if keys.is_empty() {
             return None;
@@ -176,23 +177,24 @@ impl DomainSet {
             std::mem::swap(&mut queue, &mut next);
             col += 1;
         }
+        u32::try_from(node_id).ok()?;
         set.index();
         Some(set)
     }
 
+    /// Every bit count here fits `u32` because the set has at most `u32::MAX` nodes: a loaded
+    /// one is checked by `validate_layout`, a built one by `from_keys` before it calls this.
     fn index(&mut self) {
         self.ranks.clear();
         self.selects.clear();
         let mut ones = 0u32;
         self.ranks.push(0);
         for (w, word) in self.label_bitmap.iter().enumerate() {
-            let before = ones;
-            ones += word.count_ones();
-            let mut mark = before.div_ceil(64) * 64;
-            while mark < ones {
+            let after = ones + word.count_ones();
+            if ones.div_ceil(64) != after.div_ceil(64) {
                 self.selects.push(w as u32);
-                mark += 64;
             }
+            ones = after;
             self.ranks.push(ones);
         }
     }
@@ -235,7 +237,10 @@ impl DomainSet {
     /// A walk scans each node's run of bits once on the way down and once more after a wildcard
     /// is popped, and restarts once per key byte or pop.
     fn walk_fuel(&self, key_len: usize) -> usize {
-        2 * self.bits() + self.labels.len() + 1 + key_len
+        self.bits()
+            .saturating_mul(2)
+            .saturating_add(self.labels.len() + 1)
+            .saturating_add(key_len)
     }
 
     fn walk(&self, key: &RevKey<'_>) -> Option<bool> {
@@ -322,22 +327,30 @@ impl DomainSet {
 
     fn keys(
         &self,
-        node_id: usize,
+        mut node_id: usize,
         mut bm_idx: usize,
         key: &mut Vec<u8>,
         budget: &mut usize,
         f: &mut impl FnMut(&[u8]) -> bool,
     ) -> bool {
-        if get_bit(&self.leaves, node_id) && !f(key) {
-            return false;
-        }
+        let mut parents = Vec::new();
         loop {
-            let Some(left) = budget.checked_sub(1) else {
+            if get_bit(&self.leaves, node_id) && !f(key) {
                 return false;
-            };
-            *budget = left;
-            if get_bit(&self.label_bitmap, bm_idx) {
-                return true;
+            }
+            loop {
+                let Some(left) = budget.checked_sub(1) else {
+                    return false;
+                };
+                *budget = left;
+                if !get_bit(&self.label_bitmap, bm_idx) {
+                    break;
+                }
+                let Some((parent, next)) = parents.pop() else {
+                    return true;
+                };
+                key.pop();
+                (node_id, bm_idx) = (parent, next);
             }
             let Some(label) = bm_idx
                 .checked_sub(node_id)
@@ -345,17 +358,14 @@ impl DomainSet {
             else {
                 return false;
             };
-            key.push(*label);
             let next_node = bm_idx - node_id + 1;
             let next_bm = match next_node.checked_sub(1).and_then(|k| self.select1(k)) {
                 Some(at) => at + 1,
                 None => return false,
             };
-            if !self.keys(next_node, next_bm, key, budget, f) {
-                return false;
-            }
-            key.pop();
-            bm_idx += 1;
+            parents.push((node_id, bm_idx + 1));
+            key.push(*label);
+            (node_id, bm_idx) = (next_node, next_bm);
         }
     }
 
@@ -378,15 +388,54 @@ impl DomainSet {
             label_bitmap: read_words(&mut cur)?,
             ..DomainSet::default()
         };
-        let len = cur.i64()?;
-        if len < 1 {
-            return Err(FormatError::new("length is invalid"));
-        }
-        let len = usize::try_from(len).map_err(|_| FormatError::new("length is invalid"))?;
+        let len = cur.count()?;
         set.labels = cur.bytes(len)?.to_vec();
+        set.validate_layout()?;
         set.index();
         Ok((set, cur.position()))
     }
+
+    fn validate_layout(&self) -> Result<(), FormatError> {
+        let invalid = || FormatError::new("invalid domain trie");
+        let nodes = self.labels.len().checked_add(1).ok_or_else(invalid)?;
+        let bits = nodes.checked_add(self.labels.len()).ok_or_else(invalid)?;
+        if u32::try_from(nodes).is_err()
+            || self.label_bitmap.len() != bits.div_ceil(64)
+            || !zero_padding(&self.label_bitmap, bits)
+            || !zero_padding(&self.leaves, nodes)
+        {
+            return Err(invalid());
+        }
+        let (mut edges, mut closed, mut previous) = (0usize, 0usize, None);
+        for bit in 0..bits {
+            if get_bit(&self.label_bitmap, bit) {
+                if previous.is_none() && !get_bit(&self.leaves, closed) {
+                    return Err(invalid());
+                }
+                closed += 1;
+                previous = None;
+                if closed > edges && bit + 1 != bits {
+                    return Err(invalid());
+                }
+            } else {
+                let label = *self.labels.get(edges).ok_or_else(invalid)?;
+                if previous.is_some_and(|before| before >= label) {
+                    return Err(invalid());
+                }
+                previous = Some(label);
+                edges += 1;
+            }
+        }
+        if closed != nodes || edges != self.labels.len() {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+fn zero_padding(bitmap: &[u64], bits: usize) -> bool {
+    bitmap.len() <= bits.div_ceil(64)
+        && (bitmap.len() <= bits / 64 || bitmap.last().is_some_and(|word| word >> (bits % 64) == 0))
 }
 
 fn write_words(out: &mut Vec<u8>, words: &[u64]) {
@@ -397,11 +446,7 @@ fn write_words(out: &mut Vec<u8>, words: &[u64]) {
 }
 
 fn read_words(cur: &mut crate::mrs::Cursor<'_>) -> Result<Vec<u64>, FormatError> {
-    let len = cur.i64()?;
-    if len < 1 {
-        return Err(FormatError::new("length is invalid"));
-    }
-    let len = usize::try_from(len).map_err(|_| FormatError::new("length is invalid"))?;
+    let len = cur.count()?;
     if len > cur.remaining() / 8 {
         return Err(FormatError::new("unexpected end of data"));
     }
@@ -437,10 +482,6 @@ impl DomainSetBuilder {
             *first = "+".to_string();
         }
         self.keys.push(reverse_runes(&parts.join(".")));
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.keys.is_empty()
     }
 
     pub fn build(self) -> Option<DomainSet> {
@@ -617,7 +658,6 @@ mod tests {
         ] {
             assert!(builder.insert(bad).is_err(), "{bad:?}");
         }
-        assert!(builder.is_empty());
         assert!(builder.build().is_none());
     }
 
@@ -632,6 +672,40 @@ mod tests {
         for cut in 0..buf.len() {
             let _ = DomainSet::read_bin(buf.get(..cut).unwrap());
         }
+    }
+
+    #[test]
+    fn bin_rejects_inconsistent_nodes_and_repeated_edges() {
+        let checks: [fn(&mut DomainSet); 5] = [
+            |set| set.label_bitmap[0] ^= 1,
+            |set| set.label_bitmap.push(0),
+            |set| set.leaves[0] |= 1 << 63,
+            |set| set.leaves[0] &= !(1 << 2),
+            |set| set.labels[1] = set.labels[0],
+        ];
+        for change in checks {
+            let mut set = build(&["a", "b"]);
+            change(&mut set);
+            let mut bytes = Vec::new();
+            set.write_bin(&mut bytes);
+            assert!(DomainSet::read_bin(&bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn binary_domain_set_enumerates_a_deep_branch() {
+        let key = vec![b'a'; 4096];
+        let set = DomainSet::from_keys(vec![key.clone()]).unwrap();
+        let mut bytes = Vec::new();
+        set.write_bin(&mut bytes);
+        let set = DomainSet::read_bin(&bytes).unwrap().0;
+        let mut count = 0;
+        set.foreach(|domain| {
+            assert_eq!(domain.as_bytes(), key);
+            count += 1;
+            true
+        });
+        assert_eq!(count, 1);
     }
 
     #[test]

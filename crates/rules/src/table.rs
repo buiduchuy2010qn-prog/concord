@@ -5,7 +5,7 @@ use crate::kind::RuleKind;
 pub(crate) struct RuleTable {
     kinds: Box<[RuleKind]>,
     targets: Box<[u16]>,
-    offsets: Box<[u32]>,
+    offsets: Box<[usize]>,
     arena: Box<str>,
 }
 
@@ -24,13 +24,16 @@ impl RuleTable {
 
     pub(crate) fn payload(&self, idx: u32) -> Option<&str> {
         let at = idx as usize;
-        let start = *self.offsets.get(at)? as usize;
-        let end = *self.offsets.get(at + 1)? as usize;
+        let start = *self.offsets.get(at)?;
+        let end = *self.offsets.get(at + 1)?;
         self.arena.get(start..end)
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.kinds.len() + self.targets.len() * 2 + self.offsets.len() * 4 + self.arena.len()
+        self.kinds.len()
+            + self.targets.len() * 2
+            + self.offsets.len() * size_of::<usize>()
+            + self.arena.len()
     }
 }
 
@@ -38,15 +41,19 @@ impl RuleTable {
 pub(crate) struct TableBuilder {
     kinds: Vec<RuleKind>,
     targets: Vec<u16>,
-    offsets: Vec<u32>,
+    offsets: Vec<usize>,
     arena: String,
 }
 
 impl TableBuilder {
+    pub(crate) fn len(&self) -> usize {
+        self.kinds.len()
+    }
+
     pub(crate) fn payload(&self, idx: u32) -> Option<&str> {
         let at = idx as usize;
-        let start = *self.offsets.get(at)? as usize;
-        let end = *self.offsets.get(at + 1)? as usize;
+        let start = *self.offsets.get(at)?;
+        let end = *self.offsets.get(at + 1)?;
         self.arena.get(start..end)
     }
 
@@ -57,7 +64,7 @@ impl TableBuilder {
         self.kinds.push(kind);
         self.targets.push(target);
         self.arena.push_str(payload);
-        self.offsets.push(self.arena.len() as u32);
+        self.offsets.push(self.arena.len());
     }
 
     pub(crate) fn finish(mut self) -> RuleTable {
@@ -70,5 +77,16 @@ impl TableBuilder {
             offsets: self.offsets.into_boxed_slice(),
             arena: self.arena.into_boxed_str(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn payload_offsets_span_any_string_length() {
+        let builder = TableBuilder::default();
+        let _: &Vec<usize> = &builder.offsets;
     }
 }

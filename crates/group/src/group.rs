@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,6 +13,7 @@ use concord_platform::is_local_exhaustion;
 use indexmap::IndexMap;
 use tokio::time::Instant;
 
+use crate::TestUrl;
 use crate::check::Check;
 use crate::health::{HealthWatch, NodeHealth, StatusRanges};
 pub use crate::members::{Emptiness, Members};
@@ -79,7 +81,7 @@ impl Pick {
 pub(crate) struct GroupParts {
     pub name: Arc<str>,
     pub policy: Policy,
-    pub url: String,
+    pub url: TestUrl,
     pub expected_text: String,
     pub expected: StatusRanges,
     pub disable_udp: bool,
@@ -127,7 +129,8 @@ pub struct Group {
     members: ArcSwap<Members>,
     next_members_id: AtomicU64,
     health_watch: Arc<HealthWatch>,
-    rebuild: Mutex<()>,
+    // Also guards a saved pick awaiting the first external provider contents.
+    rebuild: Mutex<Option<String>>,
     health: NodeHealth,
     fast: Mutex<FastState>,
     fail: Mutex<FailState>,
@@ -150,7 +153,7 @@ impl Group {
             next_members_id: AtomicU64::new(1),
             health_watch: HealthWatch::new(),
             parts,
-            rebuild: Mutex::new(()),
+            rebuild: Mutex::default(),
             health: NodeHealth::default(),
             fast: Mutex::new(FastState::default()),
             fail: Mutex::new(FailState::default()),
@@ -183,7 +186,7 @@ impl Group {
         &self.health
     }
 
-    pub fn url(&self) -> &str {
+    pub fn url(&self) -> &TestUrl {
         &self.parts.url
     }
 
@@ -280,14 +283,54 @@ impl Group {
         if self.is_current(&current) {
             return current;
         }
-        let _guard = lock(&self.rebuild);
+        let mut pending = lock(&self.rebuild);
         let current = self.members.load_full();
         if self.is_current(&current) {
             return current;
         }
         let next = Arc::new(self.compute());
+        if let Some(pick) = pending.as_deref() {
+            if self.lists(&next, pick) {
+                self.parts
+                    .shared
+                    .selections
+                    .restore_provider_pick(&self.parts.name, pick);
+                *pending = None;
+            } else if !self.awaiting_provider(&next) {
+                *pending = None;
+            }
+        }
         self.members.store(next.clone());
         next
+    }
+
+    pub(crate) fn lists(&self, members: &Members, proxy: &str) -> bool {
+        members.find(proxy).is_some()
+            || (members.emptiness() == Emptiness::Fallback
+                && self.empty_fallback().name().as_ref() == proxy)
+    }
+
+    fn awaiting_provider(&self, members: &Members) -> bool {
+        self.parts
+            .uses
+            .iter()
+            .zip(members.versions())
+            .any(|(p, version)| p.is_external() && *version == 0)
+    }
+
+    pub(crate) fn restore_pick(&self, proxy: &str) -> bool {
+        let members = self.members();
+        if self.lists(&members, proxy) {
+            return true;
+        }
+        if self.awaiting_provider(&members) {
+            *lock(&self.rebuild) = Some(proxy.to_owned());
+        }
+        false
+    }
+
+    pub(crate) fn cancel_pending_pick(&self) {
+        *lock(&self.rebuild) = None;
     }
 
     fn is_current(&self, members: &Members) -> bool {
@@ -431,20 +474,21 @@ impl Group {
         out
     }
 
-    /// The names the host lists: the members, or the empty fallback standing in
+    /// The members the host lists: the members, or the empty fallback standing in
     /// for none, or nothing when the group refuses.
+    pub(crate) fn listed<'a>(&self, members: &'a Members) -> Cow<'a, [Node]> {
+        match members.emptiness() {
+            Emptiness::NotEmpty => members.nodes().into(),
+            Emptiness::Fallback => vec![Node::Leaf(self.parts.empty_fallback.clone())].into(),
+            Emptiness::Quarantined => Vec::new().into(),
+        }
+    }
+
     pub fn listing(&self, members: &Members) -> Vec<Arc<str>> {
         #[cfg(test)]
         LISTING_CALLS.with(|calls| calls.set(calls.get() + 1));
-        match members.emptiness() {
-            Emptiness::NotEmpty => members
-                .nodes()
-                .iter()
-                .map(|node| node.name().clone())
-                .collect(),
-            Emptiness::Fallback => vec![self.parts.empty_fallback.name().clone()],
-            Emptiness::Quarantined => Vec::new(),
-        }
+        let listed = self.listed(members);
+        listed.iter().map(|node| node.name().clone()).collect()
     }
 
     pub fn pick(self: &Arc<Self>, flow: &FlowMeta, host: Option<&str>, touch: Touch) -> Pick {
@@ -557,7 +601,7 @@ impl Group {
 
     fn url_test_pick(&self, members: &Arc<Members>, tolerance: u16) -> Node {
         let shared = &self.parts.shared;
-        let url = self.parts.url.as_str();
+        let url = &self.parts.url;
         let members_id = members.id();
         let mut state = lock(&self.fast);
         let pin = shared.selections.get(&self.parts.name);
@@ -607,7 +651,7 @@ impl Group {
         previous: &mut Option<Node>,
         nodes: &[Node],
         pin: Option<&str>,
-        url: &str,
+        url: &TestUrl,
         tolerance: u16,
     ) -> Node {
         if let Some(pin) = pin
@@ -687,7 +731,8 @@ impl Group {
     /// Counts a failed dial through this group. True when enough failed within
     /// the test window, or one was refused outright, that the group should test
     /// its members now. Running out of descriptors or memory says nothing about
-    /// the members, and a test would only ask for more.
+    /// the members, and a test would only ask for more; nor does a dial that was
+    /// kept off a node.
     pub(crate) fn dial_failed(&self, child: Option<OutboundKind>, err: &io::Error) -> bool {
         if child.is_some_and(|kind| {
             matches!(
@@ -699,8 +744,10 @@ impl Group {
                     | OutboundKind::Pass
                     | OutboundKind::PassRule
             )
-        }) || matches!(CoreError::of(err), Some(CoreError::UdpUnsupported(_)))
-            || is_local_exhaustion(err)
+        }) || matches!(
+            CoreError::of(err),
+            Some(CoreError::UdpUnsupported(_) | CoreError::BarredNode(_))
+        ) || is_local_exhaustion(err)
         {
             return false;
         }

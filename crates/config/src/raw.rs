@@ -27,6 +27,8 @@ pub struct RawConfig {
     pub tun: Map,
     pub sniffer: Map,
     pub ntp: Map,
+    /// As written, with no defaults: a network is joined only when its section is there.
+    pub mesh: Map,
     pub geox_url: Map,
     pub profile: Map,
     pub experimental: Map,
@@ -39,7 +41,7 @@ pub struct RawConfig {
 
 impl Default for RawConfig {
     fn default() -> Self {
-        RawConfig::from_document(ParsedDocument::default()).unwrap_or_else(|_| RawConfig::bare())
+        RawConfig::bare()
     }
 }
 
@@ -136,31 +138,73 @@ pub(crate) fn asks_for_something(value: &Value) -> bool {
     }
 }
 
-/// An unknown key whose value defines an anchor is a template, which mihomo ignores once its
-/// aliases are expanded, so it is dropped without a warning.
-fn section_user_keys(
-    report: &mut LoadReport,
-    name: &str,
-    user: &mut Map,
-    tiers: &Tiers,
-    templates: &HashSet<String>,
-) {
-    user.retain(|key, value| match tiers.of(key) {
-        Some(Tier::T2) if asks_for_something(value) => {
-            report.warn(
-                "unsupported_key",
-                format!("{name}.{key}"),
-                unsupported_message(name, key),
-            );
-            true
+/// The segments of a `keys::SECTIONS` name; a key holding a dot is never one of them.
+fn section_path(name: &str) -> impl Iterator<Item = &str> {
+    name.split('.').filter(|part| !part.is_empty())
+}
+
+/// Whether `key` is a field of the fixed section at `path`; `None` where names are the user's.
+fn known_section_key(path: &[String], key: &str) -> Option<bool> {
+    let at = |name: &str| section_path(name).eq(path.iter().map(String::as_str));
+    if let Some((_, tiers)) = keys::SECTIONS.iter().find(|(name, _)| at(name)) {
+        return Some(tiers.of(key).is_some());
+    }
+    let (_, is_field) = keys::FIELD_SECTIONS.iter().find(|(name, _)| at(name))?;
+    Some(is_field(key))
+}
+
+/// Reports the keys of `user`, the section `top`, and of the sections nested in it.
+fn section_warnings(report: &mut LoadReport, top: &str, user: &Map) {
+    for (name, tiers) in keys::SECTIONS {
+        let mut parts = section_path(name);
+        if parts.next() != Some(top) {
+            continue;
         }
-        None if templates.contains(&format!("{name}.{key}")) => false,
-        None => {
-            report.warn("unknown_key", format!("{name}.{key}"), "unknown key");
-            true
+        let nested = parts.try_fold(user, |map, part| match map.get(part) {
+            Some(Value::Object(inner)) => Some(inner),
+            _ => None,
+        });
+        if let Some(map) = nested {
+            section_user_keys(report, name, map, tiers);
         }
-        _ => true,
-    });
+    }
+}
+
+/// Drops unknown keys whose value defined an anchor, once aliases have expanded.
+pub(crate) fn strip_anchored_templates(root: &mut Map, templates: &HashSet<Vec<String>>) {
+    fn walk(map: &mut Map, path: &mut Vec<String>, templates: &HashSet<Vec<String>>) {
+        map.retain(|key, value| {
+            let Some(known) = known_section_key(path, key) else {
+                return true;
+            };
+            path.push(key.clone());
+            let keep = known || !templates.contains(path);
+            if keep && let Value::Object(child) = value {
+                walk(child, path, templates);
+            }
+            path.pop();
+            keep
+        });
+    }
+    if !templates.is_empty() {
+        walk(root, &mut Vec::with_capacity(3), templates);
+    }
+}
+
+fn section_user_keys(report: &mut LoadReport, name: &str, user: &Map, tiers: &Tiers) {
+    for (key, value) in user {
+        match tiers.of(key) {
+            Some(Tier::T2) if asks_for_something(value) => {
+                report.warn(
+                    "unsupported_key",
+                    format!("{name}.{key}"),
+                    unsupported_message(name, key),
+                );
+            }
+            None => report.warn("unknown_key", format!("{name}.{key}"), "unknown key"),
+            _ => {}
+        }
+    }
 }
 
 fn unsupported_message(section: &str, key: &str) -> &'static str {
@@ -195,6 +239,7 @@ impl RawConfig {
             tun: keys::tun_defaults(),
             sniffer: keys::sniffer_defaults(),
             ntp: keys::ntp_defaults(),
+            mesh: Map::new(),
             geox_url: keys::geox_defaults(),
             profile: keys::profile_defaults(),
             experimental: keys::experimental_defaults(),
@@ -206,7 +251,8 @@ impl RawConfig {
         }
     }
 
-    pub fn from_document(doc: ParsedDocument) -> Result<RawConfig> {
+    pub fn from_document(mut doc: ParsedDocument) -> Result<RawConfig> {
+        strip_anchored_templates(&mut doc.root, &doc.anchored);
         let mut raw = RawConfig::bare();
         let mut scalars = Map::new();
         raw.lines = doc.lines;
@@ -240,19 +286,20 @@ impl RawConfig {
                 }
                 "hosts" => raw.hosts = expect_map(value, "hosts")?,
                 name @ ("dns" | "tun" | "sniffer" | "ntp" | "geox-url" | "profile") => {
-                    raw.section(name, value, &doc.anchored)?;
+                    raw.section(name, value)?;
                 }
-                "experimental" => {
-                    let user = expect_map(value, "experimental")?;
-                    raw.experimental = keys::overlay(&keys::experimental_defaults(), user);
+                "mesh" => {
+                    raw.mesh = expect_map(value, "mesh")?;
+                    section_warnings(&mut raw.report, "mesh", &raw.mesh);
                 }
-                "tls" => {
-                    let user = expect_map(value, "tls")?;
-                    raw.tls = keys::overlay(&keys::tls_defaults(), user);
-                }
-                "mitm" => {
-                    let user = expect_map(value, "mitm")?;
-                    raw.mitm = keys::overlay(&keys::mitm_defaults(), user);
+                name @ ("experimental" | "tls" | "mitm") => {
+                    let user = expect_map(value, name)?;
+                    let (slot, defaults) = match name {
+                        "experimental" => (&mut raw.experimental, keys::experimental_defaults()),
+                        "tls" => (&mut raw.tls, keys::tls_defaults()),
+                        _ => (&mut raw.mitm, keys::mitm_defaults()),
+                    };
+                    *slot = keys::overlay(&defaults, user);
                 }
                 other => match keys::TOP.of(other) {
                     Some(Tier::T0 | Tier::T1 | Tier::Inert) => {
@@ -268,8 +315,6 @@ impl RawConfig {
                         }
                         raw.extra.insert(key, value);
                     }
-                    // Kept, it would return in the overlay as a plain map that no longer reads as a template.
-                    None if doc.anchored.contains(other) => {}
                     None => {
                         raw.report.warn("unknown_key", other, "unknown key");
                         raw.extra.insert(key, value);
@@ -282,33 +327,52 @@ impl RawConfig {
         Ok(raw)
     }
 
-    fn section(&mut self, name: &str, value: Value, templates: &HashSet<String>) -> Result<()> {
-        let mut user = expect_map(value, name)?;
-        let (slot, defaults, tiers) = match name {
-            "dns" => (&mut self.dns, keys::dns_defaults(), &keys::DNS),
-            "tun" => (&mut self.tun, keys::tun_defaults(), &keys::TUN),
-            "sniffer" => (&mut self.sniffer, keys::sniffer_defaults(), &keys::SNIFFER),
-            "ntp" => (&mut self.ntp, keys::ntp_defaults(), &keys::NTP),
-            "geox-url" => (&mut self.geox_url, keys::geox_defaults(), &keys::GEOX),
-            _ => (&mut self.profile, keys::profile_defaults(), &keys::PROFILE),
+    fn section(&mut self, name: &str, value: Value) -> Result<()> {
+        let user = expect_map(value, name)?;
+        let (slot, defaults) = match name {
+            "dns" => (&mut self.dns, keys::dns_defaults()),
+            "tun" => (&mut self.tun, keys::tun_defaults()),
+            "sniffer" => (&mut self.sniffer, keys::sniffer_defaults()),
+            "ntp" => (&mut self.ntp, keys::ntp_defaults()),
+            "geox-url" => (&mut self.geox_url, keys::geox_defaults()),
+            _ => (&mut self.profile, keys::profile_defaults()),
         };
-        section_user_keys(&mut self.report, name, &mut user, tiers, templates);
-        if name == "dns"
-            && let Some(Value::Object(filter)) = user.get_mut("fallback-filter")
-        {
-            section_user_keys(
-                &mut self.report,
-                "dns.fallback-filter",
-                filter,
-                &keys::FALLBACK_FILTER_TIERS,
-                templates,
-            );
-        }
+        section_warnings(&mut self.report, name, &user);
         *slot = keys::overlay(&defaults, user);
         if name == "sniffer" {
             stringify_sniff_ports(slot);
         }
         Ok(())
+    }
+
+    fn sections(&self) -> [(&'static str, &Map); 9] {
+        [
+            ("dns", &self.dns),
+            ("tun", &self.tun),
+            ("sniffer", &self.sniffer),
+            ("ntp", &self.ntp),
+            ("geox-url", &self.geox_url),
+            ("profile", &self.profile),
+            ("experimental", &self.experimental),
+            ("tls", &self.tls),
+            ("mitm", &self.mitm),
+        ]
+    }
+
+    fn sub_rules_json(&self) -> Option<Value> {
+        (!self.sub_rules.is_empty()).then(|| {
+            Value::Object(
+                self.sub_rules
+                    .iter()
+                    .map(|(name, rules)| {
+                        (
+                            name.clone(),
+                            Value::Array(rules.iter().cloned().map(Value::String).collect()),
+                        )
+                    })
+                    .collect(),
+            )
+        })
     }
 
     fn json_with(&self, heavy: bool) -> Value {
@@ -317,21 +381,7 @@ impl RawConfig {
         out.insert("rule-providers".into(), named_json(&self.rule_providers));
         out.insert(
             "sub-rules".into(),
-            if self.sub_rules.is_empty() {
-                Value::Null
-            } else {
-                Value::Object(
-                    self.sub_rules
-                        .iter()
-                        .map(|(name, rules)| {
-                            (
-                                name.clone(),
-                                Value::Array(rules.iter().cloned().map(Value::String).collect()),
-                            )
-                        })
-                        .collect(),
-                )
-            },
+            self.sub_rules_json().unwrap_or(Value::Null),
         );
         if heavy {
             out.insert(
@@ -363,18 +413,11 @@ impl RawConfig {
             }
         }
         out.insert("hosts".into(), Value::Object(self.hosts.clone()));
-        for (name, section) in [
-            ("dns", &self.dns),
-            ("tun", &self.tun),
-            ("sniffer", &self.sniffer),
-            ("ntp", &self.ntp),
-            ("geox-url", &self.geox_url),
-            ("profile", &self.profile),
-            ("experimental", &self.experimental),
-            ("tls", &self.tls),
-            ("mitm", &self.mitm),
-        ] {
+        for (name, section) in self.sections() {
             out.insert(name.into(), Value::Object(section.clone()));
+        }
+        if !self.mesh.is_empty() {
+            out.insert("mesh".into(), Value::Object(self.mesh.clone()));
         }
         for (key, value) in &self.extra {
             out.insert(key.clone(), value.clone());
@@ -388,10 +431,6 @@ impl RawConfig {
 
     pub fn to_json_light(&self) -> Value {
         self.json_with(false)
-    }
-
-    pub fn to_yaml(&self) -> String {
-        raw_to_yaml(self)
     }
 }
 
@@ -426,32 +465,15 @@ pub fn raw_to_yaml(raw: &RawConfig) -> String {
             yaml::write_entry(&mut out, key, &named_json(items));
         }
     }
-    if !raw.sub_rules.is_empty() {
-        let map: Map = raw
-            .sub_rules
-            .iter()
-            .map(|(name, rules)| {
-                (
-                    name.clone(),
-                    Value::Array(rules.iter().cloned().map(Value::String).collect()),
-                )
-            })
-            .collect();
-        yaml::write_entry(&mut out, "sub-rules", &Value::Object(map));
+    if let Some(sub_rules) = raw.sub_rules_json() {
+        yaml::write_entry(&mut out, "sub-rules", &sub_rules);
     }
     yaml::write_entry(&mut out, "hosts", &Value::Object(raw.hosts.clone()));
-    for (name, section) in [
-        ("dns", &raw.dns),
-        ("tun", &raw.tun),
-        ("sniffer", &raw.sniffer),
-        ("ntp", &raw.ntp),
-        ("geox-url", &raw.geox_url),
-        ("profile", &raw.profile),
-        ("experimental", &raw.experimental),
-        ("tls", &raw.tls),
-        ("mitm", &raw.mitm),
-    ] {
+    for (name, section) in raw.sections() {
         yaml::write_entry(&mut out, name, &Value::Object(section.clone()));
+    }
+    if !raw.mesh.is_empty() {
+        yaml::write_entry(&mut out, "mesh", &Value::Object(raw.mesh.clone()));
     }
     for (key, value) in &raw.extra {
         yaml::write_entry(&mut out, key, value);
@@ -483,12 +505,19 @@ pub fn parse_raw_str(text: &str) -> Result<RawConfig> {
     RawConfig::from_document(yaml::parse_document(text)?)
 }
 
-pub fn parse_raw_with_key(bytes: &[u8], age_secret_key: Option<&str>) -> Result<RawConfig> {
+pub(crate) fn parse_encrypted_document(
+    bytes: &[u8],
+    age_secret_key: Option<&str>,
+) -> Result<ParsedDocument> {
     let keys: Vec<&str> = age_secret_key.into_iter().collect();
     let plain = crypt::decrypt_config(bytes, &keys)?;
     let text = std::str::from_utf8(&plain)
         .map_err(|_| ConfigError::new("yaml: invalid leading UTF-8 octet"))?;
-    parse_raw_str(text)
+    yaml::parse_document(text.strip_prefix('\u{feff}').unwrap_or(text))
+}
+
+pub fn parse_raw_with_key(bytes: &[u8], age_secret_key: Option<&str>) -> Result<RawConfig> {
+    RawConfig::from_document(parse_encrypted_document(bytes, age_secret_key)?)
 }
 
 pub fn parse_raw(bytes: &[u8]) -> Result<RawConfig> {

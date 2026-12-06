@@ -30,9 +30,9 @@ pub(super) fn parse_ss(f: &mut Fields<'_>, caps: &Capabilities) -> R<SsOpts> {
                 .opt_string("host")?
                 .unwrap_or_else(|| "bing.com".to_string());
             if mode != "tls" && mode != "http" {
-                return Err(Fail::Hard(ConfigError::new(format!(
-                    "ss {server}:{port} obfs mode error: {mode}"
-                ))));
+                return Err(Fail::Hard(ConfigError::new(
+                    "'plugin-opts.mode': obfs mode error",
+                )));
             }
             Some(SsPlugin::Obfs { mode, host })
         }
@@ -41,18 +41,15 @@ pub(super) fn parse_ss(f: &mut Fields<'_>, caps: &Capabilities) -> R<SsOpts> {
             let plugin = websocket_plugin(&mut o, caps, plugin_name == "gost-plugin").map_err(
                 |failure| match failure {
                     Fail::Hard(error) if plugin_name == "gost-plugin" => {
-                        Fail::Hard(error.prefixed(&format!(
-                            "ss {server}:{port} initialize gost-plugin error: "
-                        )))
+                        Fail::Hard(error.prefixed("initialize gost-plugin error: "))
                     }
                     other => other,
                 },
             )?;
             if plugin.mode != "websocket" {
-                return Err(Fail::Hard(ConfigError::new(format!(
-                    "ss {server}:{port} obfs mode error: {}",
-                    plugin.mode
-                ))));
+                return Err(Fail::Hard(ConfigError::new(
+                    "'plugin-opts.mode': obfs mode error",
+                )));
             }
             Some(if plugin_name == "gost-plugin" {
                 SsPlugin::Gost(Box::new(plugin))
@@ -61,11 +58,10 @@ pub(super) fn parse_ss(f: &mut Fields<'_>, caps: &Capabilities) -> R<SsOpts> {
             })
         }
         "jls" => Some(SsPlugin::Jls(jls_plugin(plugin_fields(&plugin_map))?)),
-        "shadow-tls" => Some(SsPlugin::ShadowTls(shadow_tls_opts(
-            plugin_fields(&plugin_map),
-            &format!("ss {server}:{port}"),
-        )?)),
-        other => return quarantine(format!("unknown shadowsocks plugin '{other}'")),
+        "shadow-tls" => Some(SsPlugin::ShadowTls(shadow_tls_opts(plugin_fields(
+            &plugin_map,
+        ))?)),
+        _ => return quarantine("'plugin': unknown shadowsocks plugin"),
     };
     Ok(SsOpts {
         server,

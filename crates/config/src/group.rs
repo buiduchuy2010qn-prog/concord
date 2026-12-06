@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use concord_common::TestUrl;
 use indexmap::IndexMap;
 use serde_json::Value;
 
@@ -72,9 +73,7 @@ pub struct GroupDef {
     pub proxies: Vec<String>,
     pub use_providers: Vec<String>,
     pub use_position: IndexMap<String, i32>,
-    pub url: String,
-    /// Only a nonempty YAML string overrides the runtime's test URL.
-    pub explicit_url: Option<String>,
+    pub url: Option<TestUrl>,
     pub interval: u32,
     /// Kept before group defaults; base-0 strings and floats are not decimal zero here.
     pub interval_is_zero: bool,
@@ -191,8 +190,7 @@ pub fn parse_group(map: &Map) -> Result<GroupDef> {
     if name.is_empty() || type_name.is_empty() {
         return Err(format_error());
     }
-    let decode =
-        |err: ConfigError| ConfigError::new(format!("format error: {name}: {}", err.message));
+    let decode = |err: ConfigError| ConfigError::new(format!("format error: {name}: {err}"));
     let include_all = f.boolean("include-all").map_err(decode)?;
     let mut use_position = IndexMap::new();
     if let Some(positions) = f.object("use-position").map_err(decode)? {
@@ -207,13 +205,13 @@ pub fn parse_group(map: &Map) -> Result<GroupDef> {
             use_position.insert(provider.clone(), index);
         }
     }
+    let url = f.exact_string("url").map_err(decode)?;
     let mut def = GroupDef {
         name: name.clone(),
         proxies: f.strings("proxies").map_err(decode)?,
         use_providers: f.strings("use").map_err(decode)?,
         use_position,
-        url: f.string("url").map_err(decode)?,
-        explicit_url: explicit_text(map, "url").map(str::to_string),
+        url: url.and_then(TestUrl::new),
         interval: f.u32("interval").map_err(decode)?,
         interval_is_zero: interval_is_zero(map),
         timeout: f.u32("timeout").map_err(decode)?,
@@ -285,11 +283,11 @@ pub fn parse_group(map: &Map) -> Result<GroupDef> {
     ] {
         if !text.is_empty() {
             filter::validate(text)
-                .map_err(|err| ConfigError::new(format!("{name}: {key}: {}", err.message)))?;
+                .map_err(|err| ConfigError::new(format!("{name}: {key}: {err}")))?;
         }
     }
-    parse_unsigned_ranges(&def.expected_status, u64::from(u16::MAX))
-        .map_err(|err| ConfigError::new(format!("{name}: {}", err.message)))?;
+    parse_unsigned_ranges::<u16>(&def.expected_status)
+        .map_err(|err| ConfigError::new(format!("{name}: {err}")))?;
     def.expected_status = match def.expected_status.trim() {
         "" => "*".to_string(),
         text => text.to_string(),
@@ -302,14 +300,18 @@ pub fn parse_group(map: &Map) -> Result<GroupDef> {
 }
 
 impl GroupDef {
-    pub(crate) fn global(proxies: &[ProxyDef], groups: &[GroupDef], url: &str) -> Self {
+    pub(crate) fn global(
+        proxies: &[ProxyDef],
+        groups: &[GroupDef],
+        extra_builtins: &[&str],
+    ) -> Self {
         let mut members = vec!["DIRECT".to_string(), "REJECT".to_string()];
+        members.extend(extra_builtins.iter().map(|name| (*name).to_string()));
         members.extend(proxies.iter().map(|p| p.name.clone()));
         members.extend(groups.iter().map(|g| g.name.clone()));
         GroupDef {
             name: "GLOBAL".to_string(),
             proxies: members,
-            url: url.to_string(),
             interval_is_zero: true,
             empty_fallback: "COMPATIBLE".to_string(),
             lazy: true,
@@ -434,17 +436,17 @@ mod tests {
     #[test]
     fn relay_and_unknown_types_are_rejected() {
         let err = group(json!({"name": "r", "type": "relay", "proxies": ["a"]})).unwrap_err();
-        assert!(err.message.contains("relay type was removed"), "{err}");
+        assert!(err.message().contains("relay type was removed"), "{err}");
         assert!(group(json!({"name": "r", "type": "magic"})).is_err());
         assert_eq!(
-            group(json!({"type": "select"})).unwrap_err().message,
+            group(json!({"type": "select"})).unwrap_err().message(),
             "format error"
         );
     }
 
     #[test]
     fn a_field_that_does_not_decode_names_the_group_and_the_key() {
-        let message = |value| group(value).unwrap_err().message;
+        let message = |value| group(value).unwrap_err().to_string();
         assert_eq!(
             message(json!({"name": "g", "type": "select", "interval": "abc"})),
             "format error: g: 'interval' expected type 'uint32', got unconvertible type 'string'"

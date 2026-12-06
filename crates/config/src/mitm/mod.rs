@@ -120,7 +120,7 @@ pub struct MitmSection {
     pub module_language: String,
 }
 
-/// Budgets as written; zero or less keeps the engine's default.
+/// Limits as written; zero or less keeps the engine's default.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", default)]
 pub struct MitmLimits {

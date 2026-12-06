@@ -4,17 +4,8 @@ use concord_config::rule::{Cond, NetworkKind, RuleDef, UidRange};
 
 use crate::kind::RuleKind;
 
-const COMMA_IN_PAYLOAD: &[&str] = &[
-    "NOT",
-    "OR",
-    "AND",
-    "SUB-RULE",
-    "DOMAIN-REGEX",
-    "PROCESS-NAME-REGEX",
-    "PROCESS-PATH-REGEX",
-];
-
-/// The payload field of a rule line, split the way mihomo splits it.
+/// The payload field of a rule line, split the way mihomo splits it. Only a
+/// `SUB-RULE` line reaches it with a payload that holds commas.
 pub(crate) fn raw_payload(text: &str) -> String {
     let items: Vec<&str> = text.split(',').map(|part| part.trim_matches(' ')).collect();
     let Some(first) = items.first() else {
@@ -24,7 +15,7 @@ pub(crate) fn raw_payload(text: &str) -> String {
     if items.len() < 2 || kind == "MATCH" {
         return String::new();
     }
-    if COMMA_IN_PAYLOAD.contains(&kind.as_str()) {
+    if kind == "SUB-RULE" {
         let end = items.len() - 1;
         return items.get(1..end).unwrap_or_default().join(",");
     }
@@ -52,17 +43,17 @@ fn part(cond: &Cond) -> String {
     )
 }
 
-/// The payload of a condition that has no rule line of its own: a child of a
-/// logic rule.
+/// The canonical payload of a condition: the top-level domain tables, the lone match
+/// nodes and the children of a logic rule all read this one value.
 pub(crate) fn cond_payload(cond: &Cond) -> String {
     match cond {
         Cond::Domain(p)
         | Cond::DomainSuffix(p)
         | Cond::DomainKeyword(p)
+        | Cond::DomainWildcard(p)
         | Cond::GeoIp(p)
         | Cond::SrcGeoIp(p) => p.to_lowercase(),
         Cond::DomainRegex(p)
-        | Cond::DomainWildcard(p)
         | Cond::GeoSite(p)
         | Cond::IpAsn(p)
         | Cond::SrcIpAsn(p)
@@ -104,12 +95,9 @@ fn logic(children: &[Cond], separator: &str) -> String {
 
 /// What `Payload()` returns for a top-level rule.
 pub(crate) fn rule_payload(def: &RuleDef) -> String {
-    let raw = raw_payload(&def.text);
     match &def.cond {
-        Cond::Domain(_) | Cond::DomainSuffix(_) | Cond::DomainKeyword(_) => raw.to_lowercase(),
-        Cond::GeoIp(_) | Cond::SrcGeoIp(_) => raw.to_lowercase(),
-        Cond::InType(_) => raw.to_uppercase(),
-        Cond::DomainWildcard(p) => p.clone(),
+        Cond::GeoIp(_) | Cond::SrcGeoIp(_) => raw_payload(&def.text).to_lowercase(),
+        Cond::InType(_) => raw_payload(&def.text).to_uppercase(),
         Cond::IpCidr(c) | Cond::IpCidr6(c) | Cond::SrcIpCidr(c) => c.to_string(),
         Cond::Network(_)
         | Cond::UrlRegex(_)
@@ -117,9 +105,17 @@ pub(crate) fn rule_payload(def: &RuleDef) -> String {
         | Cond::And(_)
         | Cond::Or(_)
         | Cond::Not(_)
+        | Cond::Domain(_)
+        | Cond::DomainSuffix(_)
+        | Cond::DomainKeyword(_)
+        | Cond::DomainWildcard(_)
+        | Cond::DomainRegex(_)
+        | Cond::ProcessNameRegex(_)
+        | Cond::ProcessPathRegex(_)
         | Cond::Match => cond_payload(&def.cond),
-        _ if raw.is_empty() => cond_payload(&def.cond),
-        _ => raw,
+        _ => Some(raw_payload(&def.text))
+            .filter(|raw| !raw.is_empty())
+            .unwrap_or_else(|| cond_payload(&def.cond)),
     }
 }
 
@@ -150,6 +146,15 @@ mod tests {
         assert_eq!(payload("RULE-SET,ads,REJECT"), "ads");
         assert_eq!(payload("MATCH,PROXY"), "");
         assert_eq!(payload("PROCESS-NAME,Curl,DIRECT"), "Curl");
+    }
+
+    #[test]
+    fn a_classical_entry_shows_its_whole_regex() {
+        use concord_config::rule::parse_entry;
+        for kind in ["DOMAIN-REGEX", "PROCESS-NAME-REGEX", "PROCESS-PATH-REGEX"] {
+            let def = parse_entry(&format!("{kind},^a{{1,3}}$")).unwrap();
+            assert_eq!(rule_payload(&def), "^a{1,3}$", "{kind}");
+        }
     }
 
     #[test]

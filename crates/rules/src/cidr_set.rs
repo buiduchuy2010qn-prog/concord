@@ -25,11 +25,7 @@ pub fn read_bin(buf: &[u8]) -> Result<(IpCidrSet, usize), FormatError> {
     if cur.u8()? != 1 {
         return Err(FormatError::new("version is invalid"));
     }
-    let count = cur.i64()?;
-    if count < 1 {
-        return Err(FormatError::new("length is invalid"));
-    }
-    let count = usize::try_from(count).map_err(|_| FormatError::new("length is invalid"))?;
+    let count = cur.count()?;
     if count > cur.remaining() / 32 {
         return Err(FormatError::new("unexpected end of data"));
     }
@@ -39,20 +35,8 @@ pub fn read_bin(buf: &[u8]) -> Result<(IpCidrSet, usize), FormatError> {
         let from = Ipv6Addr::from(cur.array16()?);
         let to = Ipv6Addr::from(cur.array16()?);
         match (from.to_ipv4_mapped(), to.to_ipv4_mapped()) {
-            (Some(from), Some(to)) => {
-                let (from, to) = (u32::from(from), u32::from(to));
-                if from > to {
-                    return Err(FormatError::new("invalid ip range"));
-                }
-                v4.push((from, to));
-            }
-            (None, None) => {
-                let (from, to) = (u128::from(from), u128::from(to));
-                if from > to {
-                    return Err(FormatError::new("invalid ip range"));
-                }
-                v6.push((from, to));
-            }
+            (Some(from), Some(to)) if from <= to => v4.push((u32::from(from), u32::from(to))),
+            (None, None) if from <= to => v6.push((u128::from(from), u128::from(to))),
             _ => return Err(FormatError::new("invalid ip range")),
         }
     }
@@ -90,6 +74,15 @@ mod tests {
         for cut in 0..buf.len() {
             assert!(read_bin(buf.get(..cut).unwrap()).is_err());
         }
+    }
+
+    #[test]
+    fn read_bin_rejects_an_empty_count_and_a_reversed_range() {
+        let header = |count: i64| [&[1u8][..], &count.to_be_bytes()].concat();
+        assert!(read_bin(&header(0)).is_err());
+        let mapped = |last: u8| [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, last];
+        let reversed = [header(1), mapped(2).to_vec(), mapped(1).to_vec()].concat();
+        assert!(read_bin(&reversed).is_err());
     }
 
     #[test]

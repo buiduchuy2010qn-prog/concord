@@ -195,13 +195,18 @@ impl Hosts {
             .filter(|found| found.script.is_none())
         {
             let mut value = found.clone();
-            for _ in 0..64 {
+            let mut visited = std::collections::HashSet::new();
+            visited.insert(domain.to_ascii_lowercase());
+            loop {
                 if is_domain && value.is_domain {
                     return (Some(value), true);
                 }
+                if !value.is_domain || !visited.insert(value.domain.to_ascii_lowercase()) {
+                    break;
+                }
                 match self.trie.search(&value.domain) {
-                    Some(next) => value = next.clone(),
-                    None => break,
+                    Some(next) if next.script.is_none() => value = next.clone(),
+                    _ => break,
                 }
             }
             let shaped = value.is_domain == is_domain;
@@ -313,5 +318,55 @@ mod tests {
         assert_eq!(table.get("localhost").map(Vec::len), Some(2));
         assert!(table.contains_key("nas.lan"));
         assert!(table.contains_key("lo"));
+    }
+
+    #[test]
+    fn alias_search_follows_long_chains_and_stops_on_cycles() {
+        let mut hosts = Hosts::default();
+        hosts
+            .insert_ips("h0.example", vec!["1.2.3.4".parse().unwrap()])
+            .unwrap();
+        for i in 1..=80 {
+            hosts
+                .insert_alias(&format!("h{i}.example"), &format!("h{}.example", i - 1))
+                .unwrap();
+        }
+        assert_eq!(
+            hosts.lookup_ips("h80.example"),
+            Some(vec!["1.2.3.4".parse().unwrap()])
+        );
+
+        let mut cyclic = Hosts::default();
+        cyclic.insert_alias("a.example", "b.example").unwrap();
+        cyclic.insert_alias("b.example", "a.example").unwrap();
+        assert_eq!(cyclic.lookup_ips("a.example"), None);
+    }
+
+    #[test]
+    fn alias_search_stops_before_a_script_entry() {
+        let config = HostsConfig {
+            entries: vec![
+                concord_config::hosts::HostEntry {
+                    domain: "alias.example".into(),
+                    value: ConfigValue::Domain("scripted.example".into()),
+                },
+                concord_config::hosts::HostEntry {
+                    domain: "scripted.example".into(),
+                    value: ConfigValue::Script("custom-dns".into()),
+                },
+            ],
+        };
+        let hosts = Hosts::from_config(&config, false).unwrap();
+        let (value, shaped) = hosts.search("alias.example", false);
+        assert!(!shaped);
+        let value = value.expect("alias entry should be returned unshaped");
+        assert!(value.is_domain);
+        assert_eq!(value.domain, "scripted.example");
+        assert!(value.script.is_none());
+        assert_eq!(hosts.lookup_ips("alias.example"), None);
+        assert_eq!(
+            hosts.script_for("scripted.example").as_deref(),
+            Some("custom-dns")
+        );
     }
 }

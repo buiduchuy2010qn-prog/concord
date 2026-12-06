@@ -2,7 +2,6 @@ use std::collections::HashSet;
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use concord_config::dns::Upstream;
@@ -11,13 +10,13 @@ use hickory_proto::rr::RecordType;
 use hickory_proto::rr::rdata::opt::{ClientSubnet, EdnsCode, EdnsOption};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::dialer::{Cx, UpstreamDialer};
+use crate::dialer::Cx;
 use crate::msg;
-
-pub(crate) const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[async_trait]
 pub(crate) trait Client: Send + Sync {
+    /// Answers or fails by `cx.deadline`. A transport holds that deadline itself, with
+    /// [`by_deadline`]; a client made of others only forwards `cx` and sets no timer.
     async fn exchange(&self, req: &Message, cx: Cx) -> io::Result<Message>;
 
     fn address(&self) -> String;
@@ -37,8 +36,13 @@ pub(crate) fn timed_out() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, TIMED_OUT)
 }
 
-pub(crate) async fn with_timeout<T>(fut: impl Future<Output = io::Result<T>>) -> io::Result<T> {
-    concord_common::timeout::with_timeout(EXCHANGE_TIMEOUT, fut, TIMED_OUT).await
+pub(crate) async fn by_deadline<T>(
+    cx: Cx,
+    fut: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    tokio::time::timeout_at(cx.deadline, fut)
+        .await
+        .unwrap_or_else(|_| Err(timed_out()))
 }
 
 pub(crate) fn with_random_id(req: &Message) -> Message {
@@ -47,9 +51,7 @@ pub(crate) fn with_random_id(req: &Message) -> Message {
     copy
 }
 
-pub(crate) fn decode(bytes: &[u8]) -> io::Result<Message> {
-    Message::from_vec(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
-}
+pub(crate) use crate::msg::decode;
 
 pub(crate) fn encode(msg: &Message) -> io::Result<Vec<u8>> {
     msg.to_vec()
@@ -90,6 +92,17 @@ pub(crate) fn checked(req: &Message, resp: Message) -> io::Result<Message> {
     }
 }
 
+pub(crate) fn checked_with_id(req: &Message, resp: Message) -> io::Result<Message> {
+    if resp.metadata.id == req.metadata.id {
+        checked(req, resp)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "dns response id does not match its query",
+        ))
+    }
+}
+
 /// One framed message over a stream: a two byte length, then the message.
 pub(crate) async fn exchange_framed<S>(io: &mut S, req: &Message) -> io::Result<Message>
 where
@@ -112,35 +125,6 @@ where
         if resp.metadata.id == req.metadata.id && is_answer_to(req, &resp) {
             return Ok(resp);
         }
-    }
-}
-
-/// `ts://<node>`: the node answers from its own resolver; for a tailscale node that is
-/// MagicDNS, then the tailnet's DNS settings.
-pub(crate) struct NodeClient {
-    node: String,
-    dialer: std::sync::Weak<dyn UpstreamDialer>,
-}
-
-impl NodeClient {
-    pub(crate) fn new(node: String, dialer: std::sync::Weak<dyn UpstreamDialer>) -> Self {
-        NodeClient { node, dialer }
-    }
-}
-
-#[async_trait]
-impl Client for NodeClient {
-    async fn exchange(&self, req: &Message, _cx: Cx) -> io::Result<Message> {
-        let dialer = self
-            .dialer
-            .upgrade()
-            .ok_or_else(|| io::Error::other("the tunnel is gone"))?;
-        let answer = with_timeout(dialer.exchange(&self.node, &encode(req)?)).await?;
-        decode(&answer)
-    }
-
-    fn address(&self) -> String {
-        format!("tailscale://{}", self.node)
     }
 }
 
@@ -266,7 +250,10 @@ impl EcsClient {
                 .map(|addr| (addr, if addr.is_ipv4() { 32 } else { 128 })),
         };
         let Some((addr, bits)) = parsed else {
-            tracing::warn!("DNS [{}] config with invalid ecs: {text}", inner.address());
+            tracing::warn!(
+                "DNS [{}] config with invalid ecs: not an address or prefix",
+                inner.address()
+            );
             return inner;
         };
         Arc::new(EcsClient {
@@ -300,6 +287,14 @@ impl Client for EcsClient {
 
     fn reset(&self) {
         self.inner.reset();
+    }
+}
+
+pub(crate) fn host_port(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
     }
 }
 

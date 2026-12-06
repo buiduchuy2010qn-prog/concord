@@ -30,6 +30,7 @@ fn section_defaults(section: &str) -> Value {
         "ntp" => keys::ntp_defaults(),
         "geox-url" => keys::geox_defaults(),
         "profile" => keys::profile_defaults(),
+        "mesh.tailscale" => keys::mesh_tailscale_defaults(),
         _ => Map::new(),
     })
 }
@@ -100,12 +101,18 @@ mod tests {
     /// `cargo xtask mihomo-keys <checkout>` writes it from mihomo's `config/config.go`.
     const MIHOMO_KEYS: &str = include_str!("../../../schema/mihomo-keys.json");
 
+    /// Sections mihomo does not have.
+    const OWN_SECTIONS: [&str; 2] = ["mesh", "mesh.tailscale"];
+
     #[test]
     fn every_key_mihomo_decodes_has_a_tier() {
         let mihomo: Value = serde_json::from_str(MIHOMO_KEYS).unwrap();
         let mut untiered = Vec::new();
         for (section, tiers) in keys::SECTIONS {
             let name = if section.is_empty() { "keys" } else { section };
+            if OWN_SECTIONS.contains(&name) {
+                continue;
+            }
             let listed = mihomo[name].as_array().unwrap_or_else(|| panic!("{name}"));
             for key in listed.iter().filter_map(Value::as_str) {
                 if tiers.of(key).is_none() {
@@ -201,5 +208,11 @@ mod tests {
             schema["proxy-values"]["ip-stack.congestion-controller"],
             json!(CONGESTION_CONTROLLERS)
         );
+    }
+
+    #[test]
+    fn mesh_tailscale_defaults_to_disabled() {
+        let schema = config_schema();
+        assert_eq!(schema["mesh.tailscale"]["defaults"]["enable"], json!(false));
     }
 }

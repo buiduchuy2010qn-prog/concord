@@ -24,15 +24,15 @@ pub(super) fn parse(f: &mut Fields<'_>, caps: &Capabilities) -> R<NaiveOpts> {
         return quarantine("quic-congestion-control 'bbr2' is not supported by this core");
     }
     if !CONGESTION.contains(&quic_congestion_control.as_str()) {
-        return Err(Fail::Hard(ConfigError::new(format!(
-            "unknown quic congestion control: {quic_congestion_control}"
-        ))));
+        return Err(Fail::Hard(ConfigError::new(
+            "'quic-congestion-control': unknown quic congestion control",
+        )));
     }
     let version = f.u32("udp-over-tcp-version")?;
     let Ok(udp_over_tcp_version) = u8::try_from(version) else {
-        return Err(Fail::Hard(ConfigError::new(format!(
-            "unknown udp over tcp protocol version: {version}"
-        ))));
+        return Err(Fail::Hard(ConfigError::new(
+            "'udp-over-tcp-version': unknown udp over tcp protocol version",
+        )));
     };
     Ok(NaiveOpts {
         server,

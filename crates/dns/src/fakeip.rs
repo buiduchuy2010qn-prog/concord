@@ -32,11 +32,21 @@ fn from_bits(bits: u128, v6: bool) -> IpAddr {
 
 struct PoolState {
     offset: u128,
-    cycle: bool,
     by_host: LruCache<String, IpAddr>,
     by_ip: LruCache<IpAddr, String>,
     version: u64,
     saved: u64,
+}
+
+fn insert_mapping(state: &mut PoolState, ip: IpAddr, host: String) {
+    if let Some(old_host) = state.by_ip.remove(&ip) {
+        state.by_host.remove(&old_host);
+    }
+    if let Some(old_ip) = state.by_host.remove(&host) {
+        state.by_ip.remove(&old_ip);
+    }
+    state.by_ip.insert(ip, host.clone());
+    state.by_host.insert(host, ip);
 }
 
 /// Fake addresses handed out in order from `network + 4`, recycling the oldest
@@ -81,7 +91,6 @@ impl FakeIpPool {
             last,
             state: Mutex::new(PoolState {
                 offset: first - 1,
-                cycle: false,
                 by_host: LruCache::new(size),
                 by_ip: LruCache::new(size),
                 version: 0,
@@ -110,19 +119,12 @@ impl FakeIpPool {
             state.by_ip.get(&ip);
             return Some(ip);
         }
-        state.offset += 1;
-        if state.offset >= self.last {
-            state.cycle = true;
-            state.offset = self.first;
+        match state.offset.checked_add(1) {
+            Some(next) if next < self.last => state.offset = next,
+            _ => state.offset = self.first,
         }
         let ip = from_bits(state.offset, self.v6);
-        if (state.cycle || state.by_ip.contains(&ip))
-            && let Some(old_host) = state.by_ip.remove(&ip)
-        {
-            state.by_host.remove(&old_host);
-        }
-        state.by_ip.insert(ip, host.clone());
-        state.by_host.insert(host, ip);
+        insert_mapping(&mut state, ip, host);
         self.mark_changed(&mut state);
         Some(ip)
     }
@@ -152,32 +154,27 @@ impl FakeIpPool {
     }
 
     pub fn flush(&self) {
-        {
-            let mut state = lock(&self.state);
-            state.by_host.clear();
-            state.by_ip.clear();
-            state.cycle = false;
-            state.offset = self.first - 1;
-            self.mark_changed(&mut state);
-        }
+        let mut state = lock(&self.state);
+        state.by_host.clear();
+        state.by_ip.clear();
+        state.offset = self.first - 1;
+        self.mark_changed(&mut state);
     }
 
     pub fn is_empty(&self) -> bool {
         lock(&self.state).by_ip.is_empty()
     }
 
-    /// A snapshot with the change it includes, unless that change is already saved.
+    /// The snapshot to write, or `None` while the saved one is still current.
     pub fn pending(&self) -> Option<(u64, Vec<u8>)> {
         let state = lock(&self.state);
         (state.version > state.saved).then(|| (state.version, self.encode(&state)))
     }
 
-    /// The change a snapshot from [`pending`](Self::pending) included is on disk.
+    /// The change a snapshot of this version included is on disk.
     pub fn mark_saved(&self, version: u64) {
-        {
-            let mut state = lock(&self.state);
-            state.saved = state.saved.max(version);
-        }
+        let mut state = lock(&self.state);
+        state.saved = state.saved.max(version);
     }
 
     /// Completes once after any number of changes made since the last time it completed.
@@ -190,41 +187,37 @@ impl FakeIpPool {
         self.changed.notify_one();
     }
 
-    pub fn snapshot(&self) -> Vec<u8> {
-        self.encode(&lock(&self.state))
-    }
-
     fn encode(&self, state: &PoolState) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(SNAPSHOT_MAGIC);
+        let mut out = SNAPSHOT_MAGIC.to_vec();
         for bits in [self.first, self.last, state.offset] {
             out.extend_from_slice(&bits.to_le_bytes());
         }
-        out.push(u8::from(state.cycle));
+        // CFI1 has a flag byte here that nothing reads.
+        out.push(0);
         for (ip, host) in state.by_ip.entries_oldest_first() {
-            let Ok(len) = u16::try_from(host.len()) else {
-                continue;
-            };
-            out.extend_from_slice(&to_bits(ip).to_le_bytes());
-            out.extend_from_slice(&len.to_le_bytes());
-            out.extend_from_slice(host.as_bytes());
+            encode_entry(ip, host, &mut out);
         }
         out
     }
 
-    /// Takes a snapshot of this same range only: mihomo flushes a store whose
-    /// cursor lies outside the range, and a malformed one is no better.
+    /// Takes a snapshot of this same range only: mihomo flushes a store whose cursor lies
+    /// outside the range, and a malformed one is no better.
     pub fn restore(&self, bytes: &[u8]) -> bool {
-        let Some(entries) = self.parse(bytes) else {
+        let Some(snapshot) = self.parse(bytes) else {
             return false;
         };
         let mut state = lock(&self.state);
-        (state.offset, state.cycle) = (entries.offset, entries.cycle);
-        for (ip, host) in entries.mappings {
-            state.by_host.insert(host.clone(), ip);
-            state.by_ip.insert(ip, host);
+        state.by_host.clear();
+        state.by_ip.clear();
+        state.offset = snapshot.offset;
+        for (ip, host) in snapshot.mappings {
+            insert_mapping(&mut state, ip, host);
         }
         true
+    }
+
+    fn valid_cursor(&self, offset: u128) -> bool {
+        offset >= self.first - 1 && offset < self.last
     }
 
     fn parse(&self, bytes: &[u8]) -> Option<Snapshot> {
@@ -235,10 +228,10 @@ impl FakeIpPool {
             Some(u128::from_le_bytes(*head))
         };
         let (first, last, offset) = (bits()?, bits()?, bits()?);
-        if first != self.first || last != self.last || offset < first - 1 || offset > last {
+        if first != self.first || last != self.last || !self.valid_cursor(offset) {
             return None;
         }
-        let (&cycle, mut rest) = rest.split_first()?;
+        let (_flag, mut rest) = rest.split_first()?;
         let mut mappings = Vec::new();
         while !rest.is_empty() {
             let (ip, tail) = rest.split_first_chunk::<16>()?;
@@ -246,18 +239,15 @@ impl FakeIpPool {
             let (host, tail) = tail.split_at_checked(usize::from(u16::from_le_bytes(*len)))?;
             rest = tail;
             let ip = u128::from_le_bytes(*ip);
-            if (self.first..self.last).contains(&ip) {
-                mappings.push((
-                    from_bits(ip, self.v6),
-                    std::str::from_utf8(host).ok()?.to_owned(),
-                ));
+            if !(self.first..self.last).contains(&ip) {
+                return None;
             }
+            mappings.push((
+                from_bits(ip, self.v6),
+                std::str::from_utf8(host).ok()?.to_owned(),
+            ));
         }
-        Some(Snapshot {
-            offset,
-            cycle: cycle != 0,
-            mappings,
-        })
+        Some(Snapshot { offset, mappings })
     }
 
     /// Carries over the mappings of the previous configuration's pool whose addresses this
@@ -282,15 +272,22 @@ impl FakeIpPool {
         }
         if old.first == self.first && old.last == self.last {
             mine.offset = theirs.offset;
-            mine.cycle = theirs.cycle;
         }
         self.mark_changed(&mut mine);
     }
 }
 
+fn encode_entry(ip: IpAddr, host: &str, out: &mut Vec<u8>) {
+    let Ok(len) = u16::try_from(host.len()) else {
+        return;
+    };
+    out.extend_from_slice(&to_bits(ip).to_le_bytes());
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(host.as_bytes());
+}
+
 struct Snapshot {
     offset: u128,
-    cycle: bool,
     mappings: Vec<(IpAddr, String)>,
 }
 
@@ -423,10 +420,10 @@ mod tests {
         let old = pool("198.18.0.1/16");
         let a = old.lookup("a.com").unwrap();
         let b = old.lookup("b.com").unwrap();
-        let (_, bytes) = old.pending().unwrap();
+        let (_, snapshot) = old.pending().unwrap();
 
         let new = pool("198.18.0.1/16");
-        assert!(new.restore(&bytes));
+        assert!(new.restore(&snapshot));
         assert!(new.pending().is_none());
         assert_eq!(new.look_back(a).as_deref(), Some("a.com"));
         assert_eq!(new.lookup("b.com"), Some(b));
@@ -439,7 +436,6 @@ mod tests {
         assert!(pool.pending().is_none());
         pool.lookup("a.com");
         let (first, _) = pool.pending().unwrap();
-        assert!(pool.pending().is_some());
         pool.lookup("b.com");
         pool.mark_saved(first);
         let (second, _) = pool.pending().unwrap();
@@ -454,7 +450,7 @@ mod tests {
     fn a_snapshot_of_another_range_or_a_damaged_one_is_refused() {
         let old = pool("198.18.0.1/16");
         old.lookup("a.com");
-        let bytes = old.snapshot();
+        let (_, bytes) = old.pending().unwrap();
 
         let other = pool("198.19.0.1/16");
         assert!(!other.restore(&bytes));
@@ -463,7 +459,31 @@ mod tests {
         let same = pool("198.18.0.1/16");
         assert!(!same.restore(&bytes[..bytes.len() - 1]));
         assert!(!same.restore(b"CFI0"));
-        assert!(same.restore(&pool("198.18.0.1/16").snapshot()));
+        let mut stray = bytes.clone();
+        encode_entry(ip("198.19.0.4"), "stray.com", &mut stray);
+        assert!(!same.restore(&stray));
+        assert!(same.is_empty());
+        assert!(same.restore(&bytes));
+    }
+
+    #[test]
+    fn a_repeated_address_or_host_in_a_snapshot_leaves_one_pairing_the_last() {
+        let written = pool("198.18.0.1/16");
+        written.lookup("a.com");
+        let (_, mut bytes) = written.pending().unwrap();
+        let (first, second) = (ip("198.18.0.4"), ip("198.18.0.5"));
+        encode_entry(first, "b.com", &mut bytes);
+        encode_entry(second, "c.com", &mut bytes);
+        encode_entry(first, "c.com", &mut bytes);
+
+        let read = pool("198.18.0.1/16");
+        assert!(read.restore(&bytes));
+        assert_eq!(read.look_back(first).as_deref(), Some("c.com"));
+        assert_eq!(read.look_back(second), None);
+        assert_eq!(read.lookup("c.com"), Some(first));
+        for gone in ["a.com", "b.com"] {
+            assert_ne!(read.lookup(gone), Some(first), "{gone}");
+        }
     }
 
     #[test]
@@ -488,5 +508,35 @@ mod tests {
         new.adopt(&old);
         assert_eq!(new.lookup("a.com"), Some(a));
         assert_eq!(new.lookup("b.com"), Some(ip("198.18.0.5")));
+    }
+
+    #[test]
+    fn ipv6_pool_at_u128_max_wraps_without_overflow_and_rejects_last_cursor() {
+        // ffff:ffff:ffff:ffff:ffff:ffff:ffff:fff8/125 has last == u128::MAX
+        let pool = pool("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fff8/125");
+        assert_eq!(
+            pool.broadcast(),
+            ip("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")
+        );
+        let first = pool.lookup("a.test").unwrap();
+        let second = pool.lookup("b.test").unwrap();
+        let third = pool.lookup("c.test").unwrap();
+        let fourth = pool.lookup("d.test").unwrap();
+        assert_eq!(first, ip("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffc"));
+        assert_eq!(second, ip("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffd"));
+        assert_eq!(third, ip("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe"));
+        assert_eq!(fourth, first);
+
+        // Even if internal offset were equal to u128::MAX, lookup must wrap to first without panic.
+        lock(&pool.state).offset = u128::MAX;
+        assert_eq!(pool.lookup("e.test"), Some(first));
+
+        // A corrupted snapshot claiming offset == last (u128::MAX) must be rejected.
+        let mut bad_snapshot = SNAPSHOT_MAGIC.to_vec();
+        for bits in [pool.first, pool.last, pool.last] {
+            bad_snapshot.extend_from_slice(&bits.to_le_bytes());
+        }
+        bad_snapshot.push(0);
+        assert!(!pool.restore(&bad_snapshot));
     }
 }

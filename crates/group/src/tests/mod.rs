@@ -31,7 +31,7 @@ use serde_json::{Map, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
-    BuildFailure, Built, Builtin, FetchError, FetchRequest, FetchResponse, Fetcher, GroupDeps,
+    BuildFailure, Built, Builtin, FetchError, FetchHead, FetchRequest, Fetcher, GroupDeps,
     NodeFactory, Outbounds, Resolved, RouteMoved, SelectionStore, TestDefaults, Touch,
 };
 
@@ -197,7 +197,7 @@ impl NodeFactory for FakeFactory {
     }
 
     fn build_map(&self, map: &Map<String, Value>) -> Result<Built, String> {
-        match parse_proxy(map, &Capabilities::full()).map_err(|err| err.message)? {
+        match parse_proxy(map, &Capabilities::full()).map_err(|err| err.to_string())? {
             ProxyParse::Quarantined { name, kind, reason } => {
                 Ok(Built::Quarantined { name, kind, reason })
             }
@@ -208,8 +208,13 @@ impl NodeFactory for FakeFactory {
     }
 }
 
+type PublishHook = Box<dyn Fn(&CoreEvent) + Send>;
+
 #[derive(Default)]
-pub struct Events(pub Mutex<Vec<CoreEvent>>);
+pub struct Events {
+    pub seen: Mutex<Vec<CoreEvent>>,
+    on_publish: Mutex<Option<PublishHook>>,
+}
 
 impl EventSink for Events {
     fn enabled(&self) -> bool {
@@ -217,13 +222,20 @@ impl EventSink for Events {
     }
 
     fn publish(&self, event: CoreEvent) {
-        lock(&self.0).push(event);
+        if let Some(hook) = lock(&self.on_publish).as_ref() {
+            hook(&event);
+        }
+        lock(&self.seen).push(event);
     }
 }
 
 impl Events {
+    pub fn on_publish(&self, hook: impl Fn(&CoreEvent) + Send + 'static) {
+        *lock(&self.on_publish) = Some(Box::new(hook));
+    }
+
     pub fn delays(&self) -> Vec<(String, String, i32)> {
-        lock(&self.0)
+        lock(&self.seen)
             .iter()
             .filter_map(|event| match event {
                 CoreEvent::Delay(d) => Some((d.name.clone(), d.url.clone(), d.value)),
@@ -233,7 +245,7 @@ impl Events {
     }
 
     pub fn resources(&self) -> Vec<(String, ResourcePhase)> {
-        lock(&self.0)
+        lock(&self.seen)
             .iter()
             .filter_map(|event| match event {
                 CoreEvent::Resource(update) => {
@@ -245,7 +257,7 @@ impl Events {
     }
 
     pub fn loops(&self) -> Vec<String> {
-        lock(&self.0)
+        lock(&self.seen)
             .iter()
             .filter_map(|event| match event {
                 CoreEvent::DialerLoop(name) => Some(name.to_string()),
@@ -281,7 +293,22 @@ impl TestDefaults for Defaults {
     }
 }
 
-type Reply = Result<(u16, Vec<(String, String)>, Vec<u8>), FetchError>;
+#[derive(Clone)]
+pub enum FakeBody {
+    Bytes(Vec<u8>),
+    Repeat { byte: u8, len: u64 },
+    Held(Arc<Held>),
+}
+
+/// A reply that waits for `release` after announcing the request on `entered`.
+#[derive(Default)]
+pub struct Held {
+    pub entered: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
+    body: Vec<u8>,
+}
+
+type Reply = Result<(u16, Vec<(String, String)>, FakeBody), FetchError>;
 
 #[derive(Default)]
 pub struct FakeFetcher {
@@ -297,21 +324,64 @@ impl FakeFetcher {
             .collect();
         lock(&self.replies).insert(
             url.to_string(),
-            Ok((status, headers, body.as_bytes().to_vec())),
+            Ok((status, headers, FakeBody::Bytes(body.as_bytes().to_vec()))),
+        );
+    }
+
+    pub fn serve_held(&self, url: &str, body: &str) -> Arc<Held> {
+        let held = Arc::new(Held {
+            body: body.as_bytes().to_vec(),
+            ..Held::default()
+        });
+        let reply = (200, Vec::new(), FakeBody::Held(held.clone()));
+        lock(&self.replies).insert(url.to_string(), Ok(reply));
+        held
+    }
+
+    pub fn serve_repeated(&self, url: &str, status: u16, byte: u8, len: u64) {
+        lock(&self.replies).insert(
+            url.to_string(),
+            Ok((status, Vec::new(), FakeBody::Repeat { byte, len })),
         );
     }
 }
 
 #[async_trait]
 impl Fetcher for FakeFetcher {
-    async fn get(&self, request: FetchRequest) -> Result<FetchResponse, FetchError> {
+    async fn get_into(
+        &self,
+        request: FetchRequest,
+        sink: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
+    ) -> Result<FetchHead, FetchError> {
+        use tokio::io::AsyncWriteExt as _;
+
         lock(&self.requests).push((request.url.clone(), request.via_proxy.clone()));
-        match lock(&self.replies).get(&request.url).cloned() {
-            Some(Ok((status, headers, body))) => Ok(FetchResponse {
-                status,
-                headers,
-                body,
-            }),
+        let reply = lock(&self.replies).get(&request.url).cloned();
+        match reply {
+            Some(Ok((status, headers, FakeBody::Bytes(body)))) => {
+                sink.write_all(&body).await.map_err(FetchError::from_io)?;
+                Ok(FetchHead { status, headers })
+            }
+            Some(Ok((status, headers, FakeBody::Repeat { byte, len }))) => {
+                let chunk = vec![byte; 64 * 1024];
+                let mut left = len;
+                while left > 0 {
+                    let take = usize::try_from(left.min(chunk.len() as u64)).unwrap();
+                    sink.write_all(&chunk[..take])
+                        .await
+                        .map_err(FetchError::from_io)?;
+                    left -= take as u64;
+                }
+                Ok(FetchHead { status, headers })
+            }
+            Some(Ok((status, headers, FakeBody::Held(held)))) => {
+                held.entered.notify_one();
+                held.release.notified().await;
+                sink.write_all(&held.body)
+                    .await
+                    .map_err(FetchError::from_io)?;
+                Ok(FetchHead { status, headers })
+            }
             Some(Err(err)) => Err(err),
             None => Err(FetchError::new(
                 crate::FetchErrorKind::Connection,
@@ -356,6 +426,8 @@ impl HostResolver for NoResolver {
     }
 }
 
+type FactoryBuilder = Box<dyn FnOnce(Arc<Book>) -> Arc<dyn NodeFactory>>;
+
 pub struct Rig {
     pub out: Arc<Outbounds>,
     pub moved: Arc<Moves>,
@@ -369,8 +441,34 @@ pub struct Rig {
 
 pub const TEST_URL: &str = "http://probe.test/generate_204";
 
+pub(crate) fn completed(delay: u16) -> crate::health::ProbeResult {
+    crate::health::ProbeResult::Completed {
+        delay,
+        matched: true,
+    }
+}
+
+pub(crate) fn key(url: &str) -> crate::TestUrl {
+    crate::TestUrl::new(url).unwrap()
+}
+
 pub fn profile(yaml: &str) -> Profile {
     load_str(yaml, &LoadOptions::default()).unwrap_or_else(|err| panic!("config: {err}"))
+}
+
+fn test_tasks() -> concord_common::Tasks {
+    let handle = tokio::runtime::Handle::try_current().unwrap_or_else(|_| {
+        static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+        RT.get_or_init(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        })
+        .handle()
+        .clone()
+    });
+    concord_common::Tasks::new(Default::default(), Default::default(), handle)
 }
 
 impl Rig {
@@ -387,7 +485,7 @@ impl Rig {
         store: Arc<SelectionStore>,
         keep: Option<&Rig>,
     ) -> Result<Rig, crate::GroupError> {
-        Rig::try_on(profile, store, keep, concord_common::Tasks::default())
+        Rig::try_on(profile, store, keep, test_tasks())
     }
 
     pub fn tracked(yaml: &str, tasks: concord_common::Tasks) -> Rig {
@@ -395,11 +493,36 @@ impl Rig {
         Rig::try_on(&profile(yaml), store, None, tasks).unwrap_or_else(|err| panic!("build: {err}"))
     }
 
+    pub fn with_factory(
+        yaml: &str,
+        factory: impl FnOnce(Arc<Book>) -> Arc<dyn NodeFactory> + 'static,
+    ) -> Rig {
+        let store = Arc::new(SelectionStore::new());
+        Rig::try_on_with_factory(
+            &profile(yaml),
+            store,
+            None,
+            test_tasks(),
+            Some(Box::new(factory)),
+        )
+        .unwrap_or_else(|err| panic!("build: {err}"))
+    }
+
     fn try_on(
         profile: &Profile,
         store: Arc<SelectionStore>,
         keep: Option<&Rig>,
         tasks: concord_common::Tasks,
+    ) -> Result<Rig, crate::GroupError> {
+        Rig::try_on_with_factory(profile, store, keep, tasks, None)
+    }
+
+    fn try_on_with_factory(
+        profile: &Profile,
+        store: Arc<SelectionStore>,
+        keep: Option<&Rig>,
+        tasks: concord_common::Tasks,
+        custom_factory: Option<FactoryBuilder>,
     ) -> Result<Rig, crate::GroupError> {
         let dir = tempfile::tempdir().unwrap();
         let home = Arc::new(HomeDir::new(dir.path()));
@@ -409,6 +532,10 @@ impl Rig {
         let fetcher = Arc::new(FakeFetcher::default());
         let defaults = Arc::new(Defaults::default());
         let env_events = events.clone();
+        let factory = match custom_factory {
+            Some(make) => make(book.clone()),
+            None => Arc::new(FakeFactory { book: book.clone() }),
+        };
         let deps = GroupDeps {
             selections: store.clone(),
             env: Arc::new(move |nodes| DialEnv {
@@ -419,14 +546,17 @@ impl Rig {
                 sock_opts: SockOpts::default(),
                 tcp_concurrent: false,
                 ipv6: true,
+                mesh: None,
             }),
             fetcher: fetcher.clone(),
             events: events.clone(),
             route: moved.clone(),
             options: defaults.clone(),
+            default_url: Default::default(),
             home: home.clone(),
             trust: TrustStore::new(b"", Vec::new()),
-            factory: Arc::new(FakeFactory { book: book.clone() }),
+            factory,
+            extra_builtins: Vec::new(),
             tasks,
         };
         let out = Outbounds::build(&mut profile.clone(), deps)?;
@@ -480,7 +610,7 @@ impl Rig {
 
     pub async fn test(&self, name: &str) -> i32 {
         self.out
-            .test_delay(name, TEST_URL, Duration::from_secs(5))
+            .test_delay(name, key(TEST_URL), Duration::from_secs(5))
             .await
             .value
     }
@@ -506,4 +636,26 @@ pub async fn ended_within(tracker: &tokio_util::task::TaskTracker, bound: Durati
     let ended = tokio::time::timeout(bound, tracker.wait()).await.is_ok();
     tracker.reopen();
     ended
+}
+
+pub(crate) trait TestDelay {
+    async fn test_delay(
+        &self,
+        name: &str,
+        url: crate::TestUrl,
+        timeout: Duration,
+    ) -> concord_common::DelayResult;
+}
+
+impl TestDelay for Arc<crate::Outbounds> {
+    async fn test_delay(
+        &self,
+        name: &str,
+        url: crate::TestUrl,
+        timeout: Duration,
+    ) -> concord_common::DelayResult {
+        crate::DelayTest::new(Some(self.clone()), url, Default::default(), timeout)
+            .run(&crate::DelayTarget::Named, name)
+            .await
+    }
 }

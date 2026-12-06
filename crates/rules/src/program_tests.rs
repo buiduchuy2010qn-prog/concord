@@ -5,7 +5,7 @@ use crate::geo::GeoFile;
 use crate::geo::dat::testing::site;
 use crate::geo::test_mmdb::{Value, build};
 use crate::testkit::{Flow, Kit, defs, drive};
-use crate::{Behavior, CompileError, Cond, Demands, RouteProgram, RuleDef, RuleSet};
+use crate::{Behavior, CompileError, Cond, Demands, GeoFault, RouteProgram, RuleDef, RuleSet};
 
 const MERGES: [usize; 2] = [2, 1000];
 
@@ -42,7 +42,7 @@ fn compile_err(kit: &Kit, lines: &[&str], subs: &[(&str, &[&str])]) -> CompileEr
         .iter()
         .map(|(name, lines)| (name.to_string(), defs(lines)))
         .collect();
-    match RouteProgram::compile(&defs(lines), &sub_rules, &kit.env(8)) {
+    match RouteProgram::compile_lines(&lines.iter().copied().collect(), &sub_rules, &kit.env(8)) {
         Ok(_) => panic!("compiled"),
         Err(err) => err,
     }
@@ -378,7 +378,8 @@ fn a_top_level_sub_rule_aimed_at_a_proxy_never_matches() {
         );
     }
     let nested = IndexMap::from([("one".to_string(), defs(&["SUB-RULE,(NETWORK,tcp),DIRECT"]))]);
-    let refused = RouteProgram::compile(&defs(&["MATCH,Z"]), &nested, &kit.env(8));
+    let refused =
+        RouteProgram::compile_lines(&["MATCH,Z"].into_iter().collect(), &nested, &kit.env(8));
     assert!(matches!(refused, Err(CompileError::UnknownSubRule { .. })));
 }
 
@@ -722,6 +723,21 @@ fn logic_rules_do_not_turn_a_missing_asn_database_into_a_match() {
 }
 
 #[test]
+fn a_classical_set_leaves_out_lines_that_need_a_missing_asn_database() {
+    let kit = Kit::new();
+    let entries = [
+        "OR,((IP-ASN,13335),(DOMAIN,example.org))",
+        "IP-ASN,13335",
+        "DOMAIN,kept.example",
+    ]
+    .map(String::from);
+    let parsed = RuleSet::from_entries(Behavior::Classical, &entries, &kit.env(8));
+    assert_eq!(parsed.set.count(), 1);
+    assert_eq!(parsed.warnings.len(), 2);
+    assert_eq!(parsed.geo_faults, [GeoFault::Missing(GeoFile::Asn)]);
+}
+
+#[test]
 fn geosite_reads_the_dat() {
     let kit = Kit::new();
     let line = ["GEOSITE,cn,CN", "MATCH,W"];
@@ -781,19 +797,103 @@ fn compile_errors_read_like_mihomo() {
 
     let mut env = kit.env(8);
     env.known_target = Some(Box::new(|name| name == "DIRECT"));
-    let rules = defs(&["DOMAIN,a.com,DIRECT", "DOMAIN,b.com,GHOST"]);
-    let err = RouteProgram::compile(&rules, &Default::default(), &env)
+    let rules = ["DOMAIN,a.com,DIRECT", "DOMAIN,b.com,GHOST"]
+        .into_iter()
+        .collect();
+    let err = RouteProgram::compile_lines(&rules, &Default::default(), &env)
         .err()
         .unwrap();
     assert!(
         matches!(err, CompileError::UnknownTarget { index: 1, .. }),
         "{err}"
     );
-    let sub = defs(&["SUB-RULE,(DOMAIN,a.com),missing"]);
-    let err = RouteProgram::compile(&sub, &Default::default(), &env)
+    let sub = ["SUB-RULE,(DOMAIN,a.com),missing"].into_iter().collect();
+    let err = RouteProgram::compile_lines(&sub, &Default::default(), &env)
         .err()
         .unwrap();
     assert!(matches!(err, CompileError::UnknownSubRule { .. }), "{err}");
+}
+
+#[test]
+fn a_classical_provider_can_refer_to_domain_sets_but_not_classical_sets() {
+    let kit = Kit::new();
+    let classical = kit.sets.declare("classical", Behavior::Classical);
+    fill(&kit, "names", Behavior::Domain, &["a.example"]);
+    let entries = [
+        "AND,((RULE-SET,classical),(DOMAIN,b.example))".to_string(),
+        "AND,((RULE-SET,names),(DOMAIN,a.example))".to_string(),
+    ];
+    let parsed = RuleSet::from_entries(Behavior::Classical, &entries, &kit.env(8));
+    assert_eq!(parsed.warnings.len(), 1);
+    assert_eq!(parsed.set.count(), 1);
+    assert!(classical.store(parsed.set));
+    assert!(classical.match_domain("a.example", &kit.geo));
+}
+
+#[test]
+fn sub_rule_verification_preserves_the_cycle_path() {
+    let kit = Kit::new();
+    let rules = IndexMap::from([
+        ("root".to_string(), defs(&["SUB-RULE,(DOMAIN,a.com),a"])),
+        ("a".to_string(), defs(&["SUB-RULE,(DOMAIN,a.com),b"])),
+        ("b".to_string(), defs(&["SUB-RULE,(DOMAIN,a.com),a"])),
+    ]);
+    let result = RouteProgram::compile_lines(&Default::default(), &rules, &kit.env(8));
+    assert!(matches!(result, Err(CompileError::SubRuleCycle(path)) if path == "root->a->b->a"));
+}
+
+#[test]
+fn sub_rule_verification_reports_the_first_missing_target_before_a_cycle() {
+    let kit = Kit::new();
+    let rules = IndexMap::from([(
+        "a".to_string(),
+        defs(&[
+            "SUB-RULE,(DOMAIN,a.com),missing",
+            "SUB-RULE,(DOMAIN,a.com),a",
+        ]),
+    )]);
+    let result = RouteProgram::compile_lines(&Default::default(), &rules, &kit.env(8));
+    assert!(
+        matches!(result, Err(CompileError::UnknownSubRule { index: 0, name, section, line })
+            if name == "missing" && section == "sub-rules[a]" && line == "SUB-RULE,(DOMAIN,a.com),missing")
+    );
+}
+
+#[test]
+fn compilation_bounds_nesting_in_typed_rules() {
+    let kit = Kit::new();
+    let mut rules = defs(&["DOMAIN,example.com,DIRECT"]);
+    rules[0].cond = (0..30).fold(rules[0].cond.clone(), |inner, _| Cond::Not(Box::new(inner)));
+    rules[0].cond = Cond::Flagged {
+        cond: Box::new(rules[0].cond.clone()),
+        src: false,
+        no_resolve: true,
+    };
+    assert!(RouteProgram::compile(&rules, &Default::default(), &kit.env(8)).is_ok());
+    rules[0].cond = Cond::Not(Box::new(rules[0].cond.clone()));
+    match RouteProgram::compile(&rules, &Default::default(), &kit.env(8)) {
+        Err(CompileError::Invalid { message, .. }) => assert!(message.contains("nesting")),
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("accepted an over-depth typed rule"),
+    }
+}
+
+#[test]
+fn a_long_sub_rule_chain_can_share_a_verified_suffix() {
+    let kit = Kit::new();
+    let count = 256;
+    let mut subs: IndexMap<String, Vec<RuleDef>> = (0..count)
+        .map(|i| {
+            let line = format!("SUB-RULE,(DOMAIN,a.com),sub-{}", i + 1);
+            (format!("sub-{i}"), defs(&[&line]))
+        })
+        .collect();
+    subs.insert(format!("sub-{count}"), defs(&["DOMAIN,a.com,DIRECT"]));
+    subs.insert(
+        "share".to_string(),
+        defs(&["SUB-RULE,(DOMAIN,a.com),sub-128"]),
+    );
+    assert!(RouteProgram::compile_lines(&Default::default(), &subs, &kit.env(8)).is_ok());
 }
 
 #[test]
@@ -872,6 +972,11 @@ fn in_type_matches_every_inbound_kind_by_its_rule_name() {
     use concord_common::InboundKind;
     let kit = Kit::new();
     for kind in InboundKind::ALL {
+        // `hysteria2-realm` is an HTTP rendezvous API that emits no proxy flows, and
+        // mihomo's `constant.ParseType` does not define a rule name for it.
+        if kind == InboundKind::Hysteria2Realm {
+            continue;
+        }
         let rule = format!("IN-TYPE,{},HIT", kind.rule_name().to_lowercase());
         let program = kit.compile(&[rule.as_str(), "MATCH,MISS"], 8);
         let mut flow = Flow::domain("a.com");
@@ -1202,6 +1307,11 @@ fn a_rule_set_leaves_out_its_script_rules() {
             .iter()
             .all(|warning| warning.contains("SCRIPT"))
     );
+    assert!(
+        built.warnings[0].contains("unsupported rule type on classical rule-set: SCRIPT"),
+        "{:?}",
+        built.warnings
+    );
 }
 
 fn classical(kit: &Kit, entries: &[&str]) -> RuleSet {
@@ -1410,6 +1520,68 @@ fn a_url_run_rejects_a_bad_pattern_as_a_lone_rule_does() {
 }
 
 #[test]
+fn a_domain_rule_matches_its_condition_whether_it_is_alone_or_merged() {
+    let kit = Kit::new();
+    let mut rules = defs(&["DOMAIN,a.test,A", "DOMAIN,b.test,B", "DOMAIN,c.test,C"]);
+    rules[1].cond = Cond::Domain("X.test".into());
+    for merge in MERGES {
+        let program = RouteProgram::compile(&rules, &IndexMap::new(), &kit.env(merge)).unwrap();
+        for (host, want) in [("x.test", pick(1, "B")), ("b.test", None)] {
+            let flow = Flow::domain(host);
+            assert_eq!(
+                accepted(&kit, &program, &flow),
+                want,
+                "{host} merge={merge}"
+            );
+        }
+    }
+}
+
+#[test]
+fn typed_empty_domain_rules_match_alike_alone_or_merged() {
+    let kit = Kit::new();
+    let cases = [
+        (Cond::Domain(String::new()), "", pick(1, "B")),
+        (Cond::DomainSuffix(String::new()), "", pick(1, "B")),
+        (Cond::DomainSuffix(String::new()), "a.com.", pick(1, "B")),
+        (Cond::Domain(String::new()), "a.com.", None),
+    ];
+    for (cond, host, want) in cases {
+        let mut rules = defs(&["DOMAIN,a.test,A", "DOMAIN,b.test,B", "DOMAIN,c.test,C"]);
+        rules[1].cond = cond;
+        for merge in MERGES {
+            let program = RouteProgram::compile(&rules, &IndexMap::new(), &kit.env(merge)).unwrap();
+            let flow = Flow::domain(host);
+            assert_eq!(
+                accepted(&kit, &program, &flow),
+                want,
+                "{host:?} merge={merge}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_typed_wildcard_matches_alike_whether_it_is_alone_or_merged() {
+    let kit = Kit::new();
+    let mut rules = defs(&[
+        "DOMAIN,a.test,A",
+        "DOMAIN-WILDCARD,*.b.test,B",
+        "DOMAIN,c.test,C",
+    ]);
+    rules[1].cond = Cond::DomainWildcard("*.EXAMPLE.COM".into());
+    for merge in MERGES {
+        let program = RouteProgram::compile(&rules, &IndexMap::new(), &kit.env(merge)).unwrap();
+        let flow = Flow::domain("x.example.com");
+        assert_eq!(
+            accepted(&kit, &program, &flow),
+            pick(1, "B"),
+            "merge={merge}"
+        );
+    }
+}
+
+#[test]
 fn a_broken_url_run_matches_lone_rule_demands_and_error_order() {
     let kit = Kit::new();
     let oversized = r"(?:\w{500}){500}";
@@ -1426,6 +1598,11 @@ fn a_broken_url_run_matches_lone_rule_demands_and_error_order() {
             "classical bad_at={bad_at}"
         );
         assert!(merged.set.demands().http, "classical bad_at={bad_at}");
+        for parsed in [&merged, &lone] {
+            assert_eq!(parsed.set.count(), 7, "classical bad_at={bad_at}");
+            assert_eq!(parsed.warnings.len(), 1, "classical bad_at={bad_at}");
+            assert!(parsed.warnings[0].contains(&entries[bad_at]));
+        }
     }
 
     let env_known = |merge: usize| {
@@ -1439,11 +1616,11 @@ fn a_broken_url_run_matches_lone_rule_demands_and_error_order() {
         &[bad_rule.as_str(), "DOMAIN,a.test,UNKNOWN"],
     ];
     for lines in cases {
-        let rules = defs(lines);
-        let merged = RouteProgram::compile(&rules, &IndexMap::new(), &env_known(8))
+        let rules = lines.iter().copied().collect();
+        let merged = RouteProgram::compile_lines(&rules, &IndexMap::new(), &env_known(8))
             .err()
             .unwrap();
-        let lone = RouteProgram::compile(&rules, &IndexMap::new(), &env_known(1))
+        let lone = RouteProgram::compile_lines(&rules, &IndexMap::new(), &env_known(1))
             .err()
             .unwrap();
         assert!(
@@ -1455,11 +1632,11 @@ fn a_broken_url_run_matches_lone_rule_demands_and_error_order() {
 
     let sub_lines = defs(&[bad_rule.as_str(), "URL-REGEX,/ok,UNKNOWN"]);
     let sub_rules = IndexMap::from([("inner".to_string(), sub_lines)]);
-    let main_rules = defs(&["SUB-RULE,(DOMAIN,a.test),inner"]);
-    let merged = RouteProgram::compile(&main_rules, &sub_rules, &env_known(8))
+    let main_rules = ["SUB-RULE,(DOMAIN,a.test),inner"].into_iter().collect();
+    let merged = RouteProgram::compile_lines(&main_rules, &sub_rules, &env_known(8))
         .err()
         .unwrap();
-    let lone = RouteProgram::compile(&main_rules, &sub_rules, &env_known(1))
+    let lone = RouteProgram::compile_lines(&main_rules, &sub_rules, &env_known(1))
         .err()
         .unwrap();
     assert!(

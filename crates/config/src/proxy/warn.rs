@@ -143,14 +143,15 @@ pub fn proxy_warnings(def: &ProxyDef) -> Vec<String> {
         _ => None,
     };
     if let Some(dns) = remote_dns {
-        let skipped: Vec<&str> = dns
+        let skipped: Vec<String> = dns
             .iter()
-            .map(String::as_str)
-            .filter(|text| wireguard_dns(text).is_none())
+            .enumerate()
+            .filter(|(_, text)| wireguard_dns(text).is_none())
+            .map(|(index, _)| format!("dns[{index}]"))
             .collect();
         if !skipped.is_empty() && skipped.len() < dns.len() {
             out.push(format!(
-                "dns {} is skipped: only plain UDP and TCP servers are used",
+                "{} skipped: only plain UDP and TCP servers are used",
                 skipped.join(", ")
             ));
         }
@@ -307,9 +308,7 @@ mod tests {
                 "https://dns.test/dns-query",
                 "dns.test"
             ])),
-            [
-                "dns https://dns.test/dns-query, dns.test is skipped: only plain UDP and TCP servers are used"
-            ]
+            ["dns[2], dns[3] skipped: only plain UDP and TCP servers are used"]
         );
         assert!(node(json!(["1.1.1.1"])).is_empty());
     }

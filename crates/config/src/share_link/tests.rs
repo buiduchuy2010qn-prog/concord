@@ -301,9 +301,10 @@ fn an_httpupgrade_proxy_in_mihomo_shape_reads_back_as_httpupgrade() {
     let opts = json!({"path": "/up", "headers": {"Host": "host.example"},
         "v2ray-http-upgrade": true, "v2ray-http-upgrade-fast-open": true});
     let upgraded = [
-        ("network", "httpupgrade"),
+        ("network", "ws"),
         ("ws-opts.path", "/up"),
         ("ws-opts.headers.Host", "host.example"),
+        ("ws-opts.v2ray-http-upgrade", "true"),
         ("ws-opts.v2ray-http-upgrade-fast-open", "true"),
         ("ws-opts.max-early-data", "<nil>"),
     ];
@@ -323,7 +324,11 @@ fn an_httpupgrade_proxy_in_mihomo_shape_reads_back_as_httpupgrade() {
         json!({"name": "trojan httpupgrade", "type": "trojan", "server": "e.example", "port": 443,
             "password": "p", "network": "ws", "ws-opts": {"path": "/up", "v2ray-http-upgrade": true}}),
         "trojan://",
-        &[("network", "httpupgrade"), ("ws-opts.path", "/up")],
+        &[
+            ("network", "ws"),
+            ("ws-opts.path", "/up"),
+            ("ws-opts.v2ray-http-upgrade", "true"),
+        ],
     );
 }
 
@@ -439,4 +444,283 @@ fn naive_links_follow_ducksofts_scheme() {
             ("insecure-concurrency", "2"),
         ],
     );
+}
+
+#[test]
+fn vless_share_link_options_decode_all_branches() {
+    let rich = decode_link(
+        "vless://u-1@d.example:443?security=reality&pbk=PK&sid=AB&support-x25519mlkem768=false&fp=safari&alpn=h2,http/1.1&pcs=sha256&packetEncoding=packet&type=ws&path=/ws&host=ws.example&ed=2048&eh=X-Early&encryption=none&flow=XTLS-RPRX-VISION#rich",
+    );
+    assert_eq!(rich.len(), 1);
+    let node = &rich[0];
+    assert_eq!(node["tls"], true);
+    assert_eq!(node["client-fingerprint"], "safari");
+    assert_eq!(node["alpn"], json!(["h2", "http/1.1"]));
+    assert_eq!(node["fingerprint"], "sha256");
+    assert_eq!(
+        node["reality-opts"],
+        json!({"public-key": "PK", "short-id": "AB", "support-x25519mlkem768": false})
+    );
+    assert_eq!(node["packet-addr"], true);
+    assert!(node.get("xudp").is_none());
+    assert_eq!(node["ws-opts"]["path"], "/ws");
+    assert_eq!(node["ws-opts"]["headers"]["Host"], "ws.example");
+    assert_eq!(node["ws-opts"]["max-early-data"], 2048);
+    assert_eq!(node["ws-opts"]["early-data-header-name"], "X-Early");
+    assert_eq!(node["flow"], "xtls-rprx-vision");
+    assert_eq!(node["encryption"], "none");
+
+    let http = decode_link(
+        "vless://u-2@d.example:80?pbk=PK&support-x25519mlkem768=1&packetEncoding=none&type=tcp&headerType=http&host=h.example&path=/p&method=POST#http",
+    );
+    assert_eq!(http[0]["reality-opts"]["support-x25519mlkem768"], true);
+    assert!(http[0].get("packet-addr").is_none() && http[0].get("xudp").is_none());
+    assert_eq!(http[0]["network"], "http");
+    assert_eq!(
+        serde_json::to_string(&http[0]["http-opts"]).unwrap(),
+        r#"{"path":["/p"],"method":"POST","headers":{"Host":["h.example"]}}"#
+    );
+
+    let h2 =
+        decode_link("vless://u-3@d.example:443?pbk=PK&support-x25519mlkem768=bad&type=http#h2");
+    assert!(
+        h2[0]["reality-opts"]
+            .get("support-x25519mlkem768")
+            .is_none()
+    );
+    assert_eq!(h2[0]["network"], "h2");
+    assert_eq!(h2[0]["h2-opts"], json!({"path": "/"}));
+
+    let xhttp = decode_link(
+        "vless://u-4@d.example:443?type=xhttp&path=/x&host=x.example&mode=stream-one#xh",
+    );
+    assert_eq!(
+        xhttp[0]["xhttp-opts"],
+        json!({"path": "/x", "host": "x.example", "mode": "stream-one"})
+    );
+
+    assert!(decode_link("vless://u@d.example:443?type=ws&ed=bad#err").is_empty());
+    assert!(decode_link("vless://u@d.example?type=tcp#noport").is_empty());
+}
+
+#[test]
+fn vmess_json_transports_and_early_data_query_decoding() {
+    use base64::Engine as _;
+    let encode_vmess = |val: Value| {
+        format!(
+            "vmess://{}",
+            base64::engine::general_purpose::STANDARD.encode(val.to_string())
+        )
+    };
+
+    let http = decode_link(&encode_vmess(json!({
+        "ps": "v-http", "add": "c.example", "port": 80, "id": "u", "net": "tcp", "type": "http", "host": "h.example"
+    })));
+    assert_eq!(http[0]["network"], "http");
+    assert_eq!(
+        http[0]["http-opts"],
+        json!({"path": ["/"], "headers": {"Host": ["h.example"]}})
+    );
+
+    let h2 = decode_link(&encode_vmess(json!({
+        "ps": "v-h2", "add": "c.example", "port": 443, "id": "u", "net": "http",
+        "host": "h2.example", "path": "/h2", "tls": "tls", "alpn": "h2,http/1.1"
+    })));
+    assert_eq!(h2[0]["network"], "h2");
+    assert_eq!(h2[0]["tls"], true);
+    assert_eq!(h2[0]["alpn"], json!(["h2", "http/1.1"]));
+    assert_eq!(
+        h2[0]["h2-opts"],
+        json!({"path": "/h2", "host": ["h2.example"]})
+    );
+
+    let ws = decode_link(&encode_vmess(json!({
+        "ps": "v-ws", "add": "c.example", "port": 443, "id": "u", "net": "ws",
+        "host": "ws.example", "path": "/ray?keep=1&ed=2048&eh=X-Custom"
+    })));
+    assert_eq!(
+        ws[0]["ws-opts"],
+        json!({
+            "path": "/ray?eh=X-Custom&keep=1",
+            "headers": {"Host": "ws.example"},
+            "max-early-data": 2048,
+            "early-data-header-name": "X-Custom",
+        })
+    );
+
+    let up = decode_link(&encode_vmess(json!({
+        "ps": "v-up", "add": "c.example", "port": 443, "id": "u", "net": "httpupgrade", "path": "/up?ed=1&v=a%26b"
+    })));
+    assert_eq!(up[0]["network"], "ws");
+    assert_eq!(up[0]["ws-opts"]["path"], "/up?v=a%26b");
+    assert_eq!(up[0]["ws-opts"]["v2ray-http-upgrade"], true);
+    assert_eq!(up[0]["ws-opts"]["v2ray-http-upgrade-fast-open"], true);
+    assert!(up[0]["ws-opts"].get("max-early-data").is_none());
+
+    let ws_path = |path: &str| {
+        let ws = decode_link(&encode_vmess(json!({
+            "ps": "v-p", "add": "c.example", "port": 443, "id": "u", "net": "ws", "path": path
+        })));
+        ws[0]["ws-opts"].clone()
+    };
+    assert_eq!(ws_path("/up?ed=1&v=a#frag")["path"], "/up?v=a#frag");
+    assert_eq!(ws_path("/a b?ed=1&v=1")["path"], "/a%20b?v=1");
+    let skipped = ws_path("/s?bad=%zz&x;y=1&ed=2&eh=&eh=X-Second");
+    assert_eq!(skipped["path"], "/s?eh=&eh=X-Second");
+    assert_eq!(skipped["max-early-data"], 2);
+    assert_eq!(skipped["early-data-header-name"], "Sec-WebSocket-Protocol");
+
+    assert!(decode_link(&encode_vmess(json!({"add": "c.example", "port": 443}))).is_empty());
+}
+
+#[test]
+fn protocol_line_decoders_cover_realm_tuic_socks_ss_and_mieru_variants() {
+    use base64::Engine as _;
+
+    let realm = decode_link(
+        "hysteria2+realm://tok:sec@r.example:8443/realm-1?stun=s1.example&stun=s2.example&auth=pw&insecure=1#rm",
+    );
+    assert_eq!(realm[0]["type"], "hysteria2");
+    assert_eq!(realm[0]["password"], "pw");
+    assert_eq!(realm[0]["skip-cert-verify"], true);
+    assert_eq!(
+        realm[0]["realm-opts"],
+        json!({
+            "enable": true,
+            "server-url": "https://r.example:8443",
+            "token": "tok:sec",
+            "realm-id": "realm-1",
+            "stun-servers": ["s1.example", "s2.example"],
+        })
+    );
+    let realm_v6 = decode_link("hy2+realm://tok@[2001:db8::1]:8443//rid#rm6");
+    assert_eq!(
+        realm_v6[0]["realm-opts"],
+        json!({
+            "enable": true,
+            "server-url": "https://[2001:db8::1]:8443",
+            "token": "tok",
+            "realm-id": "/rid",
+        })
+    );
+    let hy2_escaped = decode_link("hysteria2://p%40ss@h.example:443#esc");
+    assert_eq!(hy2_escaped[0]["password"], "p%40ss");
+    let hy2_canonical = decode_link("hysteria2://p%61ss:w%3a1@h.example:443#canon");
+    assert_eq!(hy2_canonical[0]["password"], "pass:w%3A1");
+    assert!(decode_link("hysteria2://p%zz@h.example:443#bad").is_empty());
+
+    let tuic = decode_link("tuic://tok@t.example:443?disable_sni=1#tv4");
+    assert_eq!(tuic[0]["token"], "tok");
+    assert_eq!(tuic[0]["disable-sni"], true);
+    assert!(tuic[0].get("uuid").is_none());
+
+    let cred = base64::engine::general_purpose::STANDARD.encode("u:p");
+    let socks = decode_link(&format!("socks5://{cred}@s.example:1080"));
+    assert_eq!(socks[0]["name"], "s.example:1080");
+    assert_eq!(socks[0]["type"], "socks5");
+    assert_eq!(socks[0]["username"], "u");
+    assert_eq!(socks[0]["password"], "p");
+
+    let legacy = base64::engine::general_purpose::STANDARD.encode("aes-128-gcm:pw@ss.example:8388");
+    let ss_legacy = decode_link(&format!("ss://{legacy}#leg"));
+    assert_eq!(ss_legacy[0]["name"], "leg");
+    assert_eq!(ss_legacy[0]["cipher"], "aes-128-gcm");
+    assert_eq!(ss_legacy[0]["password"], "pw");
+    assert_eq!(ss_legacy[0]["server"], "ss.example");
+
+    let ss_v2 = decode_link(
+        "ss://aes-128-gcm:pw@ss.example:443?uot=1&plugin=v2ray-plugin%3Bmode%3Dwebsocket%3Bhost%3Dv.example%3Bpath%3D%2Fv%3Btls#v2",
+    );
+    assert_eq!(ss_v2[0]["udp-over-tcp"], true);
+    assert_eq!(ss_v2[0]["plugin"], "v2ray-plugin");
+    assert_eq!(
+        ss_v2[0]["plugin-opts"],
+        json!({"mode": "websocket", "host": "v.example", "path": "/v", "tls": true})
+    );
+
+    let mieru =
+        decode_link("mierus://u:p@m.example?port=2000-2010&protocol=UDP&port=3000&protocol=TCP#m");
+    assert_eq!(mieru.len(), 2);
+    assert_eq!(mieru[0]["name"], "m:2000-2010/UDP");
+    assert_eq!(mieru[0]["port-range"], "2000-2010");
+    assert_eq!(mieru[1]["name"], "m:3000/TCP");
+    assert_eq!(mieru[1]["port"], 3000);
+}
+
+#[test]
+fn xhttp_download_settings_follow_mihomo() {
+    let extra = serde_json::json!({
+        "downloadSettings": {
+            "address": "dl.example",
+            "port": 8443,
+            "security": "reality",
+            "tlsSettings": {
+                "serverName": "dl-sni.example",
+                "fingerprint": "firefox",
+                "alpn": ["h2", "http/1.1"],
+                "allowInsecure": true,
+            },
+            "realitySettings": {
+                "publicKey": "pub-k",
+                "shortId": "abcd",
+            },
+            "xhttpSettings": {
+                "path": "/dl",
+                "host": "dl-host.example",
+                "headers": {"X-Dl": "1"},
+                "extra": {
+                    "xmux": {
+                        "maxConcurrency": 4,
+                        "hKeepAlivePeriod": 30,
+                    }
+                }
+            }
+        }
+    });
+    let encoded_extra = super::urlx::escape(&extra.to_string(), super::urlx::EscapeMode::Query);
+    let vless = decode_link(&format!(
+        "vless://u@a.example:443?type=xhttp&path=/up&extra={encoded_extra}#xh"
+    ));
+    assert_eq!(
+        vless[0]["xhttp-opts"]["download-settings"],
+        json!({
+            "server": "dl.example",
+            "port": 8443,
+            "tls": true,
+            "servername": "dl-sni.example",
+            "client-fingerprint": "firefox",
+            "alpn": ["h2", "http/1.1"],
+            "skip-cert-verify": true,
+            "reality-opts": {"public-key": "pub-k", "short-id": "abcd"},
+            "path": "/dl",
+            "host": "dl-host.example",
+            "headers": {"X-Dl": "1"},
+            "reuse-settings": {"max-concurrency": "4", "h-keep-alive-period": 30},
+        })
+    );
+}
+
+#[test]
+fn a_bad_query_pair_is_skipped_or_refuses_the_link_as_mihomo_reads_that_query() {
+    use base64::Engine as _;
+
+    let hy2 = decode_link("hysteria2://pw@h.example:443?x;y=1&bad=%zz&sni=s.example#h");
+    assert_eq!(hy2[0]["sni"], "s.example");
+
+    let ss = decode_link(
+        "ss://aes-128-gcm:pw@ss.example:443?plugin=obfs-local%3Bobfs%3Dhttp%3Bbad%3D%25zz%3Bobfs-host%3Do.example#o",
+    );
+    assert_eq!(
+        ss[0]["plugin-opts"],
+        json!({"mode": "http", "host": "o.example"})
+    );
+
+    let ssr = |query: &str| {
+        let body = base64::engine::general_purpose::STANDARD.encode(format!(
+            "s.example:443:origin:aes-128-cfb:plain:cHc/?{query}"
+        ));
+        decode_link(&format!("ssr://{body}"))
+    };
+    assert_eq!(ssr("remarks=bm9kZQ")[0]["name"], "node");
+    assert!(ssr("remarks=bm9kZQ&bad=%zz").is_empty());
 }

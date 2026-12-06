@@ -108,7 +108,7 @@ pub(super) fn shadow_tls_layer(f: &mut Fields<'_>) -> R<Option<Option<ShadowTlsL
     }
     let version = if version == 0 { 2 } else { version };
     let Some(version) = u8::try_from(version).ok().filter(|v| (1..=3).contains(v)) else {
-        return quarantine(format!("shadow-tls: unknown protocol version: {version}"));
+        return quarantine("'shadow-tls-opts.version': unknown protocol version");
     };
     Ok(Some(Some(ShadowTlsLayer { password, version })))
 }

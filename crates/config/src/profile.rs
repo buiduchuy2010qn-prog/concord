@@ -11,6 +11,7 @@ use crate::general::General;
 use crate::geox::GeoConfig;
 use crate::group::{GroupDef, GroupKind, find_group_cycle, parse_group};
 use crate::hosts::{HostsConfig, parse_hosts};
+use crate::mesh::MeshConfig;
 use crate::mitm::ScriptKind;
 use crate::mitm::modules::{AppliedModule, hosts_with_scripts, script_names};
 use crate::ntp::NtpConfig;
@@ -30,7 +31,7 @@ mod rules;
 use rules::{RuleContext, checked_rules};
 
 const RESERVED_PROVIDER: &str = "default";
-const DEFAULT_TEST_URL: &str = "https://www.gstatic.com/generate_204";
+const DEFAULT_GROUP_INTERVAL: u32 = 300;
 
 #[derive(Clone, Debug, Default)]
 pub struct LoadOptions {
@@ -50,6 +51,7 @@ pub struct Profile {
     pub hosts: HostsConfig,
     pub geo: GeoConfig,
     pub ntp: NtpConfig,
+    pub mesh: MeshConfig,
     pub proxies: Vec<ProxyDef>,
     pub quarantined: Vec<Quarantined>,
     pub quarantined_names: HashSet<String>,
@@ -61,6 +63,7 @@ pub struct Profile {
     /// of them at once cost several times the text.
     pub rules: RuleLines,
     pub sub_rules: IndexMap<String, Vec<RuleDef>>,
+    pub store_selected: bool,
     pub store_fake_ip: bool,
     pub dialer_ip4p_convert: bool,
     pub refuse_all: bool,
@@ -102,6 +105,7 @@ impl Profile {
                 dialer_proxy: String::new(),
                 write_to_system: false,
             },
+            mesh: MeshConfig::default(),
             proxies: Vec::new(),
             quarantined: Vec::new(),
             quarantined_names: HashSet::new(),
@@ -111,6 +115,7 @@ impl Profile {
             rule_providers: Vec::new(),
             rules: RuleLines::default(),
             sub_rules: IndexMap::new(),
+            store_selected: false,
             store_fake_ip: false,
             dialer_ip4p_convert: false,
             refuse_all: true,
@@ -140,12 +145,50 @@ struct Names {
     known: HashSet<String>,
     groups: HashSet<String>,
     quarantined: HashSet<String>,
+    reserved: HashSet<String>,
 }
 
 impl Names {
+    fn initial(mesh: &MeshConfig) -> Names {
+        let mut known: HashSet<String> = builtin::names()
+            .filter(|name| *name != "GLOBAL")
+            .map(str::to_string)
+            .collect();
+        let mut reserved = HashSet::new();
+        if mesh.tailscale.is_some() {
+            known.insert(concord_common::mesh::TAILSCALE.to_string());
+            reserved.insert(concord_common::mesh::TAILSCALE.to_string());
+        }
+        Names {
+            known,
+            groups: HashSet::new(),
+            quarantined: HashSet::new(),
+            reserved,
+        }
+    }
+
     fn resolves(&self, name: &str) -> bool {
         self.known.contains(name) || self.quarantined.contains(name)
     }
+
+    fn proxy_duplicate(&self, name: &str) -> bool {
+        (self.known.contains(name) && !is_builtin(name))
+            || self.reserved.contains(name)
+            || self.quarantined.contains(name)
+    }
+}
+
+fn validate_mesh_dialer(mesh: &MeshConfig, names: &Names) -> Result<()> {
+    if let Some(ts) = &mesh.tailscale
+        && !ts.dialer_proxy.is_empty()
+        && !names.resolves(&ts.dialer_proxy)
+    {
+        return Err(ConfigError::new(format!(
+            "mesh.tailscale dialer-proxy [{}] not found",
+            ts.dialer_proxy
+        )));
+    }
+    Ok(())
 }
 
 fn parse_provider_proxies(
@@ -269,6 +312,22 @@ fn validate_dialers(proxies: &[ProxyDef], names: &Names) -> Result<()> {
     Ok(())
 }
 
+/// Why `group`'s `use` list is refused, checked in its order as mihomo does.
+fn used_provider_issue(
+    group: &GroupDef,
+    provider_defs: &[ProxyProviderDef],
+    groups: &HashSet<String>,
+) -> Option<String> {
+    group.use_providers.iter().find_map(|provider| {
+        let defined = provider_defs.iter().any(|p| &p.name == provider);
+        if provider == RESERVED_PROVIDER || (!defined && groups.contains(provider)) {
+            Some(format!("proxy group {provider} can't contains in `use`"))
+        } else {
+            (!defined).then(|| format!("{}: '{provider}' not found", group.name))
+        }
+    })
+}
+
 fn resolve_groups(
     raw: &RawConfig,
     names: &mut Names,
@@ -339,7 +398,7 @@ fn resolve_groups(
         if group.include_all_proxies {
             dropped = group
                 .take_all_proxies(&sorted_proxies, &names.quarantined)
-                .map_err(|err| fail(err.message))?;
+                .map_err(|err| fail(err.to_string()))?;
             if group.proxies.is_empty() && group.use_providers.is_empty() {
                 group.proxies = vec![fallback.clone()];
             }
@@ -347,16 +406,8 @@ fn resolve_groups(
         if group.proxies.is_empty() && group.use_providers.is_empty() {
             return Err(fail(format!("{}: `use` or `proxies` missing", group.name)));
         }
-        for provider in &group.use_providers {
-            let defined = provider_defs.iter().any(|p| &p.name == provider);
-            if provider == RESERVED_PROVIDER || (!defined && names.groups.contains(provider)) {
-                return Err(fail(format!(
-                    "proxy group {provider} can't contains in `use`"
-                )));
-            }
-            if !defined {
-                return Err(fail(format!("{}: '{provider}' not found", group.name)));
-            }
+        if let Some(issue) = used_provider_issue(group, provider_defs, &names.groups) {
+            return Err(fail(issue));
         }
         let had_proxies = !group.proxies.is_empty();
         let mut kept = Vec::with_capacity(group.proxies.len());
@@ -372,6 +423,9 @@ fn resolve_groups(
             }
         }
         group.proxies = kept;
+        if had_proxies && provider_defs.iter().any(|p| p.name == group.name) {
+            return Err(fail(format!("{}: duplicate provider name", group.name)));
+        }
         if !dropped.is_empty() {
             report.warn(
                 "group_members_dropped",
@@ -398,17 +452,8 @@ fn resolve_groups(
             );
             group.default_selected.clear();
         }
-        if group.url.is_empty() {
-            group.url = group
-                .use_providers
-                .iter()
-                .filter_map(|name| provider_defs.iter().find(|p| &p.name == name))
-                .map(|p| p.health_check.url.clone())
-                .find(|url| !url.is_empty())
-                .unwrap_or_else(|| DEFAULT_TEST_URL.to_string());
-        }
         if group.kind != GroupKind::Select && had_proxies && group.interval == 0 {
-            group.interval = 300;
+            group.interval = DEFAULT_GROUP_INTERVAL;
         }
     }
     Ok((groups, refused))
@@ -452,26 +497,18 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
 
     warn_ignored_sections(&raw, &mut report);
     if dns.enable {
-        for (key, iface) in dns.dhcp_interfaces() {
+        for key in dns.dhcp_keys() {
             report.warn(
                 "dhcp_as_system",
                 key,
-                format!(
-                    "dhcp://{iface} is treated as system://: no DHCP client runs and the \
-                     servers are not bound to {iface}"
-                ),
+                "a dhcp:// upstream is treated as system://: no DHCP client runs and its \
+                 servers are not bound to the interface",
             );
         }
     }
 
-    let mut names = Names {
-        known: builtin::names()
-            .filter(|name| *name != "GLOBAL")
-            .map(str::to_string)
-            .collect(),
-        groups: HashSet::new(),
-        quarantined: HashSet::new(),
-    };
+    let mesh = MeshConfig::read(&raw.mesh)?;
+    let mut names = Names::initial(&mesh);
     let mut proxies: Vec<ProxyDef> = Vec::with_capacity(raw.proxies.len());
     let mut quarantined: Vec<Quarantined> = Vec::new();
     for (index, map) in std::mem::take(&mut raw.proxies).into_iter().enumerate() {
@@ -482,7 +519,7 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
             ProxyParse::Ok(def) => def.name.clone(),
             ProxyParse::Quarantined { name, .. } => name.clone(),
         };
-        if names.known.contains(&name) && !is_builtin(&name) || names.quarantined.contains(&name) {
+        if names.proxy_duplicate(&name) {
             return Err(
                 ConfigError::new(format!("proxy {name} is the duplicate name")).with_line(line),
             );
@@ -555,9 +592,14 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
         &mut referenced_quarantined,
     )?;
     validate_dialers(&proxies, &names)?;
+    validate_mesh_dialer(&mesh, &names)?;
     if !names.groups.contains("GLOBAL") {
-        let global = GroupDef::global(&proxies, &groups, DEFAULT_TEST_URL);
-        groups.push(global);
+        let extra: &[&str] = if mesh.tailscale.is_some() {
+            &[concord_common::mesh::TAILSCALE]
+        } else {
+            &[]
+        };
+        groups.push(GroupDef::global(&proxies, &groups, extra));
     }
 
     let provider_names: HashSet<&str> = rule_providers.iter().map(|p| p.name.as_str()).collect();
@@ -578,11 +620,6 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
     let inbounds = crate::listener::from_general(&raw.general, &mut report)?;
     crate::listener::check_refs(&inbounds, &names.known, &names.quarantined, &sub_rules)?;
 
-    let flag = |map: &Map, key: &str| {
-        map.get(key)
-            .and_then(crate::lenient::to_bool)
-            .unwrap_or(false)
-    };
     Ok(Profile {
         general,
         dns,
@@ -591,6 +628,7 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
         hosts: hosts_with_scripts(hosts, &mitm, &mut modules.list, &mut report),
         geo,
         ntp,
+        mesh,
         proxies,
         quarantined_names: names.quarantined,
         quarantined,
@@ -599,6 +637,7 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
         proxy_providers,
         rule_providers,
         sub_rules,
+        store_selected: flag(&raw.profile, "store-selected"),
         store_fake_ip: flag(&raw.profile, "store-fake-ip"),
         dialer_ip4p_convert: flag(&raw.experimental, "dialer-ip4p-convert"),
         refuse_all: false,
@@ -609,6 +648,12 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
         inbounds,
         report,
     })
+}
+
+fn flag(map: &Map, key: &str) -> bool {
+    map.get(key)
+        .and_then(crate::lenient::to_bool)
+        .unwrap_or(false)
 }
 
 fn check_fake_ip_filter(dns: &DnsConfig, provider_names: &HashSet<&str>) -> Result<()> {
@@ -645,7 +690,7 @@ rules:
     }
 
     fn error(text: &str) -> String {
-        load_text(text).unwrap_err().message
+        load_text(text).unwrap_err().to_string()
     }
 
     #[test]
@@ -659,7 +704,7 @@ rules:
             profile.groups[1].proxies,
             ["DIRECT", "REJECT", "a", "b", "g"]
         );
-        assert_eq!(profile.groups[0].url, DEFAULT_TEST_URL);
+        assert_eq!(profile.groups[0].url, None);
         assert!(!profile.report.has_warnings());
     }
 
@@ -751,7 +796,11 @@ rules:
             ),
             (
                 "dns: {default-nameserver: [1.1.1.1, dns.google]}\n",
-                "dns.default-nameserver[1]: default nameserver should be pure IP: dns.google",
+                "dns.default-nameserver[1]: default nameserver should be pure IP",
+            ),
+            (
+                "dns: {default-nameserver: ['https://dns.google/secret-token']}\n",
+                "dns.default-nameserver[0]: default nameserver should be pure IP",
             ),
             ("dns: {fake-ip-range: x}\n", "dns.fake-ip-range: "),
             (
@@ -773,10 +822,43 @@ rules:
     }
 
     #[test]
-    fn an_easytier_dns_server_is_skipped_and_a_list_of_only_those_answers_refused() {
-        let profile = load_text(
-            "dns:\n  nameserver: ['et://node', 8.8.8.8]\n  nameserver-policy: {'+.ts.net': 'easytier://node'}\n",
-        )
+    fn a_dns_server_of_a_node_set_aside_is_skipped_and_a_list_of_only_those_answers_refused() {
+        for (first, second) in [("et", "easytier"), ("ts", "tailscale")] {
+            a_node_dns_server_is_skipped(first, second);
+        }
+    }
+
+    #[test]
+    fn a_default_nameserver_of_a_node_set_aside_is_skipped_and_the_rest_must_be_addresses() {
+        for scheme in ["ts", "tailscale", "et"] {
+            let dns =
+                |servers: &str| load_text(&format!("dns:\n  default-nameserver: [{servers}]\n"));
+            let mixed = dns(&format!("'{scheme}://192.0.2.1', 'udp://192.0.2.53'")).unwrap();
+            let texts: Vec<&str> = mixed
+                .dns
+                .default_nameserver
+                .iter()
+                .map(|ns| ns.text.as_str())
+                .collect();
+            assert_eq!(texts, ["udp://192.0.2.53"], "{scheme}");
+            let warned = |w: &crate::Warning| w.path == "dns.default-nameserver[0]";
+            assert!(mixed.report.warnings.iter().any(warned));
+
+            let only = dns(&format!("'{scheme}://192.0.2.1'")).unwrap();
+            let refused = crate::dns::UpstreamScheme::Rcode(crate::dns::Rcode::Refused);
+            assert_eq!(only.dns.default_nameserver.len(), 1);
+            assert_eq!(only.dns.default_nameserver[0].scheme, refused, "{scheme}");
+
+            let named = dns(&format!("'{scheme}://192.0.2.1', 'udp://ns.example'")).unwrap_err();
+            let expected = "dns.default-nameserver[1]: default nameserver should be pure IP";
+            assert!(named.message().contains(expected), "{named}");
+        }
+    }
+
+    fn a_node_dns_server_is_skipped(first: &str, second: &str) {
+        let profile = load_text(&format!(
+            "dns:\n  nameserver: ['{first}://node', 8.8.8.8]\n  nameserver-policy: {{'+.ts.net': '{second}://node'}}\n",
+        ))
         .unwrap();
         let texts: Vec<&str> = profile
             .dns
@@ -841,6 +923,28 @@ rules:
         assert!(error(dialer).contains("circular dialer-proxy"));
         let missing = "proxies:\n  - {name: a, type: direct, dialer-proxy: zz}\n";
         assert!(error(missing).contains("dialer-proxy [zz] not found"));
+    }
+
+    #[test]
+    fn profile_load_reports_a_missing_sub_rule_before_a_later_cycle_edge() {
+        let yaml =
+            "sub-rules:\n  a: ['SUB-RULE,(DOMAIN,x.com),missing', 'SUB-RULE,(DOMAIN,x.com),a']\n";
+        assert_eq!(
+            error(yaml),
+            "sub-rules[a][0] [SUB-RULE,(DOMAIN,x.com),missing] error: sub-rule [missing] not found"
+        );
+    }
+
+    #[test]
+    fn profile_load_checks_a_sub_rule_chain_with_shared_successors() {
+        let mut yaml = String::from("sub-rules:\n");
+        for index in 0..12 {
+            let next = index + 1;
+            let rule = format!("\"SUB-RULE,(DOMAIN,example.com),sub-{next}\"");
+            yaml.push_str(&format!("  sub-{index}: [{rule}, {rule}]\n"));
+        }
+        yaml.push_str("  sub-12: ['MATCH,DIRECT']\nrules: ['MATCH,DIRECT']\n");
+        assert!(load_text(&yaml).is_ok());
     }
 
     #[test]
@@ -1042,8 +1146,52 @@ proxy-groups:
     }
 
     #[test]
+    fn what_a_dns_entry_is_reported_by_leaves_out_its_credentials() {
+        let text = "dns:\n  enable: true\n  nameserver:\n\
+                    \x20   - ts://user:hunter2@node/hunter2\n\
+                    \x20   - dhcp://user:hunter2?x@en0\n\
+                    \x20   - rcode://user:hunter2@refused\n\
+                    \x20   - https://resolver.example/dns-query/a@b\n";
+        let profile = load_text(text).unwrap();
+        let paths: Vec<&str> = profile
+            .report
+            .warnings
+            .iter()
+            .map(|w| w.path.as_str())
+            .collect();
+        assert_eq!(paths, ["dns.nameserver[0]", "dns.nameserver"]);
+        let warned = format!("{:?}", profile.report.warnings);
+        assert!(!warned.contains("hunter2"), "{warned}");
+        let https = profile.dns.nameserver.last().unwrap();
+        assert_eq!(
+            (https.host.as_str(), https.path.as_str()),
+            ("resolver.example", "/dns-query/a@b")
+        );
+
+        for (entry, reason) in [
+            ("https://u:hunter2/x@a.test", "invalid port after host"),
+            ("https://u:hunter2?x@a.test", "invalid port after host"),
+            ("https://u:hunter2#x@a.test", "invalid port after host"),
+            ("udp://[hunter2/x@a.test", "missing ']' in address"),
+            ("udp://[a]hunter2/x@a.test", "invalid address"),
+            ("udp://a:hunter2:b/x@a.test", "too many colons in address"),
+            ("rcode://u:hunter2#x@refused", "unsupported RCode type"),
+        ] {
+            let refused = error(&format!("dns:\n  nameserver: ['{entry}']\n"));
+            assert!(
+                refused.contains("NameServer[0]") && refused.ends_with(reason),
+                "{refused}"
+            );
+            assert!(!refused.contains("hunter2"), "{refused}");
+        }
+        let named = error("dns:\n  default-nameserver: ['udp://hunter2#x@1.1.1.1']\n");
+        assert!(named.contains("default-nameserver[0]"), "{named}");
+        assert!(!named.contains("hunter2"), "{named}");
+    }
+
+    #[test]
     fn a_dhcp_interface_upstream_is_warned_once_per_key() {
-        let text = "dns:\n  enable: true\n  nameserver: [\"dhcp://en0\", \"dhcp://en0\", 8.8.8.8]\n  fallback: [\"dhcp://en1\"]\n";
+        let text = "dns:\n  enable: true\n  nameserver: [\"dhcp://en0\", \"dhcp://en1\", 8.8.8.8]\n  fallback: [\"dhcp://en1\"]\n";
         let profile = load_str(text, &LoadOptions::default()).unwrap();
         let warned: Vec<_> = profile
             .report
@@ -1056,11 +1204,11 @@ proxy-groups:
             [
                 (
                     "dns.nameserver",
-                    "dhcp://en0 is treated as system://: no DHCP client runs and the servers are not bound to en0"
+                    "a dhcp:// upstream is treated as system://: no DHCP client runs and its servers are not bound to the interface"
                 ),
                 (
                     "dns.fallback",
-                    "dhcp://en1 is treated as system://: no DHCP client runs and the servers are not bound to en1"
+                    "a dhcp:// upstream is treated as system://: no DHCP client runs and its servers are not bound to the interface"
                 ),
             ]
         );
@@ -1122,7 +1270,7 @@ proxy-groups:
             (format!("{profile:?}"), report.warnings)
         };
         let empty = loaded("");
-        for key in ["quic-go-disable-gso", "quic-go-disable-ecn", "fingerprints"] {
+        for key in crate::keys::EXPERIMENTAL_UNREAD {
             for value in ["true", "false", "bogus", "[a]", "{a: 1}", "null"] {
                 let text = format!("experimental:\n  {key}: {value}\n");
                 assert_eq!(loaded(&text), empty, "{key}: {value}");
@@ -1263,6 +1411,67 @@ proxy-groups:
         assert_eq!(
             profile.dns.upstream_proxy_names().collect::<Vec<_>>(),
             ["proxy-x"]
+        );
+    }
+
+    #[test]
+    fn mesh_tailscale_reserves_tailscale_builtin_and_excludes_it_from_include_all() {
+        let profile = load_text(
+            "mesh:\n  tailscale: {enable: true}\n\
+             proxies:\n  - {name: hop, type: socks5, server: 127.0.0.1, port: 1080, dialer-proxy: TAILSCALE}\n\
+             proxy-groups:\n  - {name: all, type: select, include-all-proxies: true}\n\
+             \x20 - {name: pick, type: select, proxies: [TAILSCALE, DIRECT]}\n\
+             rules:\n  - DOMAIN,exit.test,TAILSCALE\n  - MATCH,DIRECT\n",
+        )
+        .unwrap();
+        let all = profile.groups.iter().find(|g| g.name == "all").unwrap();
+        assert_eq!(all.proxies, ["hop"]);
+        let pick = profile.groups.iter().find(|g| g.name == "pick").unwrap();
+        assert_eq!(pick.proxies, ["TAILSCALE", "DIRECT"]);
+        let global = profile.groups.iter().find(|g| g.name == "GLOBAL").unwrap();
+        assert!(global.proxies.iter().any(|p| p == "TAILSCALE"));
+
+        assert!(
+            error(
+                "mesh:\n  tailscale: {enable: true}\n\
+                 proxies:\n  - {name: TAILSCALE, type: socks5, server: 127.0.0.1, port: 1080}\n",
+            )
+            .contains("duplicate name")
+        );
+        assert!(
+            error(
+                "mesh:\n  tailscale: {enable: true}\n\
+                 proxy-groups:\n  - {name: TAILSCALE, type: select, proxies: [DIRECT]}\n",
+            )
+            .contains("duplicate name")
+        );
+        assert!(
+            error("mesh:\n  tailscale:\n    enable: true\n    dialer-proxy: missing\n")
+                .contains("not found")
+        );
+
+        let without_mesh = load_text(
+            "mesh:\n  tailscale: {}\n\
+             proxies:\n  - {name: TAILSCALE, type: socks5, server: 127.0.0.1, port: 1080}\n",
+        )
+        .unwrap();
+        assert_eq!(without_mesh.proxies[0].name, "TAILSCALE");
+    }
+
+    #[test]
+    fn proxy_type_tailscale_is_quarantined_and_points_to_mesh_tailscale() {
+        let profile = load_text(
+            "proxies:\n  - {name: old-ts, type: tailscale, hostname: laptop}\n\
+             rules:\n  - MATCH,DIRECT\n",
+        )
+        .unwrap();
+        assert!(profile.proxies.is_empty());
+        assert_eq!(profile.quarantined.len(), 1);
+        assert_eq!(profile.quarantined[0].name, "old-ts");
+        assert!(
+            profile.quarantined[0].reason.contains("mesh.tailscale"),
+            "{}",
+            profile.quarantined[0].reason
         );
     }
 }

@@ -23,7 +23,7 @@ fn live(_: &usize) -> bool {
 
 fn pair(got: io::Result<Got<usize>>) -> (usize, bool) {
     let got = got.unwrap();
-    (got.value, got.reused)
+    (*got.value, got.reused)
 }
 
 #[tokio::test]
@@ -107,8 +107,9 @@ async fn cancelling_the_dial_releases_waiters_and_allows_another_dial() {
         waiter.await.err().unwrap().kind(),
         io::ErrorKind::Interrupted
     );
-    assert_eq!(pair(slot.get(live, async { Ok(1) }).await), (1, false));
-    assert_eq!(slot.take(), Some(1));
+    let got = slot.get(live, async { Ok(1) }).await.unwrap();
+    assert_eq!((*got.value, got.reused), (1, false));
+    assert_eq!(slot.take_if_same(&got.value).as_deref(), Some(&1));
     assert_eq!(pair(slot.get(live, async { Ok(2) }).await), (2, false));
 }
 
@@ -116,11 +117,9 @@ async fn cancelling_the_dial_releases_waiters_and_allows_another_dial() {
 async fn a_dead_session_is_dropped_and_dialled_again() {
     let slot = SharedDial::new();
     assert_eq!(pair(slot.get(live, async { Ok(1) }).await), (1, false));
-    assert_eq!(
-        pair(slot.get(|n| *n != 1, async { Ok(2) }).await),
-        (2, false)
-    );
-    assert_eq!(slot.take(), Some(2));
+    let got = slot.get(|n| *n != 1, async { Ok(2) }).await.unwrap();
+    assert_eq!((*got.value, got.reused), (2, false));
+    assert_eq!(slot.take_if_same(&got.value).as_deref(), Some(&2));
 }
 
 #[tokio::test]
@@ -168,8 +167,34 @@ async fn a_dial_that_completes_after_a_reset_is_not_cached() {
         first.await.err().unwrap().kind(),
         io::ErrorKind::ConnectionAborted
     );
-    assert_eq!(pair(waiter.await), (2, false));
-    assert_eq!(slot.take(), Some(2));
+    let got = waiter.await.unwrap();
+    assert_eq!((*got.value, got.reused), (2, false));
+    assert_eq!(slot.take_if_same(&got.value).as_deref(), Some(&2));
+}
+
+#[tokio::test]
+async fn late_failure_on_old_session_does_not_evict_replacement_session() {
+    let slot = SharedDial::new();
+    let first = slot.get(live, async { Ok(10) }).await.unwrap();
+    let shared = slot
+        .get(live, async { panic!("must reuse session 10") })
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&first.value, &shared.value));
+
+    // Caller 1 fails on session 10, evicts it, and dials replacement session 20.
+    assert_eq!(slot.take_if_same(&first.value).as_deref(), Some(&10));
+    let replacement = slot.get(live, async { Ok(20) }).await.unwrap();
+    assert!(!Arc::ptr_eq(&replacement.value, &first.value));
+
+    // Caller 2's late failure on old session 10 must NOT evict replacement session 20.
+    assert_eq!(slot.take_if_same(&shared.value), None);
+    let reused = slot
+        .get(live, async { panic!("must still reuse session 20") })
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&reused.value, &replacement.value));
+    assert_eq!((*reused.value, reused.reused), (20, true));
 }
 
 struct CountingDialer {
@@ -198,6 +223,12 @@ impl CountingDialer {
         if self.stall.swap(false, Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
+    }
+}
+
+impl crate::UpstreamTunnel for CountingDialer {
+    fn begin(self: Arc<Self>) -> Arc<dyn crate::UpstreamDialer> {
+        self
     }
 }
 
@@ -288,7 +319,14 @@ async fn upstream_answering(
     barrier: Option<Arc<tokio::sync::Barrier>>,
     handler: Handler,
 ) -> (Arc<crate::Resolver>, Arc<CountingDialer>) {
-    upstream_on(protocol, fail, barrier, handler, Tasks::default()).await
+    upstream_on(
+        protocol,
+        fail,
+        barrier,
+        handler,
+        Tasks::current(Default::default(), Default::default()),
+    )
+    .await
 }
 
 async fn upstream_on(
@@ -324,7 +362,7 @@ async fn upstream_on(
     });
     let sink = Arc::new(Sink::default());
     let mut deps = deps(&sink);
-    deps.dialer = Arc::downgrade(&dialer) as Weak<dyn crate::UpstreamDialer>;
+    deps.dialer = Arc::downgrade(&dialer) as Weak<dyn crate::UpstreamTunnel>;
     deps.tasks = tasks;
     let resolver = crate::Resolver::new(&config(&[url]), &HostsConfig::default(), deps).unwrap();
     (resolver, dialer)
@@ -356,9 +394,7 @@ async fn each_encrypted_transport_dials_again_after_a_failed_query() {
                 client.address().starts_with("https://") || client.address().starts_with("quic://")
             })
             .unwrap();
-        let cx = crate::dialer::Cx {
-            initiator: Initiator::App,
-        };
+        let cx = crate::dialer::Cx::new(Initiator::App);
         let first = crate::msg::build_query("first.test", RecordType::A).unwrap();
         let err = client.exchange(&first, cx).await.unwrap_err();
         assert!(
@@ -385,9 +421,7 @@ async fn a_network_reset_overtakes_the_quic_dial_in_progress() {
                 client.address().starts_with("https://") || client.address().starts_with("quic://")
             })
             .unwrap();
-        let cx = crate::dialer::Cx {
-            initiator: Initiator::App,
-        };
+        let cx = crate::dialer::Cx::new(Initiator::App);
         let first = crate::msg::build_query("first.test", RecordType::A).unwrap();
         let mut first = client.exchange(&first, cx);
         while dialer.attempts.load(Ordering::SeqCst) == 0 {
@@ -421,9 +455,7 @@ async fn a_network_reset_overtakes_the_tcp_dial_in_progress() {
                 client.address().starts_with("https://") || client.address().starts_with("tls://")
             })
             .unwrap();
-        let cx = crate::dialer::Cx {
-            initiator: Initiator::App,
-        };
+        let cx = crate::dialer::Cx::new(Initiator::App);
         let first = crate::msg::build_query("first.test", RecordType::A).unwrap();
         let mut first = client.exchange(&first, cx);
         while dialer.attempts.load(Ordering::SeqCst) == 0 {

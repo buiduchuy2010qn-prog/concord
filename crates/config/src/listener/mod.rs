@@ -7,11 +7,13 @@ mod tunnel;
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 
+use concord_common::Address;
 use indexmap::IndexMap;
 
 use crate::error::{ConfigError, Result};
 
 use crate::net::PortRange;
+use crate::protocol::mieru_credentials;
 
 pub use parse::{LISTENER_TYPES, from_general, read};
 pub use tunnel::{HostPort, TunnelDef};
@@ -68,12 +70,16 @@ pub enum ListenerKind {
     TProxy { udp: bool },
     Tunnel { networks: Networks, target: String },
     Shadowsocks(SsServer),
+    Snell(SnellServer),
     Vmess(VmessServer),
     Vless(VlessServer),
     Trojan(TrojanServer),
     Tuic(TuicServer),
     Hysteria2(Hysteria2Server),
+    Hysteria2Realm(Hysteria2RealmServer),
     AnyTls(AnyTlsServer),
+    Mieru(MieruServer),
+    ShadowQuic(Box<ShadowQuicServer>),
 }
 
 impl ListenerKind {
@@ -86,12 +92,16 @@ impl ListenerKind {
             ListenerKind::TProxy { .. } => "tproxy",
             ListenerKind::Tunnel { .. } => "tunnel",
             ListenerKind::Shadowsocks(_) => "shadowsocks",
+            ListenerKind::Snell(_) => "snell",
             ListenerKind::Vmess(_) => "vmess",
             ListenerKind::Vless(_) => "vless",
             ListenerKind::Trojan(_) => "trojan",
             ListenerKind::Tuic(_) => "tuic",
             ListenerKind::Hysteria2(_) => "hysteria2",
+            ListenerKind::Hysteria2Realm(_) => "hysteria2-realm",
             ListenerKind::AnyTls(_) => "anytls",
+            ListenerKind::Mieru(_) => "mieru",
+            ListenerKind::ShadowQuic(_) => "shadowquic",
         }
     }
 }
@@ -119,7 +129,6 @@ pub struct ProxyServer {
     pub users: ProxyUsers,
     /// SOCKS and mixed only; `true` unless the profile says otherwise.
     pub udp: bool,
-    pub tls: Option<ServerTls>,
 }
 
 /// A certificate is inline PEM or a path the engine resolves within the home directory.
@@ -129,6 +138,19 @@ pub struct ServerTls {
     pub private_key: String,
     pub client_auth: ClientAuth,
     pub client_auth_cert: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TcpTls {
+    pub tls: ServerTls,
+    pub ech_key: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TcpSecurity {
+    Plain,
+    Tls(TcpTls),
+    Wrapped(Security),
 }
 
 /// mihomo's `component/ca/auth.go:17-30`.
@@ -147,7 +169,10 @@ pub enum ClientAuth {
 pub struct HttpCarriers {
     pub ws_path: Option<String>,
     pub grpc_service_name: Option<String>,
+    pub xhttp: Option<XhttpServer>,
 }
+
+pub use concord_common::xhttp::XhttpServerOptions as XhttpServer;
 
 /// `mux-option` (`listener/inbound/mux.go`). A listener that takes it serves sing-mux
 /// streams whether or not it is written; it says what the server asks of them.
@@ -176,6 +201,56 @@ pub struct ShadowTlsServer {
     pub wildcard_sni: WildcardSni,
 }
 
+/// The one layer besides TLS mihomo lets a listener take (`sing_vless/server.go:127-145`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Security {
+    Reality(RealityServer),
+    WithUser(UserSecurity),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UserSecurity {
+    ShadowTls(ShadowTlsServer),
+    Jls(JlsServer),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JlsUser {
+    pub username: String,
+    pub password: String,
+}
+
+/// mihomo's `listener/inbound/jls.go` (`jls-config`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JlsServer {
+    pub users: Vec<JlsUser>,
+    pub sni: String,
+    pub dest: Address,
+    pub alpn: Vec<String>,
+    pub proxy: String,
+    pub rate_limit: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RealityServer {
+    pub dest: String,
+    pub private_key: [u8; 32],
+    pub short_ids: Vec<[u8; 8]>,
+    pub server_names: Vec<String>,
+    /// 0 leaves the client's time unchecked.
+    pub max_time_difference_us: u64,
+    pub proxy: String,
+    pub limit_fallback_upload: RealityLimit,
+    pub limit_fallback_download: RealityLimit,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RealityLimit {
+    pub after_bytes: u64,
+    pub bytes_per_sec: u64,
+    pub burst_bytes_per_sec: u64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShadowTlsHandshake {
     pub dest: String,
@@ -191,6 +266,12 @@ pub enum WildcardSni {
     All,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimpleObfsMode {
+    Http,
+    Tls,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SsServer {
     pub cipher: String,
@@ -198,8 +279,19 @@ pub struct SsServer {
     /// By user name, the password (AEAD) or the user PSK (2022).
     pub users: IndexMap<String, String>,
     pub udp: bool,
-    pub shadow_tls: Option<ShadowTlsServer>,
+    pub simple_obfs: Option<SimpleObfsMode>,
+    pub security: Option<UserSecurity>,
     pub mux: MuxServer,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnellServer {
+    pub psk: String,
+    pub version: u8,
+    pub mode: String,
+    pub udp: bool,
+    pub simple_obfs: Option<SimpleObfsMode>,
+    pub security: Option<UserSecurity>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -212,8 +304,7 @@ pub struct VmessUser {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VmessServer {
     pub users: Vec<VmessUser>,
-    pub tls: Option<ServerTls>,
-    pub shadow_tls: Option<ShadowTlsServer>,
+    pub security: TcpSecurity,
     pub carriers: HttpCarriers,
     pub mux: MuxServer,
 }
@@ -228,8 +319,8 @@ pub struct VlessUser {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VlessServer {
     pub users: Vec<VlessUser>,
-    pub tls: Option<ServerTls>,
-    pub shadow_tls: Option<ShadowTlsServer>,
+    pub decryption: Option<String>,
+    pub security: TcpSecurity,
     pub carriers: HttpCarriers,
     pub mux: MuxServer,
 }
@@ -241,12 +332,29 @@ pub struct TrojanUser {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrojanSsServer {
+    pub method: String,
+    pub password: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrojanServer {
     pub users: Vec<TrojanUser>,
-    pub tls: Option<ServerTls>,
-    pub shadow_tls: Option<ShadowTlsServer>,
+    pub security: TcpSecurity,
+    pub ss: Option<TrojanSsServer>,
     pub carriers: HttpCarriers,
     pub mux: MuxServer,
+}
+
+/// mihomo's `listener/inbound/hysteria2_realm.go`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hysteria2RealmServer {
+    pub token: String,
+    pub max_realms: usize,
+    pub max_realms_per_ip: usize,
+    pub trusted_proxy_header: String,
+    pub realm_name_pattern: String,
+    pub tls: Option<TcpTls>,
 }
 
 /// mihomo's `listener/inbound/anytls.go`.
@@ -256,8 +364,7 @@ pub struct AnyTlsServer {
     pub users: IndexMap<String, String>,
     /// As written; empty for the default scheme.
     pub padding_scheme: String,
-    pub tls: Option<ServerTls>,
-    pub shadow_tls: Option<ShadowTlsServer>,
+    pub security: TcpSecurity,
 }
 
 /// mihomo's `listener/config/tuic.go`. The numbers are as written, 0 where absent: the
@@ -280,14 +387,34 @@ pub struct TuicServer {
     pub mux: MuxServer,
 }
 
+/// How a Hysteria 2 listener obfuscates its UDP datagrams.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Hysteria2Obfs {
+    #[default]
+    None,
+    Salamander(String),
+    Gecko {
+        password: String,
+        min_packet_size: usize,
+        max_packet_size: usize,
+    },
+}
+
+/// mihomo's `listener/inbound/hysteria2.go` `Hysteria2RealmOption`: NAT hole-punching
+/// registration with a `hysteria2-realm` control server.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Hysteria2ServerRealm {
+    pub realm: crate::proxy::Hysteria2Realm,
+    pub proxy: String,
+}
+
 /// mihomo's `listener/inbound/hysteria2.go`. Rates and windows are as written, empty or 0
 /// where absent; the server applies sing-quic's defaults.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hysteria2Server {
     /// By name, the password.
     pub users: IndexMap<String, String>,
-    /// The Salamander password, when the listener obfuscates.
-    pub salamander: Option<String>,
+    pub obfs: Hysteria2Obfs,
     pub up: String,
     pub down: String,
     pub ignore_client_bandwidth: bool,
@@ -303,6 +430,7 @@ pub struct Hysteria2Server {
     pub max_conn_window: u64,
     pub masquerade: Option<Masquerade>,
     pub mux: MuxServer,
+    pub realm: Option<Box<Hysteria2ServerRealm>>,
 }
 
 /// What a hysteria2 listener answers a request that is not a client's authentication
@@ -313,6 +441,69 @@ pub enum Masquerade {
     File(String),
     /// A reverse proxy to this `http` or `https` URL.
     Proxy(http::Uri),
+}
+
+/// Underlay transport a mieru listener accepts (`listener/inbound/mieru.go:122-128`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MieruTransport {
+    Tcp,
+    Udp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MieruServer {
+    pub transport: MieruTransport,
+    pub users: IndexMap<String, String>,
+    pub traffic_pattern: String,
+    pub user_hint_is_mandatory: bool,
+    pub tcp_idle_timeout_secs: u64,
+}
+
+impl MieruServer {
+    /// What a listener must hold, however it was made.
+    pub fn check(&self) -> Result<(), &'static str> {
+        if self.users.is_empty() {
+            return Err("users is empty");
+        }
+        for (username, password) in &self.users {
+            mieru_credentials(username, password)?;
+        }
+        if self.tcp_idle_timeout_secs != 0 && self.tcp_idle_timeout_secs < 60 {
+            return Err("invalid TCP idle timeout: minimum supported value is 60");
+        }
+        Ok(())
+    }
+}
+
+/// Camouflage upstream a `shadowquic` listener forwards unauthenticated UDP traffic to
+/// (`listener/config/shadowquic.go:13-18`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShadowQuicJlsUpstream {
+    pub addr: String,
+    pub sni: String,
+    pub proxy: String,
+    pub rate_limit: u64,
+}
+
+/// `shadowquic` listener options (`listener/config/shadowquic.go:20-40`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShadowQuicServer {
+    pub users: Vec<JlsUser>,
+    pub jls_upstream: ShadowQuicJlsUpstream,
+    pub alpn: Vec<String>,
+    pub zero_rtt: bool,
+    pub congestion: String,
+    pub up: String,
+    pub down: String,
+    pub ignore_client_bandwidth: bool,
+    pub max_idle_ms: u64,
+    pub max_datagram_frame_size: u64,
+    pub recv_window_conn: u64,
+    pub recv_window: u64,
+    pub disable_mtu_discovery: bool,
+    pub cwnd: u32,
+    pub bbr_profile: String,
+    pub mux: MuxServer,
 }
 
 /// Everything a profile opens besides the fixed ports of the general section.

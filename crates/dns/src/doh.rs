@@ -16,13 +16,12 @@ use hyper::body::Incoming;
 use hyper::client::conn::{http1, http2};
 use hyper_util::rt::{TokioIo, TokioTimer};
 
-use crate::client::{Client, Params, checked, decode, encode, with_random_id, with_timeout};
+use crate::client::{Client, Params, by_deadline, checked_with_id, decode, encode, host_port};
 use crate::dialer::{Connector, Cx};
 use crate::dot::tls_connector;
+use crate::msg::MAX_MESSAGE_BYTES;
 use crate::resets::{Resets, Ticket, overtaken};
-use crate::shared_dial::Got;
 
-const MAX_BODY: usize = 65_535;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 const PING_TIMEOUT: Duration = Duration::from_secs(15);
@@ -37,11 +36,13 @@ pub(crate) struct DohTarget {
 
 impl DohTarget {
     pub(crate) fn host_port(&self) -> String {
-        if self.host.contains(':') {
-            format!("[{}]:{}", self.host, self.port)
-        } else {
-            format!("{}:{}", self.host, self.port)
-        }
+        host_port(&self.host, self.port)
+    }
+
+    /// What events, logs and errors name this upstream by. The path may carry an access
+    /// token, so only the request takes it.
+    pub(crate) fn origin(&self) -> String {
+        format!("{}://{}", self.scheme(), self.host_port())
     }
 
     fn authority(&self) -> String {
@@ -73,12 +74,14 @@ impl DohTarget {
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))
     }
 
-    fn scheme(&self) -> &'static str {
+    pub(crate) fn scheme(&self) -> &'static str {
         if self.secure { "https" } else { "http" }
     }
 }
 
 pub(crate) type Body = Full<Bytes>;
+
+type H2Sender = Arc<http2::SendRequest<Body>>;
 
 /// `https://` and `http://` upstreams over HTTP/2, or HTTP/1.1 when the server
 /// does not negotiate h2. The connection is dialed through the `Connector`, so
@@ -87,13 +90,24 @@ pub(crate) struct DohClient {
     target: DohTarget,
     connector: Arc<Connector>,
     tls: Option<TlsConnector>,
-    h2: Mutex<Option<http2::SendRequest<Body>>>,
-    h1: Mutex<Vec<http1::SendRequest<Body>>>,
+    pool: Mutex<SenderPool>,
+}
+
+struct SenderPool {
+    h2: Option<H2Sender>,
+    h1: Vec<http1::SendRequest<Body>>,
     resets: Resets,
 }
 
+impl SenderPool {
+    fn live_h2(&mut self) -> &mut Option<H2Sender> {
+        self.h2.take_if(|sender| sender.is_closed());
+        &mut self.h2
+    }
+}
+
 enum Sender {
-    H2(http2::SendRequest<Body>),
+    H2(H2Sender),
     H1(http1::SendRequest<Body>),
 }
 
@@ -112,53 +126,45 @@ impl DohClient {
             target,
             connector,
             tls,
-            h2: Mutex::new(None),
-            h1: Mutex::new(Vec::new()),
-            resets: Resets::new(),
+            pool: Mutex::new(SenderPool {
+                h2: None,
+                h1: Vec::new(),
+                resets: Resets::new(),
+            }),
         })
     }
 
-    async fn sender(&self, cx: Cx, ticket: Ticket) -> io::Result<Got<Sender>> {
-        if let Some(idle) = self.idle_h1().await {
-            return Ok(idle);
-        }
-        {
-            let mut cached = lock(&self.h2);
-            cached.take_if(|sender| sender.is_closed());
-            if let Some(sender) = &*cached {
-                return Ok(Got {
-                    value: Sender::H2(sender.clone()),
-                    reused: true,
-                });
-            }
-        }
-        let mut sender = self.resets.dial(ticket, self.dial(cx)).await?;
-        if let Sender::H2(connected) = &mut sender {
-            let mut cached = lock(&self.h2);
-            if !self.resets.none_since(ticket) {
-                return Err(overtaken());
-            }
-            match cached.as_ref().filter(|sender| !sender.is_closed()) {
-                Some(current) => *connected = current.clone(),
-                None => *cached = Some(connected.clone()),
-            }
-        }
-        Ok(Got {
-            value: sender,
-            reused: false,
-        })
-    }
-
-    async fn idle_h1(&self) -> Option<Got<Sender>> {
+    /// A sender from the pool, or what to dial one under.
+    async fn pooled(&self) -> Result<(Sender, Ticket), (Resets, Ticket)> {
         loop {
-            let mut sender = lock(&self.h1).pop()?;
+            let (mut sender, ticket) = {
+                let mut pool = lock(&self.pool);
+                let ticket = pool.resets.ticket();
+                if let Some(sender) = pool.h1.pop() {
+                    (sender, ticket)
+                } else if let Some(sender) = pool.live_h2() {
+                    return Ok((Sender::H2(sender.clone()), ticket));
+                } else {
+                    return Err((pool.resets.clone(), ticket));
+                }
+            };
             if sender.ready().await.is_ok() {
-                return Some(Got {
-                    value: Sender::H1(sender),
-                    reused: true,
-                });
+                return Ok((Sender::H1(sender), ticket));
             }
         }
+    }
+
+    async fn dial_into_pool(&self, resets: Resets, ticket: Ticket, cx: Cx) -> io::Result<Sender> {
+        Ok(match resets.dial(ticket, self.dial(cx)).await? {
+            Sender::H2(sender) => {
+                let mut pool = lock(&self.pool);
+                if !pool.resets.none_since(ticket) {
+                    return Err(overtaken());
+                }
+                Sender::H2(pool.live_h2().get_or_insert(sender).clone())
+            }
+            h1 => h1,
+        })
     }
 
     async fn dial(&self, cx: Cx) -> io::Result<Sender> {
@@ -188,7 +194,7 @@ impl DohClient {
             self.connector.tasks().spawn(async move {
                 let _ = conn.await;
             });
-            Ok(Sender::H2(sender))
+            Ok(Sender::H2(Arc::new(sender)))
         } else {
             let (sender, conn) = http1::handshake(TokioIo::new(io))
                 .await
@@ -200,67 +206,69 @@ impl DohClient {
         }
     }
 
-    fn drop_connections(&self) {
-        lock(&self.h2).take();
-        {
-            let mut idle = lock(&self.h1);
-            idle.clear();
-        }
-    }
-
-    fn request(&self, query: &[u8], h2: bool) -> io::Result<Request<Body>> {
-        self.target.request(query, h2)
-    }
-
-    async fn round_trip(
+    /// One send over `sender`. Only an answer to `query` returns an HTTP/1 sender to the
+    /// pool, and a failure takes an HTTP/2 sender out of it.
+    async fn attempt(
         &self,
         sender: Sender,
-        query: &[u8],
         ticket: Ticket,
+        query: &Message,
+        bytes: &[u8],
     ) -> io::Result<Message> {
-        let (response, keep) = match sender {
-            Sender::H2(mut sender) => {
-                let response = sender
-                    .send_request(self.request(query, true)?)
-                    .await
-                    .map_err(io::Error::other)?;
-                (response, None)
+        match sender {
+            Sender::H2(sender) => {
+                let answer = async {
+                    let request = self.target.request(bytes, true)?;
+                    let response = (*sender)
+                        .clone()
+                        .send_request(request)
+                        .await
+                        .map_err(io::Error::other)?;
+                    self.read(response, query).await
+                }
+                .await;
+                if answer.is_err() {
+                    lock(&self.pool)
+                        .h2
+                        .take_if(|current| Arc::ptr_eq(current, &sender));
+                }
+                answer
             }
             Sender::H1(mut sender) => {
                 let response = sender
-                    .send_request(self.request(query, false)?)
+                    .send_request(self.target.request(bytes, false)?)
                     .await
                     .map_err(io::Error::other)?;
-                (response, Some(sender))
-            }
-        };
-        let message = self.read(response).await?;
-        if let Some(sender) = keep {
-            let mut idle = lock(&self.h1);
-            if !sender.is_closed() && idle.len() < MAX_IDLE && self.resets.none_since(ticket) {
-                idle.push(sender);
+                let answer = self.read(response, query).await?;
+                let mut pool = lock(&self.pool);
+                if !sender.is_closed() && pool.h1.len() < MAX_IDLE && pool.resets.none_since(ticket)
+                {
+                    pool.h1.push(sender);
+                }
+                Ok(answer)
             }
         }
-        Ok(message)
     }
 
-    async fn read(&self, response: http::Response<Incoming>) -> io::Result<Message> {
+    async fn read(
+        &self,
+        response: http::Response<Incoming>,
+        query: &Message,
+    ) -> io::Result<Message> {
         let status = response.status();
-        let body = Limited::new(response.into_body(), MAX_BODY)
+        let body = Limited::new(response.into_body(), MAX_MESSAGE_BYTES)
             .collect()
             .await
             .map_err(|err| io::Error::other(err.to_string()))?
             .to_bytes();
         if status != StatusCode::OK {
             return Err(io::Error::other(format!(
-                "expected status 200, got {} from {}://{}{}",
+                "expected status 200, got {} from {}",
                 status.as_u16(),
-                self.target.scheme(),
-                self.target.host_port(),
-                self.target.path()
+                self.address()
             )));
         }
-        decode(&body)
+        checked_with_id(query, decode(&body)?)
     }
 }
 
@@ -268,50 +276,40 @@ impl DohClient {
 impl Client for DohClient {
     async fn exchange(&self, req: &Message, cx: Cx) -> io::Result<Message> {
         let original = req.metadata.id;
-        let mut query = with_random_id(req);
+        let mut query = req.clone();
         query.metadata.id = 0;
         let bytes = encode(&query)?;
-        with_timeout(async {
-            let mut reused = true;
-            loop {
-                let ticket = self.resets.ticket();
-                let sender = self.sender(cx, ticket).await?;
-                reused &= sender.reused;
-                let answer = self
-                    .round_trip(sender.value, &bytes, ticket)
-                    .await
-                    .and_then(|resp| checked(&query, resp));
-                match answer {
-                    Ok(mut resp) => {
-                        resp.metadata.id = original;
-                        return Ok(resp);
-                    }
-                    Err(err) => {
-                        self.drop_connections();
-                        if !reused {
-                            return Err(err);
-                        }
-                        reused = false;
-                        tracing::debug!("re-creating the DoH connection after {err}");
-                    }
+        let mut resp = by_deadline(cx, async {
+            let mut found = self.pooled().await;
+            // A pooled connection may have died since its last use: that failure, and no
+            // other, is sent once more.
+            if let Ok((sender, ticket)) = found {
+                match self.attempt(sender, ticket, &query, &bytes).await {
+                    Ok(resp) => return Ok(resp),
+                    Err(err) => tracing::debug!("re-creating the DoH connection after {err}"),
                 }
+                found = self.pooled().await;
             }
+            let (sender, ticket) = match found {
+                Ok(pooled) => pooled,
+                Err((resets, ticket)) => (self.dial_into_pool(resets, ticket, cx).await?, ticket),
+            };
+            self.attempt(sender, ticket, &query, &bytes).await
         })
-        .await
+        .await?;
+        resp.metadata.id = original;
+        Ok(resp)
     }
 
     fn address(&self) -> String {
-        format!(
-            "{}://{}{}",
-            self.target.scheme(),
-            self.target.host_port(),
-            self.target.path()
-        )
+        self.target.origin()
     }
 
     fn reset(&self) {
-        self.resets.bump();
-        self.drop_connections();
+        let mut pool = lock(&self.pool);
+        pool.resets.bump();
+        pool.h2.take();
+        pool.h1.clear();
     }
 }
 
