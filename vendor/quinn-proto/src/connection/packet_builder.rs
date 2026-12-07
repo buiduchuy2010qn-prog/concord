@@ -5,7 +5,7 @@ use tracing::{debug, trace, trace_span};
 use super::{Connection, SentFrames, spaces::SentPacket};
 use crate::{
     ConnectionId, Instant, TransportError, TransportErrorCode,
-    congestion::{AppLimitedUpdate::Mark, SendState},
+    congestion::PacketSent,
     connection::ConnectionSide,
     frame::{self, Close, FrameStruct},
     packet::{FIXED_BIT, Header, InitialHeader, LongType, PacketNumber, PartialEncode, SpaceId},
@@ -203,51 +203,14 @@ impl PacketBuilder {
         );
     }
 
-    pub(super) fn finish_in_batch(
+    /// Encrypt the packet and track it on the current path.
+    pub(super) fn finish_and_track(
         self,
         now: Instant,
         conn: &mut Connection,
         sent: Option<SentFrames>,
         buffer: &mut Vec<u8>,
-        batch: &mut SendState,
     ) {
-        let space = self.space;
-        let number = self.exact_number;
-        // Reference BBR flight excludes padding-only and ACK-only packets.
-        let prior = conn.path.in_flight.ack_eliciting;
-        let prior_bytes = conn.path.in_flight.bytes;
-        if !self.finish_and_track(now, conn, sent, buffer) {
-            return;
-        }
-        let path = &mut conn.path;
-        let limited = if path.idle_long_enough(now) && prior_bytes < path.congestion.window() {
-            let mut boundary = conn.spaces.each_ref().map(|space| space.next_packet_number);
-            boundary[space as usize] = number;
-            path.congestion.update_app_limited(Mark(boundary))
-        } else {
-            path.congestion.is_app_limited()
-        };
-        batch.app_limited_with_empty_flight |= prior == 0 && limited;
-        batch.empty_flight_after_send |= path.in_flight.ack_eliciting == 0;
-    }
-
-    pub(super) fn finish_standalone(
-        self,
-        now: Instant,
-        conn: &mut Connection,
-        sent: SentFrames,
-        buffer: &mut Vec<u8>,
-    ) {
-        self.finish_and_track(now, conn, Some(sent), buffer);
-    }
-
-    fn finish_and_track(
-        self,
-        now: Instant,
-        conn: &mut Connection,
-        sent: Option<SentFrames>,
-        buffer: &mut Vec<u8>,
-    ) -> bool {
         let ack_eliciting = self.ack_eliciting;
         let exact_number = self.exact_number;
         let space_id = self.space;
@@ -255,13 +218,33 @@ impl PacketBuilder {
         let wire_size = size as u16;
         let sent = match sent {
             Some(sent) => sent,
-            None => return false,
+            None => return,
         };
 
         let size = match padded || ack_eliciting {
             true => wire_size,
             false => 0,
         };
+
+        // Concord: an idle sender is marked before the controller records the packet, and the
+        // reference BBR flight excludes padding-only and ACK-only packets.
+        if conn.path.idle_long_enough(now)
+            && conn.path.in_flight.bytes < conn.path.congestion.window()
+        {
+            let mut boundary = conn.spaces.each_ref().map(|space| space.next_packet_number);
+            boundary[space_id as usize] = exact_number;
+            conn.path.congestion.mark_app_limited(boundary);
+        }
+        let delivery = conn.path.congestion.on_packet_sent(
+            now,
+            PacketSent {
+                space: space_id,
+                number: exact_number,
+                bytes: size.into(),
+                ack_eliciting,
+                flight_was_empty: conn.path.in_flight.ack_eliciting == 0,
+            },
+        );
 
         let packet = SentPacket {
             path_generation: conn.path.generation(),
@@ -271,6 +254,7 @@ impl PacketBuilder {
             ack_eliciting,
             retransmits: sent.retransmits,
             stream_frames: sent.stream_frames,
+            delivery: delivery.map(Box::new),
         };
 
         conn.path
@@ -289,7 +273,6 @@ impl PacketBuilder {
         }
         // Concord: rate pacing counts ACK-only bytes too; the default pacer still charges only `size`.
         conn.path.pacing.on_transmit_at(size, wire_size, now);
-        true
     }
 
     /// Encrypt packet, returning the length of the packet and whether padding was added

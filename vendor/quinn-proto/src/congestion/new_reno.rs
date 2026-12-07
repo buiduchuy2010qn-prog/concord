@@ -113,7 +113,7 @@ impl Controller for NewReno {
         self.window
     }
 
-    fn metrics(&self) -> super::ControllerMetrics {
+    fn metrics(&self, _path_min_rtt: Option<std::time::Duration>) -> super::ControllerMetrics {
         super::ControllerMetrics {
             congestion_window: self.window(),
             ssthresh: Some(self.ssthresh),

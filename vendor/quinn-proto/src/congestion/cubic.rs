@@ -224,7 +224,7 @@ impl Controller for Cubic {
         self.window
     }
 
-    fn metrics(&self) -> super::ControllerMetrics {
+    fn metrics(&self, _path_min_rtt: Option<Duration>) -> super::ControllerMetrics {
         super::ControllerMetrics {
             congestion_window: self.window(),
             ssthresh: Some(self.ssthresh),
@@ -319,7 +319,7 @@ mod tests {
         let later = now + Duration::from_secs(10 * 24 * 60 * 60);
         cubic.on_ack(
             later,
-            crate::congestion::AckedSendTime::Acked(later),
+            crate::congestion::AckedSendTime::Acked(later, None),
             BASE_DATAGRAM_SIZE,
             false,
             &rtt,

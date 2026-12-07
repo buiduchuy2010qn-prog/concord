@@ -1,87 +1,75 @@
 use crate::{Duration, Instant};
 
-use super::super::{
-    AckedSendTime,
-    AppLimitedUpdate::{self, Mark},
-    SendState,
-};
+use super::super::SpaceId;
 
 const MIN_RTT_EXPIRY: Duration = Duration::from_secs(10);
 const PROBE_RTT_TIME: Duration = Duration::from_millis(200);
 
-/// Concord: the send-side quiescence rule selected by the protocol using BBR.
+/// Concord: the reference whose protocol-specific sending rules BBR follows.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum Quiescence {
-    /// TUIC and ShadowQUIC check for empty flight after packet accounting.
+pub enum BbrReference {
+    /// TUIC and ShadowQUIC: quiescence is an empty flight after the packet, and a flight
+    /// below the bandwidth-delay product marks the sender application-limited.
     #[default]
-    ZeroInFlight,
-    /// Hysteria2 checks before accounting and requires an application-limited sender.
-    AppLimited,
+    Mihomo,
+    /// Hysteria2: quiescence is an application-limited packet sent into an empty flight, and
+    /// an idle connection marks the sender application-limited.
+    SingQuic,
 }
 
-/// Concord: ACK-batch RTT samples and the quiescence latch shared by the BBR controllers.
+/// Concord: the minimum RTT, the application-limited phase and the quiescence latch.
 #[derive(Clone, Debug, Default)]
-pub struct BbrRtt {
-    rule: Quiescence,
+pub(super) struct BbrRtt {
+    reference: BbrReference,
     min_rtt: Option<(Duration, Instant)>,
-    batch_min: Option<Duration>,
     exiting_quiescence: bool,
     app_limited_boundary: Option<[u64; 3]>,
     probe_rtt_exit_at: Option<Instant>,
 }
 
 impl BbrRtt {
-    /// Construct the sampler with the protocol's quiescence rule.
-    pub fn new(rule: Quiescence) -> Self {
+    /// Construct the model state with the protocol's reference.
+    pub(super) fn new(reference: BbrReference) -> Self {
         Self {
-            rule,
+            reference,
             ..Self::default()
         }
     }
 
-    /// Record quiescence facts and dispatch accounting only when present.
-    pub fn on_transmit(&mut self, state: SendState, account: impl FnOnce(u64, u64)) {
-        self.exiting_quiescence |= match self.rule {
-            Quiescence::ZeroInFlight => state.empty_flight_after_send,
-            Quiescence::AppLimited => state.app_limited_with_empty_flight,
-        };
-        if let Some((bytes, last_packet_number)) = state.accounted {
-            account(bytes, last_packet_number);
-        }
+    pub(super) fn reference(&self) -> BbrReference {
+        self.reference
+    }
+
+    /// Note whether this packet ends a quiescence.
+    pub(super) fn on_sent(&mut self, ack_eliciting: bool, flight_was_empty: bool) {
+        self.exiting_quiescence |= flight_was_empty
+            && match self.reference {
+                BbrReference::Mihomo => !ack_eliciting,
+                BbrReference::SingQuic => self.is_app_limited(),
+            };
     }
 
     /// Return whether the sender is application-limited.
-    pub fn is_app_limited(&self) -> bool {
+    pub(super) fn is_app_limited(&self) -> bool {
         self.app_limited_boundary.is_some()
     }
 
-    /// Apply a Hysteria2 phase update on the model that owns the boundary.
-    pub fn update_app_limited(&mut self, update: AppLimitedUpdate) -> bool {
-        let mark_allowed = self.rule == Quiescence::AppLimited;
-        self.app_limited_boundary = match update {
-            AppLimitedUpdate::Mark(boundary) => mark_allowed.then_some(boundary),
-            AppLimitedUpdate::Acked(space, number) => self
-                .app_limited_boundary
-                .filter(|boundary| number < boundary[space as usize]),
-        };
-        self.is_app_limited()
+    /// The first packet in each space whose delivery ends the application-limited phase.
+    pub(super) fn mark_app_limited(&mut self, boundary: [u64; 3]) {
+        self.app_limited_boundary = Some(boundary);
     }
 
-    /// Admit a real ACK for BBR delivery accounting and record any positive RTT sample.
-    pub fn on_ack(&mut self, now: Instant, sent: AckedSendTime) -> Option<Instant> {
-        let AckedSendTime::Acked(sent) = sent else {
-            return None;
-        };
-        if let Some(sample) = now.checked_duration_since(sent).filter(|d| !d.is_zero()) {
-            self.batch_min = Some(self.batch_min.map_or(sample, |old| old.min(sample)));
-        }
-        Some(sent)
+    /// A packet of this model's was delivered.
+    pub(super) fn on_delivered(&mut self, space: SpaceId, number: u64) {
+        self.app_limited_boundary = self
+            .app_limited_boundary
+            .filter(|boundary| number < boundary[space as usize]);
     }
 
-    /// Settle the ACK batch and report whether expiration warrants trying ProbeRTT.
-    pub fn finish_ack_batch(&mut self, now: Instant) -> bool {
+    /// Settle the event's RTT sample and report whether expiration warrants trying ProbeRTT.
+    pub(super) fn finish_event(&mut self, now: Instant, sample: Option<Duration>) -> bool {
         let exiting_quiescence = std::mem::take(&mut self.exiting_quiescence);
-        let Some(sample) = self.batch_min.take() else {
+        let Some(sample) = sample else {
             return false;
         };
         let expired = self
@@ -94,7 +82,7 @@ impl BbrRtt {
     }
 
     /// The measured minimum for the congestion model, or zero before a sample.
-    pub fn duration(&self) -> Duration {
+    pub(super) fn duration(&self) -> Duration {
         self.min_rtt.map_or(Duration::ZERO, |(rtt, _)| rtt)
     }
 
@@ -105,8 +93,8 @@ impl BbrRtt {
     }
 }
 
-/// Concord: model-specific state and thresholds for the shared ProbeRTT lifecycle.
-pub trait ProbeRttModel {
+/// Concord: the model state and thresholds the ProbeRTT lifecycle reads.
+pub(super) trait ProbeRttModel {
     /// Return the shared send and RTT state.
     fn bbr_rtt(&mut self) -> &mut BbrRtt;
     /// Return the model's current ProbeRTT mode.
@@ -118,7 +106,7 @@ pub trait ProbeRttModel {
     /// Resume the mode appropriate for the model's bandwidth estimate.
     fn exit_probe_rtt(&mut self, now: Instant);
 
-    /// Mark phase boundaries and drive the ProbeRTT timer from the current ACK batch.
+    /// Mark phase boundaries and drive the ProbeRTT timer from the current event.
     fn settle_probe_rtt(
         &mut self,
         now: Instant,
@@ -135,7 +123,7 @@ pub trait ProbeRttModel {
             self.bbr_rtt().probe_rtt_exit_at = None;
         }
 
-        self.bbr_rtt().update_app_limited(Mark(next_packet_numbers));
+        self.bbr_rtt().mark_app_limited(next_packet_numbers);
         let exit_at = self.bbr_rtt().probe_rtt_exit_at;
         match exit_at {
             None if in_flight < self.probe_rtt_exit_threshold() => {

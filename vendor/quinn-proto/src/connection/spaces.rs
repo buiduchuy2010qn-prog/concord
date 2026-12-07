@@ -12,8 +12,8 @@ use tracing::trace;
 use super::assembler::Assembler;
 use crate::{
     Dir, Duration, Instant, SocketAddr, StreamId, TransportError, VarInt, cid_queue::CidQueue,
-    connection::StreamsState, crypto::Keys, frame, packet::SpaceId, range_set::ArrayRangeSet,
-    shared::IssuedCid,
+    congestion::DeliveryRecord, connection::StreamsState, crypto::Keys, frame, packet::SpaceId,
+    range_set::ArrayRangeSet, shared::IssuedCid,
 };
 
 pub(super) struct PacketSpace {
@@ -317,6 +317,8 @@ pub(super) struct SentPacket {
     ///
     /// The actual application data is stored with the stream state.
     pub(super) stream_frames: frame::StreamMetaVec,
+    /// Concord: the sending controller's delivery record, boxed for the same reason.
+    pub(super) delivery: Option<Box<DeliveryRecord>>,
 }
 
 /// Retransmittable data queue

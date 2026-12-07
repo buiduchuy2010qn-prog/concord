@@ -257,7 +257,7 @@ impl PathData {
 
     #[cfg(feature = "qlog")]
     pub(super) fn qlog_recovery_metrics(&mut self, pto_count: u32) -> Option<MetricsUpdated> {
-        let controller_metrics = self.congestion.metrics();
+        let controller_metrics = self.congestion.metrics(self.rtt.measured_min());
 
         let metrics = RecoveryMetrics {
             min_rtt: Some(self.rtt.min),
@@ -394,6 +394,12 @@ impl RttEstimator {
     /// Minimum RTT registered so far for this estimator.
     pub fn min(&self) -> Duration {
         self.min
+    }
+
+    /// Concord: the minimum once a nonzero one was measured; `min` starts at the configured
+    /// initial RTT.
+    pub(crate) fn measured_min(&self) -> Option<Duration> {
+        self.smoothed.map(|_| self.min).filter(|min| !min.is_zero())
     }
 
     // PTO computed as described in RFC9002#6.2.1

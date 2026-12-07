@@ -1104,7 +1104,7 @@ mod tests {
             cwnd < 20_000,
             "winning IPv4 connection kept initial BBR cwnd ({cwnd}) instead of negotiated Brutal"
         );
-        let metrics = conn.shared.quic.conn.congestion_state().metrics();
+        let metrics = conn.shared.quic.conn.congestion_state().metrics(None);
         assert_eq!(metrics.pacing_rate, Some(10_000 * 8));
         assert!(metrics.send_quantum.is_some());
 

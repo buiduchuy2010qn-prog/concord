@@ -91,14 +91,20 @@ impl MinMax {
                 self.samples[1] = self.samples[2];
                 self.samples[2] = sample;
             }
-        } else if self.samples[1].time == self.samples[0].time && dt > self.window / 4 {
+        // Concord: as in the references, a choice is a copy of the one above it when their values
+        // match, and ages from its own round (mihomo `congestion_v2/windowed_filter.go:128-148`).
+        } else if self.samples[1].value == self.samples[0].value
+            && sample.time - self.samples[1].time > self.window / 4
+        {
             /*
              * We've passed a quarter of the window without a new sample
              * so take a 2nd choice from the 2nd quarter of the window.
              */
             self.samples[2] = sample;
             self.samples[1] = sample;
-        } else if self.samples[2].time == self.samples[1].time && dt > self.window / 2 {
+        } else if self.samples[2].value == self.samples[1].value
+            && sample.time - self.samples[2].time > self.window / 2
+        {
             /*
              * We've passed half the window without finding a new sample
              * so take a 3rd choice from the last half of the window
@@ -127,6 +133,15 @@ struct MinMaxSample {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn candidates_are_replaced_by_value_and_their_own_age() {
+        let mut min_max = MinMax::default();
+        for (round, value) in (1..=15).zip((86..=100).rev()) {
+            min_max.update_max(round, value);
+        }
+        assert_eq!(91, min_max.get());
+    }
 
     #[test]
     fn test() {

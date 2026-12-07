@@ -15,7 +15,8 @@ pub mod connection {
 
     use bytes::BytesMut;
     use quinn_proto::congestion::{
-        AckedSendTime, BbrConfig, Controller, ControllerFactory, ControllerMetrics, SendState,
+        AckedSendTime, BbrConfig, Controller, ControllerFactory, ControllerMetrics, DeliveryRecord,
+        PacketSent,
     };
     use quinn_proto::crypto::rustls::{QuicClientConfig, QuicServerConfig};
     use quinn_proto::{
@@ -50,8 +51,12 @@ pub mod connection {
     }
 
     impl Controller for CaptureController {
-        fn on_transmit(&mut self, now: super::Instant, state: SendState) {
-            self.inner.on_transmit(now, state);
+        fn on_packet_sent(
+            &mut self,
+            now: super::Instant,
+            packet: PacketSent,
+        ) -> Option<DeliveryRecord> {
+            self.inner.on_packet_sent(now, packet)
         }
 
         fn on_ack(
@@ -70,12 +75,17 @@ pub mod connection {
             &mut self,
             now: super::Instant,
             in_flight: u64,
-            app_limited: bool,
-            largest: Option<u64>,
+            prior_in_flight: u64,
+            path_min_rtt: Option<super::Duration>,
             next_packet_numbers: [u64; 3],
         ) {
-            self.inner
-                .on_end_acks(now, in_flight, app_limited, largest, next_packet_numbers)
+            self.inner.on_end_acks(
+                now,
+                in_flight,
+                prior_in_flight,
+                path_min_rtt,
+                next_packet_numbers,
+            )
         }
 
         fn on_congestion_event(
@@ -97,8 +107,8 @@ pub mod connection {
             self.inner.window()
         }
 
-        fn metrics(&self) -> ControllerMetrics {
-            self.inner.metrics()
+        fn metrics(&self, path_min_rtt: Option<super::Duration>) -> ControllerMetrics {
+            self.inner.metrics(path_min_rtt)
         }
 
         fn clone_box(&self) -> Box<dyn Controller> {
@@ -220,8 +230,8 @@ pub mod connection {
 pub mod congestion {
     pub const BASE_DATAGRAM_SIZE: u64 = 1200;
     pub use quinn_proto::congestion::{
-        AckedSendTime, AppLimitedUpdate, Controller, ControllerFactory, ControllerMetrics,
-        SendState, SpaceId,
+        AckedSendTime, Controller, ControllerFactory, ControllerMetrics, DeliveryRecord,
+        PacketSent, SpaceId,
     };
 
     #[path = "../../../vendor/quinn-proto/src/congestion/bbr/mod.rs"]

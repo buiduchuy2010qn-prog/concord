@@ -568,7 +568,7 @@ impl Migrating {
     /// The pacing negotiated at authentication: Brutal at the declared rate, else BBR.
     fn assert_pacing(&self, brutal: bool, when: &str) {
         let conn = &self.server_conn.conn;
-        let metrics = conn.congestion_state().metrics();
+        let metrics = conn.congestion_state().metrics(None);
         if brutal {
             assert_eq!(
                 metrics.pacing_rate,
@@ -582,11 +582,15 @@ impl Migrating {
             let cwnd = conn.stats().path.cwnd;
             assert!(cwnd < 20_000, "{when}: server cwnd reverted to {cwnd}");
         } else {
-            assert!(
-                metrics.pacing_rate.is_some(),
-                "{when}: BBR reverted to cubic (pacing_rate=None)"
-            );
-            assert!(metrics.send_quantum.is_none(), "{when}");
+            let rate = metrics
+                .pacing_rate
+                .unwrap_or_else(|| panic!("{when}: BBR reverted to cubic (pacing_rate=None)"))
+                / 8;
+            assert_ne!(rate, 10_000, "{when}");
+            assert!(metrics.congestion_window >= 20_000, "{when}");
+            let mtu = u64::from(conn.stats().path.current_mtu);
+            let quantum = (rate * 4 / 1_000).max(10 * mtu);
+            assert_eq!(metrics.send_quantum, Some(quantum), "{when}");
         }
     }
 

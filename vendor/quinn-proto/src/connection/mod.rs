@@ -88,12 +88,12 @@ pub use streams::{
 };
 
 mod timer;
-use crate::congestion::{AckedSendTime, AppLimitedUpdate, Controller, SendState};
+use crate::congestion::{AckedSendTime, Controller};
 use timer::{Timer, TimerTable};
 
 /// Concord: packet delivery learned from a peer ACK or inferred at Retry.
 enum AckSource {
-    Peer { space: SpaceId, number: u64 },
+    Peer,
     Retry,
 }
 
@@ -544,7 +544,6 @@ impl Connection {
         let mut pad_datagram_to_mtu = false;
         let mut congestion_blocked = false;
         let mut pacing_metrics = None;
-        let mut send_state = SendState::default();
 
         // Iterate over all spaces and find data to send
         let mut space_idx = 0;
@@ -572,7 +571,7 @@ impl Connection {
 
             // Concord: snapshot pacing inputs once per transmit, including ACK-only sends.
             if pacing_metrics.is_none() {
-                let metrics = self.path.congestion.metrics();
+                let metrics = self.path.congestion.metrics(self.path.rtt.measured_min());
                 self.path.pacing.configure_with_metrics(
                     self.path.rtt.get(),
                     self.path.current_mtu(),
@@ -717,7 +716,7 @@ impl Connection {
                         builder.pad_to(segment_size as u16);
                     }
 
-                    builder.finish_in_batch(now, self, sent_frames.take(), buf, &mut send_state);
+                    builder.finish_and_track(now, self, sent_frames.take(), buf);
 
                     if num_datagrams == 1 {
                         // Set the segment size for this GSO batch to the size of the first UDP
@@ -785,7 +784,7 @@ impl Connection {
                 // datagram.
                 // Finish current packet without adding extra padding
                 if let Some(builder) = builder_storage.take() {
-                    builder.finish_in_batch(now, self, sent_frames.take(), buf, &mut send_state);
+                    builder.finish_and_track(now, self, sent_frames.take(), buf);
                 }
             }
 
@@ -936,14 +935,9 @@ impl Connection {
                 builder.pad_to(segment_size as u16);
             }
 
-            builder.finish_in_batch(now, self, sent_frames, buf, &mut send_state);
+            builder.finish_and_track(now, self, sent_frames, buf);
         }
 
-        // Concord: a short GSO segment can finish the batch inside the loop.
-        if !buf.is_empty() {
-            send_state.accounted = last_packet_number.map(|number| (buf.len() as u64, number));
-            self.path.congestion.on_transmit(now, send_state);
-        }
         if last_packet_number.is_some() {
             self.config.qlog_sink.emit_recovery_metrics(
                 self.pto_count,
@@ -1003,7 +997,7 @@ impl Connection {
                 non_retransmits: true,
                 ..Default::default()
             };
-            builder.finish_standalone(now, self, sent_frames, buf);
+            builder.finish_and_track(now, self, Some(sent_frames), buf);
 
             self.stats.path.sent_plpmtud_probes += 1;
             num_datagrams = 1;
@@ -1576,6 +1570,7 @@ impl Connection {
         };
 
         let mut ack_eliciting_acked = false;
+        let prior_in_flight = self.path.in_flight.bytes;
         for packet in newly_acked.elts() {
             if let Some(info) = self.spaces[space].take(packet) {
                 if let Some(acked) = info.largest_acked {
@@ -1599,17 +1594,9 @@ impl Connection {
                 // Notify ack frequency that a packet was acked, because it might contain an ACK_FREQUENCY frame
                 self.ack_frequency.on_acked(packet);
 
-                self.on_packet_acked(now, info, AckSource::Peer { space, number: packet });
+                self.on_packet_acked(now, info, AckSource::Peer);
             }
         }
-
-        self.path.congestion.on_end_acks(
-            now,
-            self.path.in_flight.bytes,
-            self.app_limited,
-            self.spaces[space].largest_recorded_ack.map(|(pn, _)| pn),
-            self.spaces.each_ref().map(|space| space.next_packet_number),
-        );
 
         if let Some(generation) = advanced_on.filter(|_| newest == ack.largest && ack_eliciting_acked)
         {
@@ -1630,6 +1617,16 @@ impl Connection {
                 path.first_packet_after_rtt_sample.get_or_insert(boundary);
             }
         }
+
+        // Concord: after the RTT sample, as the references update their RTT stats before telling
+        // the controller.
+        self.path.congestion.on_end_acks(
+            now,
+            self.path.in_flight.bytes,
+            prior_in_flight,
+            self.path.rtt.measured_min(),
+            self.spaces.each_ref().map(|space| space.next_packet_number),
+        );
 
         // Must be called before crypto/pto_count are clobbered
         self.detect_lost_packets(now, space, true);
@@ -1692,14 +1689,13 @@ impl Connection {
 
     // Concord: Retry can confirm delivery without supplying an ACK timing sample.
     fn on_packet_acked(&mut self, now: Instant, info: SentPacket, source: AckSource) {
-        let path = self.remove_in_flight(&info);
+        self.remove_in_flight(&info);
         let sent = match source {
-            AckSource::Peer { space, number } => {
-                if let Some(path) = path.filter(|_| info.ack_eliciting) {
-                    path.congestion
-                        .update_app_limited(AppLimitedUpdate::Acked(space, number));
-                }
-                AckedSendTime::Acked(info.time_sent)
+            AckSource::Peer => {
+                // Concord: a record only reaches the controller of the path that took it.
+                let record = info.delivery.as_deref().copied();
+                let current = info.path_generation == self.path.generation();
+                AckedSendTime::Acked(info.time_sent, record.filter(|_| current))
             }
             AckSource::Retry => AckedSendTime::Inferred(info.time_sent),
         };
@@ -1868,7 +1864,11 @@ impl Connection {
                 // Concord: packet ACK ratios count actual ack-eliciting losses, excluding ECN and MTU probes.
                 let info = self.spaces[pn_space].take(packet).unwrap(); // safe: lost_packets is populated just above
                 if info.ack_eliciting {
-                    self.path.congestion.on_packet_lost(info.size, packet, now);
+                    let current = info.path_generation == self.path.generation();
+                    let record = info.delivery.as_deref().filter(|_| current);
+                    self.path
+                        .congestion
+                        .on_packet_lost(info.size, packet, now, record);
                 }
                 self.config.qlog_sink.emit_packet_lost(
                     packet,
@@ -3846,9 +3846,10 @@ impl Connection {
     }
 
     /// Update counters to account for a packet becoming acknowledged, lost, or abandoned
-    fn remove_in_flight(&mut self, packet: &SentPacket) -> Option<&mut PathData> {
-        let path = self.path_of(packet.path_generation)?;
-        path.remove_in_flight(packet).then_some(path)
+    fn remove_in_flight(&mut self, packet: &SentPacket) {
+        if let Some(path) = self.path_of(packet.path_generation) {
+            path.remove_in_flight(packet);
+        }
     }
 
     fn path_of(&mut self, generation: u64) -> Option<&mut PathData> {

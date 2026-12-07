@@ -3,9 +3,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use concord_common::sync::lock;
-use quinn::congestion::{
-    AckedSendTime, AppLimitedUpdate, Controller, ControllerFactory, SendState,
-};
+use quinn::congestion::{AckedSendTime, Controller, ControllerFactory, DeliveryRecord, PacketSent};
 use quinn_proto::RttEstimator;
 use quinn_proto::congestion::ControllerMetrics;
 
@@ -200,15 +198,21 @@ impl Controller for Brutal {
         &mut self,
         now: Instant,
         _in_flight: u64,
-        _app_limited: bool,
-        _largest_acked: Option<u64>,
+        _prior_in_flight: u64,
+        _path_min_rtt: Option<Duration>,
         _next_packet_numbers: [u64; 3],
     ) {
         let second = self.second(now);
         self.refresh_ack_rate(second);
     }
 
-    fn on_packet_lost(&mut self, _bytes: u16, _pn: u64, now: Instant) {
+    fn on_packet_lost(
+        &mut self,
+        _bytes: u16,
+        _pn: u64,
+        now: Instant,
+        _record: Option<&DeliveryRecord>,
+    ) {
         let second = self.second(now);
         if let Some(slot) = self.slot_mut(second) {
             slot.losses += 1;
@@ -233,7 +237,7 @@ impl Controller for Brutal {
         self.admission_window(self.reference_window())
     }
 
-    fn metrics(&self) -> ControllerMetrics {
+    fn metrics(&self, _path_min_rtt: Option<Duration>) -> ControllerMetrics {
         let mut metrics = ControllerMetrics::default();
         metrics.congestion_window = self.window();
         metrics.pacing_rate = Some(self.pacing_rate().saturating_mul(8));
@@ -312,29 +316,34 @@ struct SwitchState {
 }
 
 impl Controller for Switch {
-    fn on_transmit(&mut self, now: Instant, state: SendState) {
-        let mut slot = lock(&self.state);
-        slot.inner.as_controller_mut().on_transmit(now, state);
-    }
-
-    fn is_app_limited(&self) -> bool {
-        lock(&self.state).inner.as_controller().is_app_limited()
-    }
-
-    fn update_app_limited(&mut self, update: AppLimitedUpdate) -> bool {
+    fn on_packet_sent(&mut self, now: Instant, packet: PacketSent) -> Option<DeliveryRecord> {
         let mut state = lock(&self.state);
-        state.inner.as_controller_mut().update_app_limited(update)
+        state.inner.as_controller_mut().on_packet_sent(now, packet)
     }
 
-    fn on_packet_lost(&mut self, bytes: u16, pn: u64, now: Instant) {
+    fn mark_app_limited(&mut self, boundary: [u64; 3]) {
+        let mut state = lock(&self.state);
+        state.inner.as_controller_mut().mark_app_limited(boundary);
+    }
+
+    fn on_packet_lost(
+        &mut self,
+        bytes: u16,
+        pn: u64,
+        now: Instant,
+        record: Option<&DeliveryRecord>,
+    ) {
         lock(&self.state)
             .inner
             .as_controller_mut()
-            .on_packet_lost(bytes, pn, now);
+            .on_packet_lost(bytes, pn, now, record);
     }
 
-    fn metrics(&self) -> ControllerMetrics {
-        lock(&self.state).inner.as_controller().metrics()
+    fn metrics(&self, path_min_rtt: Option<Duration>) -> ControllerMetrics {
+        lock(&self.state)
+            .inner
+            .as_controller()
+            .metrics(path_min_rtt)
     }
 
     fn on_ack(
@@ -355,15 +364,15 @@ impl Controller for Switch {
         &mut self,
         now: Instant,
         in_flight: u64,
-        app_limited: bool,
-        largest_acked: Option<u64>,
+        prior_in_flight: u64,
+        path_min_rtt: Option<Duration>,
         next_packet_numbers: [u64; 3],
     ) {
         lock(&self.state).inner.as_controller_mut().on_end_acks(
             now,
             in_flight,
-            app_limited,
-            largest_acked,
+            prior_in_flight,
+            path_min_rtt,
             next_packet_numbers,
         )
     }
@@ -496,8 +505,8 @@ mod tests {
         assert_eq!(h2.reference_window(), UNKNOWN_RTT_WINDOW);
         h2.rtt = Duration::from_millis(100);
         assert_eq!(h2.reference_window(), 200_000);
-        assert_eq!(h2.metrics().pacing_rate, Some(8_000_000));
-        assert_eq!(h2.metrics().send_quantum, Some(12_520));
+        assert_eq!(h2.metrics(None).pacing_rate, Some(8_000_000));
+        assert_eq!(h2.metrics(None).send_quantum, Some(12_520));
     }
 
     #[test]
@@ -513,9 +522,9 @@ mod tests {
         let mut h1 = Brutal::hysteria(12_500_000, Duration::from_millis(40), now);
         let h2 = Brutal::hysteria2(12_500_000, Duration::from_millis(40), now);
         assert_eq!(h1.reference_window(), 750_000);
-        assert_eq!(h1.metrics().pacing_rate, h2.metrics().pacing_rate);
-        assert_eq!(h1.metrics().send_quantum, Some(50_000));
-        assert_eq!(h1.metrics().min_pacing_delay, Some(MIN_PACING_DELAY));
+        assert_eq!(h1.metrics(None).pacing_rate, h2.metrics(None).pacing_rate);
+        assert_eq!(h1.metrics(None).send_quantum, Some(50_000));
+        assert_eq!(h1.metrics(None).min_pacing_delay, Some(MIN_PACING_DELAY));
         h1.on_mtu_update(9000);
         assert_eq!(h1.burst(), 90_000);
         for reference_window in [UNKNOWN_RTT_WINDOW, 750_000] {
@@ -532,7 +541,7 @@ mod tests {
         let mut brutal = Brutal::hysteria2(1_000_000, Duration::ZERO, start);
         brutal.slot_mut(0).unwrap().acks = 90;
         for pn in 0..10 {
-            brutal.on_packet_lost(100, pn, start);
+            brutal.on_packet_lost(100, pn, start, None);
         }
         assert!((brutal.ack_rate - 0.9).abs() < f64::EPSILON);
         brutal.on_congestion_event(start, start, false, 0);
@@ -546,10 +555,10 @@ mod tests {
         let start = Instant::now();
         let mut brutal = Brutal::hysteria2(1_000_000, Duration::ZERO, start);
         for pn in 0..49 {
-            brutal.on_packet_lost(100, pn, start);
+            brutal.on_packet_lost(100, pn, start, None);
         }
         assert_eq!(brutal.ack_rate, 1.0);
-        brutal.on_packet_lost(100, 49, start);
+        brutal.on_packet_lost(100, 49, start, None);
         assert_eq!(brutal.ack_rate, MIN_ACK_RATE);
         brutal.refresh_ack_rate(10);
         assert_eq!(brutal.ack_rate, 1.0);
@@ -593,15 +602,15 @@ mod tests {
         let cubic_factory = Arc::new(quinn::congestion::CubicConfig::default());
         let factory = SwitchFactory::new(cubic_factory.clone());
         let mut switch = factory.clone().build(start, 1200);
-        assert!(switch.metrics().send_quantum.is_none());
+        assert!(switch.metrics(None).send_quantum.is_none());
         factory.replace_brutal(Brutal::hysteria2(1_000_000, Duration::ZERO, start));
         for pn in 0..50 {
-            switch.on_packet_lost(100, pn, start);
+            switch.on_packet_lost(100, pn, start, None);
         }
-        assert_eq!(switch.metrics().pacing_rate, Some(10_000_000));
-        assert_eq!(switch.metrics().send_quantum, Some(12_000));
+        assert_eq!(switch.metrics(None).pacing_rate, Some(10_000_000));
+        assert_eq!(switch.metrics(None).send_quantum, Some(12_000));
         factory.rebuild(cubic_factory);
-        assert!(switch.metrics().send_quantum.is_none());
+        assert!(switch.metrics(None).send_quantum.is_none());
     }
 
     #[test]
@@ -612,10 +621,10 @@ mod tests {
         controller.on_mtu_update(9000);
         factory.replace_brutal(Brutal::hysteria2(1_000, Duration::from_millis(1), now));
         assert!(controller.window() > 9000);
-        assert_eq!(controller.metrics().send_quantum, Some(90_000));
+        assert_eq!(controller.metrics(None).send_quantum, Some(90_000));
         controller.on_mtu_update(1400);
         assert!(controller.window() > 1400);
-        assert_eq!(controller.metrics().send_quantum, Some(14_000));
+        assert_eq!(controller.metrics(None).send_quantum, Some(14_000));
     }
 
     #[test]
@@ -625,9 +634,12 @@ mod tests {
         assert_eq!(brutal.mtu, crate::INITIAL_PACKET_SIZE);
         assert_eq!(brutal.reference_window(), UNKNOWN_RTT_WINDOW);
         assert_eq!(brutal.initial_window(), UNKNOWN_RTT_WINDOW + 1280 + 1);
-        assert_eq!(brutal.metrics().pacing_rate, Some(8_000_000));
-        assert_eq!(brutal.metrics().send_quantum, Some(12_800));
-        assert_eq!(brutal.metrics().min_pacing_delay, Some(MIN_PACING_DELAY));
+        assert_eq!(brutal.metrics(None).pacing_rate, Some(8_000_000));
+        assert_eq!(brutal.metrics(None).send_quantum, Some(12_800));
+        assert_eq!(
+            brutal.metrics(None).min_pacing_delay,
+            Some(MIN_PACING_DELAY)
+        );
 
         brutal.rtt = Duration::from_millis(100);
         assert_eq!(brutal.reference_window(), 200_000);
@@ -645,7 +657,7 @@ mod tests {
 
         brutal.slot_mut(0).unwrap().acks = 80;
         for pn in 0..20 {
-            brutal.on_packet_lost(100, pn, start);
+            brutal.on_packet_lost(100, pn, start, None);
         }
         assert!((brutal.ack_rate - 0.8).abs() < f64::EPSILON);
         brutal.on_congestion_event(start, start, false, 1280 * 50);
@@ -660,7 +672,7 @@ mod tests {
         factory.replace_brutal(Brutal::hysteria2(10_000, Duration::from_millis(10), now));
 
         let migrated_brutal = factory.clone().build_migrated(now, 1280);
-        let metrics = migrated_brutal.metrics();
+        let metrics = migrated_brutal.metrics(None);
         assert_eq!(metrics.pacing_rate, Some(10_000 * 8));
         assert_eq!(metrics.send_quantum, Some(12_800));
 
@@ -668,9 +680,14 @@ mod tests {
         factory.rebuild(bbr);
 
         let migrated_bbr = factory.clone().build_migrated(now, 1280);
-        let bbr_metrics = migrated_bbr.metrics();
-        assert!(bbr_metrics.send_quantum.is_none());
-        assert!(bbr_metrics.pacing_rate.is_some());
+        let bbr_metrics = migrated_bbr.metrics(None);
+        let rate = bbr_metrics.pacing_rate.unwrap() / 8;
+        assert_ne!(rate, 10_000);
+        assert!(bbr_metrics.congestion_window >= 20_000);
+        assert_eq!(
+            bbr_metrics.send_quantum,
+            Some((rate * 4 / 1_000).max(10 * 1280))
+        );
     }
 
     #[test]
@@ -682,15 +699,15 @@ mod tests {
         let current_path = factory.clone().build_migrated(now, 1200);
 
         factory.replace_brutal(Brutal::hysteria2(10_000, Duration::from_millis(10), now));
-        assert_eq!(prev_path.metrics().pacing_rate, Some(10_000 * 8));
-        assert_eq!(prev_path.metrics().send_quantum, Some(14_000));
-        assert_eq!(current_path.metrics().pacing_rate, Some(10_000 * 8));
-        assert_eq!(current_path.metrics().send_quantum, Some(12_000));
+        assert_eq!(prev_path.metrics(None).pacing_rate, Some(10_000 * 8));
+        assert_eq!(prev_path.metrics(None).send_quantum, Some(14_000));
+        assert_eq!(current_path.metrics(None).pacing_rate, Some(10_000 * 8));
+        assert_eq!(current_path.metrics(None).send_quantum, Some(12_000));
         assert_eq!(lock(&factory.active).len(), 2);
 
         drop(prev_path);
         let third_path = factory.clone().build_migrated(now, 1280);
-        assert_eq!(third_path.metrics().pacing_rate, Some(10_000 * 8));
+        assert_eq!(third_path.metrics(None).pacing_rate, Some(10_000 * 8));
         assert_eq!(lock(&factory.active).len(), 2);
         drop(current_path);
         factory.rebuild(crate::bbr_factory(
@@ -729,8 +746,8 @@ mod tests {
             };
             let path = t_build.join().unwrap();
             t_replace.join().unwrap();
-            assert_eq!(path.metrics().pacing_rate, Some(10_000 * 8));
-            assert_eq!(path.metrics().send_quantum, Some(12_000));
+            assert_eq!(path.metrics(None).pacing_rate, Some(10_000 * 8));
+            assert_eq!(path.metrics(None).send_quantum, Some(12_000));
         }
     }
 
@@ -741,19 +758,19 @@ mod tests {
         let mut p1 = factory.clone().build(now, 1200);
         factory.replace_brutal(Brutal::hysteria2(1_000_000, Duration::from_millis(20), now));
         for pn in 0..50 {
-            p1.on_packet_lost(100, pn, now);
+            p1.on_packet_lost(100, pn, now, None);
         }
-        assert_eq!(p1.metrics().pacing_rate, Some(10_000_000));
+        assert_eq!(p1.metrics(None).pacing_rate, Some(10_000_000));
 
         // PathData::migrated (Connection::migrate) must inherit Brutal's 5s loss state,
         // reset cached RTT to INITIAL_RTT (100 ms), and update MTU.
         let mut p2 = factory.clone().build_migrated(now, 1280);
         assert_eq!(
-            p2.metrics().pacing_rate,
+            p2.metrics(None).pacing_rate,
             Some(10_000_000),
             "PathData::migrated lost Brutal ack_rate loss history"
         );
-        assert_eq!(p2.metrics().send_quantum, Some(12_800));
+        assert_eq!(p2.metrics(None).send_quantum, Some(12_800));
         // 1_000_000 B/s * 0.100 s * 2.0 / 0.8 + 1280 + 1 = 251_281 (not 20 ms -> 51_281).
         assert_eq!(
             p2.window(),
@@ -763,26 +780,26 @@ mod tests {
 
         // Mutating p2 must not affect p1 (prev_path).
         p2.on_mtu_update(1400);
-        assert_eq!(p1.metrics().send_quantum, Some(12_000));
-        assert_eq!(p2.metrics().send_quantum, Some(14_000));
+        assert_eq!(p1.metrics(None).send_quantum, Some(12_000));
+        assert_eq!(p2.metrics(None).send_quantum, Some(14_000));
 
         // PathData::from_previous migration (clone_box) keeps cached RTT and isolates SwitchState.
         let mut p3 = p2.clone_box();
-        assert_eq!(p3.metrics().pacing_rate, Some(10_000_000));
-        assert_eq!(p3.metrics().send_quantum, Some(14_000));
+        assert_eq!(p3.metrics(None).pacing_rate, Some(10_000_000));
+        assert_eq!(p3.metrics(None).send_quantum, Some(14_000));
         assert_eq!(p3.window(), p2.window());
         p3.on_mtu_update(1500);
         assert_eq!(
-            p2.metrics().send_quantum,
+            p2.metrics(None).send_quantum,
             Some(14_000),
             "clone_box shared SwitchState with previous path"
         );
-        assert_eq!(p3.metrics().send_quantum, Some(15_000));
+        assert_eq!(p3.metrics(None).send_quantum, Some(15_000));
 
         // A later policy switch must still reach cloned paths.
         factory.replace_brutal(Brutal::hysteria2(500_000, Duration::from_millis(10), now));
-        assert_eq!(p3.metrics().pacing_rate, Some(4_000_000));
-        assert_eq!(p3.metrics().send_quantum, Some(15_000));
+        assert_eq!(p3.metrics(None).pacing_rate, Some(4_000_000));
+        assert_eq!(p3.metrics(None).send_quantum, Some(15_000));
 
         // BBR state continuity across PathData::migrated (must not restart fresh).
         for profile in [crate::BbrProfile::Standard, crate::BbrProfile::Aggressive] {

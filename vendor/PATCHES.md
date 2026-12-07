@@ -74,7 +74,10 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | quinn-proto | Reject `RETIRE_CONNECTION_ID` for unissued sequence `>= issued` or carrying packet `dst_cid` (RFC 9000 §19.16) | None as of `7f612970` | Propose to quinn-rs/quinn with the retirement contracts in `crates/quic/tests/quinn_rfc.rs` |
 | quinn-proto | Reset `pto_count` and `loss_probes` when discarding a packet number space (RFC 9002 §6.2.2, Appendix A.11) | None as of `7f612970` | Propose to quinn-rs/quinn with the key-discard PTO contract in `crates/quic/tests/quinn_rfc.rs` |
 | quinn-proto | Check 62-bit packet payload length, Initial token length, and ACK range count in `u64` before narrowing to `usize` | None as of `7f612970` | Propose to quinn-rs/quinn for 32-bit target safety |
-| quinn-proto | Initialize stock BBR `min_rtt` on the first positive ACK sample, expire it independently of `app_limited`, and detect quiescence exit from per-packet path flight and the protocol-specific application-limited rule | None as of `7f612970` | Propose to quinn-rs/quinn citing Google quiche `bbr_sender.cc`, mihomo `bbr_sender.go:425-426,841`, sing-quic `bandwidth_sampler.go:634-635`, and RFC 9002 §6.3 |
+| quinn-proto | Per-packet BBR delivery-rate sampling, explicit pacing with a 4 ms burst, first-sample `min_rtt` initialization and 10 s expiry, and protocol-specific quiescence and application-limited rules | None as of `7f612970` | Propose to quinn-rs/quinn citing Google quiche `bbr_sender.cc`, mihomo `bbr_sender.go`, `bandwidth_sampler.go`, `pacer.go:12,53-58`, sing-quic `bandwidth_sampler.go`, and RFC 9002 §6.3 |
+| quinn-proto | Bound stock BBR's Startup window: grow only below the target, scale the sample-less target by the gain, and add no ACK-aggregation excess in Startup; cap the window at 20000 packets | None as of 0.11.19 | Bug-fix PR to quinn-rs/quinn citing mihomo `congestion_v2/bbr_sender.go:922-951` and sing-quic `congestion_meta2/bbr_sender.go:920-949` |
+| quinn-proto | BBR's windowed max filter replaces its second and third choices by value and by their own age | None as of 0.11.19 | Bug-fix PR to quinn-rs/quinn citing mihomo `congestion_v2/windowed_filter.go:102-149` and sing-quic `congestion_meta2/windowed_filter.go:104-151` |
+| quinn-proto | `BbrTuning`: per-profile gains and Startup rules for `BbrConfig`, with `standard` default aligned to mihomo and sing-quic (2.0 Startup window gain, `drain_to_target` off) | None as of 0.11.19 | Propose to quinn-rs/quinn citing the profiles of mihomo `congestion_v2/bbr_sender.go:139-147` and sing-quic `congestion_meta2/bbr_sender.go:123-131` |
 | quinn-proto | Decouple `TransportConfig::max_datagram_frame_size` from `datagram_receive_buffer_size` (clamped to window), enforce exact wire frame length with `PROTOCOL_VIOLATION`, and reject sending when peer `max_datagram_frame_size < 2` (RFC 9221 §3) | None as of `7f612970` | Propose to quinn-rs/quinn with the DATAGRAM frame-limit and send-bound contracts in `crates/quic/tests/quinn_rfc.rs` |
 | quinn-proto | Credit a datagram's anti-amplification bytes only to the path it came from, the whole datagram, measured before decryption; send an off-path PATH_RESPONSE under its destination's limit and outside the current path's recovery state | None | Propose to quinn-rs/quinn with the cross-address and off-path contracts in `crates/quic/tests/quinn_rfc.rs` (RFC 9000 §8.1, §8.2.2, §9.3.1) |
 | quinn-proto | Reason about RTT, loss and congestion only from acknowledged packets that have a record, apart from the largest number the peer acknowledged, which orders ECN feedback with or without counts | None | Propose with the mixed-ACK contract in `crates/quic/tests/quinn_rfc.rs` (RFC 9000 §9.4, RFC 9002 §5.1) |
@@ -476,8 +479,7 @@ The package archive checksum is the original Cargo.lock checksum
 - `src/connection/pacing.rs`, `src/connection/mod.rs`: on an explicit-rate deficit, schedule a refill using Quinn's
   existing 2ms burst interval, leaving the controller's minimum-delay worth of headroom for timer overshoot and
   reserving exact pending packet bytes. Existing credit still admits immediately; native pacing is unchanged.
-- `src/congestion/cubic.rs`, `src/congestion/new_reno.rs`, `src/congestion/bbr/mod.rs`: default the optional pacing
-  inputs to unset.
+- `src/congestion/cubic.rs`, `src/congestion/new_reno.rs`: default the optional pacing inputs to unset.
 - Pacer unit tests run through `crates/proxy/tests/quinn_pacing.rs`, which includes the vendored source so the
   workspace gate executes the tests without a separate target or dependency graph. Late-wake tests check H2/SQ's
   rate headroom and H1's unchanged reference minimum-wait deadline, including its packet-remainder clipping.
@@ -569,28 +571,70 @@ behavior change. ShadowQUIC uses it when claiming an authenticating capture.
   `scan_ack_blocks` takes `n: u64` instead of narrowing `extra_blocks` to `usize` (RFC 9000 §16, §19.3), avoiding
   32-bit truncation of 62-bit wire values. Contracts in `crates/quic/tests/quinn_rfc.rs`.
 - `src/congestion.rs`, `src/connection/mod.rs`, `src/connection/packet_builder.rs`, `src/connection/paths.rs`, `src/congestion/bbr/mod.rs`, `src/congestion/bbr/rtt.rs`, `src/congestion/cubic.rs`, `src/congestion/new_reno.rs`, `src/packet.rs`:
-  sample ACK-eliciting flight for ordinary tracked packets and deliver the two quiescence conditions for
-  each nonempty ordinary batch, including a short GSO segment that ends the batch early. The shared BBR
-  batch handler dispatches existing byte accounting only when supplied. Ordinary batches and standalone
-  packets use separate entry points over the same packet bookkeeping. MTU/off-path probes retain their
-  existing accounting. Hysteria2 checks empty flight before accounting and the
-  application-limited stage (sing-quic `congestion_meta2/bbr_sender.go:443-449,811-812`). The idle
-  threshold is the pacing quantum plus timer granularity (sing-box quic-go
-  `internal/ackhandler/sent_packet_handler.go:142,362-376,1343-1356`). TUIC and ShadowQUIC check empty flight
-  after packet accounting (mihomo `transport/tuic/congestion_v2/bbr_sender.go:425-426` and both metacubex
-  quic-go and JLS-QUIC `internal/ackhandler/sent_packet_handler.go:299-309`).
-  Both BBR controllers share a positive per-batch min RTT sampler, the quiescence latch and the
-  Hysteria2 phase, which is cloned or reset with the model. Phase queries are read-only, and updates mark
-  an explicit boundary or acknowledge a packet in a typed packet number space. The path retains the idle timestamp, and
-  existing in-flight removal identifies the sending path whose phase consumes a real ACK. The minimum
-  expires after 10 s independently of application limitation (mihomo
-  `transport/tuic/congestion_v2/bbr_sender.go:51`). ProbeRTT shares one phase-marking and timer decision,
-  using each model's flight threshold and mode transitions. Its 200 ms minimum matches mihomo
-  `transport/tuic/congestion_v2/bbr_sender.go:53` (basis B). Its exit refreshes the minimum's timestamp.
-  The ACK entry distinguishes peer ACKs from Retry, whose implied confirmation supplies no BBR delivery
-  or RTT sample. Cubic and Reno still receive
-  the inferred packet's send time. Contracts are in `crates/quic/tests/{quinn_bbr,bbr_startup}.rs` and
-  the profiled BBR state-machine tests.
+  deliver per-packet send notifications (`Controller::on_packet_sent`) from `PacketBuilder::finish_and_track`
+  for every tracked packet, ordinary and standalone (including short GSO segments and MTU probes), passing
+  pre-packet ACK-eliciting flight (`in_flight.ack_eliciting == 0`). `BbrReference` selects the protocol's
+  quiescence and application-limited rules: Hysteria2 (`BbrReference::SingQuic`) marks an idle sender before
+  `on_packet_sent` using the pacing quantum plus timer granularity (sing-box quic-go
+  `internal/ackhandler/sent_packet_handler.go:142,362-376,1343-1356`) and latches quiescence exit on an
+  application-limited packet sent into an empty flight (sing-quic `congestion_meta2/bbr_sender.go:443-449,811-812`).
+  TUIC and ShadowQUIC (`BbrReference::Mihomo`) latch quiescence exit when a packet leaves the ACK-eliciting
+  flight empty (mihomo `transport/tuic/congestion_v2/bbr_sender.go:420-429`) and mark application-limited at
+  `on_end_acks` entry when `prior_in_flight < target(1.0)` (mihomo `bbr_sender.go:516-545,782-786`).
+  `BbrRtt` keeps the model's positive min RTT, quiescence latch and typed per-space application-limited boundary
+  (cloned or reset with the controller, cleared when an admitted delivery record reaches the boundary). The
+  minimum expires after 10 s independently of application limitation (mihomo
+  `transport/tuic/congestion_v2/bbr_sender.go:51`). ProbeRTT marks application-limited and holds its 200 ms
+  minimum (mihomo `bbr_sender.go:53`, basis B), refreshing the minimum's timestamp on exit.
+  The ACK entry distinguishes peer ACKs from Retry (`AckedSendTime::Inferred`), whose implied confirmation
+  supplies no BBR delivery or RTT sample while Cubic and Reno still receive the inferred send time.
+  Contracts are in `crates/quic/tests/{quinn_bbr,bbr_startup}.rs`.
+- `src/congestion/bbr/mod.rs`: stock BBR's Startup window follows mihomo `3c0d10a5`
+  `transport/tuic/congestion_v2/bbr_sender.go:656-667,922-951` and sing-quic `7e0a5869a5f4`
+  `congestion_meta2/bbr_sender.go:661-672,920-949`. It grows only while below its target or before the initial
+  window is acknowledged; upstream compared the 2.885 gain with the byte target, which always held. Without a
+  bandwidth sample the target is the gain times the initial window. The default tuning adds no ACK-aggregation
+  excess to the Startup target, which the `standard` profile of both references leaves off
+  (`enableAckAggregationStartup`) and which grew by every acknowledged byte while no sample existed. `window()` caps
+  what it returns at 20000 packets of the current
+  MTU (basis B, quic-go's `MaxCongestionWindowPackets`, `transport/tuic/congestion/cubic_sender.go:18`), so ProbeRTT,
+  a lowered MTU and a large configured initial window stay within it; the ProbeRTT exit threshold reads the same
+  window. An ACK also drops the excess from the stored window, as both references do (`bbr_sender.go:951` and
+  `:949`), so a later larger MTU does not release it. `bytes_per_second` in `sampler.rs` divides in `u128` and
+  saturates only the quotient, so a pacing rate derived from an initial window above about 18 GB neither overflows
+  nor comes out orders of magnitude low; the published bit rate saturates and the burst is derived from it. Contracts are the BBR unit
+  tests that `crates/quic/tests/quinn_bbr.rs` compiles.
+- `src/congestion.rs`, `src/congestion/bbr/mod.rs`: `BbrConfig::tuning` takes a `BbrTuning` (the Startup pacing and
+  window gains, the ProbeBW window gain, the flat rounds that end Startup, drain-to-target and the Startup
+  ACK-aggregation term), so one state machine serves every BBR profile. Its default matches mihomo `3c0d10a5`
+  (`transport/tuic/congestion_v2/bbr_sender.go:139-147`) and sing-quic `7e0a5869a5f4`
+  (`congestion_meta2/bbr_sender.go:123-131`) for `standard`: 2.0 Startup/Drain window gain (`K_DERIVED_HIGH_CWNDGAIN`),
+  `drain_to_target` off, and `startup_ack_aggregation` off. The bandwidth-delay and expected-acknowledgement products
+  saturate. The ProbeBW gain cycle and the 1.25 Startup growth target are mihomo's
+  (`congestion_v2/bbr_sender.go:42,57`, basis B). Contracts are the BBR unit tests that
+  `crates/quic/tests/quinn_bbr.rs` compiles.
+- `src/congestion.rs`, `src/congestion/bbr/mod.rs`, `src/congestion/bbr/rtt.rs`, `src/congestion/bbr/sampler.rs`, `src/congestion/bbr/bw_estimation.rs`, `src/congestion/cubic.rs`, `src/congestion/new_reno.rs`, `src/connection/mod.rs`, `src/connection/packet_builder.rs`, `src/connection/paths.rs`, `src/connection/spaces.rs`:
+  stock BBR samples the delivery rate per packet in `sampler.rs`, as mihomo `3c0d10a5`
+  `transport/tuic/congestion_v2/bandwidth_sampler.go` and sing-quic `7e0a5869a5f4`
+  `congestion_meta2/bandwidth_sampler.go` do, replacing upstream's removed `bw_estimation.rs`, whose sample was one
+  packet over the gap between two ACK-processing times and whose maximum never expired. The connection calls
+  `Controller::on_packet_sent` once per tracked packet from `finish_and_track`; for an ACK-eliciting packet BBR
+  returns a `DeliveryRecord` snapshot, which `SentPacket` keeps boxed (raising `size_of::<SentPacket>()` from 96 to
+  104 bytes, within the 128-byte limit) and hands back through `AckedSendTime::Acked` and `on_packet_lost`. A record
+  counts only for the controller instance that sent it (by per-space first-sent packet number), on the current path
+  (by path generation). Each ACK event settles once in `on_end_acks`, which now runs after the path RTT update so
+  initial pacing reads the freshly updated `RttEstimator::measured_min()`; an event with neither delivery nor loss of
+  the controller's own packets changes nothing. BBR publishes an explicit pacing rate from its first packet, with a
+  65,536 B/s floor, 1 ms minimum pacing delay, 100 ms unmeasured-RTT fallback, and a unified 4 ms burst of that rate
+  (at least 10 packets, matching mihomo `bbr_sender.go:26,606-653`, `pacer.go:12,53-58`; the runtime-bound difference
+  from sing-quic's 2 ms burst is recorded in `.agents/reference-choices.md`). Contracts are in
+  `crates/quic/tests/{quinn_bbr,bbr_startup}.rs`.
+- `src/congestion/bbr/min_max.rs`: the three-choice max filter follows mihomo `3c0d10a5`
+  `congestion_v2/windowed_filter.go:102-149` and sing-quic `7e0a5869a5f4` `congestion_meta2/windowed_filter.go:104-151`:
+  a choice counts as a copy of the one above it when their values match and ages from its own round. Upstream compared
+  their rounds and aged both from the best one, so a steadily falling series kept a higher maximum. The filter serves
+  the bandwidth estimate and the ACK-aggregation height. The contract is the unit test that
+  `crates/quic/tests/quinn_bbr.rs` compiles.
 - `src/config/mod.rs`, `src/config/transport.rs`, `src/transport_parameters.rs`, `src/frame.rs`, `src/connection/mod.rs`, `src/connection/datagrams.rs`, `src/connection/stats.rs`: `TransportConfig` gains
   `max_datagram_frame_size(VarInt)` (defaulting to upstream's `datagram_receive_buffer_size.min(u16::MAX)` derivation
   when unset) and exposes a single `datagram_receive_config() -> Option<DatagramReceiveConfig>` pairing the receive

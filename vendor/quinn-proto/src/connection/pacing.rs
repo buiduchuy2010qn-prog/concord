@@ -105,7 +105,7 @@ impl Pacer {
             .min(u128::from(self.capacity)) as u64
     }
 
-    // Concord: noq#611's metrics API, with an opt-in quantum so existing diagnostic rates do not change BBR.
+    // Concord: noq#611's metrics API, with an opt-in quantum so diagnostic rates without one keep legacy pacing.
     pub(super) fn delay_with_metrics(
         &mut self,
         smoothed_rtt: Duration,
