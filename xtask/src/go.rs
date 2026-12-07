@@ -42,6 +42,7 @@ fn run_ffi_test(root: &Path) -> Result<(), String> {
         .current_dir(root)
         .args([
             "test",
+            "--locked",
             "-p",
             "concord-engine",
             "--lib",

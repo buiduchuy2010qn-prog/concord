@@ -92,11 +92,14 @@ Size every run to the change; no review round runs the full gate.
 
 ## The Full Gate
 
-`main` takes a commit only when these pass; Test Scope says what a review round runs. `.github/workflows/ci.yaml` runs all
-but `check-go` on Linux with `--locked`, split into parallel jobs, and fails if they changed a tracked file; it also
-runs clippy and the tests on macOS, clippy for the three Android ABIs FlClash ships and for Windows (the Windows job
-does not fail the run yet), the arm64-v8a release `libconcord.so` against its size budget, and the interop tests that
-need only mihomo or OpenSSH. Run the clippy of every platform whose code the change touches.
+`main` takes a commit only when these pass; Test Scope says what a review round runs. `.github/workflows/ci.yaml` runs
+all of it on Linux with `--locked`, split into parallel jobs, and fails if they changed a tracked file (the vendor job
+also if they left an untracked file anywhere, or any file under `vendor/`, ignored ones included). Its Linux test job
+also runs `concord-tun`'s `teardown` and `addresses` tests, which need root, with `--ignored --test-threads=1` in a
+network namespace of their own (`sudo unshare -n` as cargo's runner). It also runs clippy and the tests on macOS, clippy
+for the three Android ABIs FlClash ships and for Windows (the Windows job does not fail the run yet), the arm64-v8a
+release `libconcord.so` against its size budget, and the interop tests that need only mihomo or OpenSSH. Run the clippy
+of every platform whose code the change touches.
 
 ```sh
 cargo fmt --check
@@ -110,7 +113,9 @@ cargo xtask check-layers
 cargo xtask schema --check
 cargo xtask check-go                                     # crates/tsnet/go; skipped where go is missing
 cargo xtask test-h2                                      # vendor/h2 unit/doc + vendor/h2-tests (stock & split)
+cargo xtask test-vendor                                  # lib tests of vendored tokio, quinn-proto, h3, gotatun, mio
 cargo deny check
+cargo xtask check-vendor-advisories                      # advisories with the patched crates as crates.io releases
 cargo check --manifest-path fuzz/Cargo.toml
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 cargo xtask check-commits dev..HEAD                      # rules.md, Commits
@@ -119,11 +124,11 @@ cargo xtask check-size target/release/concord <bytes>   # CI's CORE_MAX_BYTES
 ```
 
 Weekly workflows run what is too slow or too noisy for every change; each can also be started by hand:
-`audit.yaml` (`cargo deny check advisories`, also on a lockfile change), `toolchain-drift.yaml` (the lint steps on
+`audit.yaml` (`cargo deny check advisories` and `cargo xtask check-vendor-advisories`, also on a lockfile change), `toolchain-drift.yaml` (the lint steps on
 floating stable; a failure means bump `rust-toolchain.toml`), `feature-powerset.yaml` (`cargo hack check
 --feature-powerset`), `fuzz-smoke.yaml` (each fuzz target for two minutes), `coverage.yaml` (an lcov artifact, no
 threshold), `bench-smoke.yaml` (one short quick-tier round to show the harness runs; its numbers are not read) and
-`platforms.yaml` (the Windows tests, clippy for Windows on Arm and Intel macOS, the tests on Linux arm64, and the
+`platforms.yaml` (the Windows tests and vendored mio's, clippy for Windows on Arm and Intel macOS, the tests on Linux arm64, and the
 release `libconcord.so` of the other two Android ABIs against their budgets).
 
 - `cargo test --workspace` also runs xtask's source checks: `stream_policy` holds every `Stream` wrapper to its
@@ -138,6 +143,15 @@ release `libconcord.so` of the other two Android ABIs against their budgets).
   one, `cargo test -p xtask tunables::tests::list_unregistered -- --ignored --nocapture` prints what is missing.
   After a change that moves one, `cargo test -p xtask ratchets::tests::regenerate -- --ignored` rewrites the file,
   keeping raise notes and marking a new growth `raised from <old>: ?` for you to replace with the reason.
+- `cargo xtask test-vendor [crate…]` runs each listed crate's lib tests `--locked` on a copy in a fresh temporary
+  directory, with `vendor/test-locks/<crate>/Cargo.lock` as its lockfile and the vendored crates in its graph patched
+  in, building into the shared target. It skips, by full name, only the upstream tests `vendor/PATCHES.md` lists as
+  known failures, and fails if one of them, or one of the Concord tests its suite in `xtask/src/test_vendor.rs` names
+  as gated by a feature or platform, is not in the crate's test list. `test-h2` runs vendored h2's unit and doc tests
+  on such a copy too, with its own skip list. After upgrading a vendored crate, regenerate its lockfile on a copy:
+  `cargo generate-lockfile --manifest-path <copy>/Cargo.toml` with one
+  `--config 'patch.crates-io.<name>.path="vendor/<name>"'` per crate its suite patches (the crate itself pointing at
+  the copy), and store the `Cargo.lock` it writes as `vendor/test-locks/<crate>/Cargo.lock`.
 - `cargo xtask schema` rewrites `schema/config-schema.json` and `schema/api.json`; commit them with the change.
 - `cargo xtask mihomo-keys <mihomo checkout>` rewrites `schema/mihomo-keys.json`, the keys mihomo's
   `config/config.go` decodes per section, from the reference commit it names. Rerun it when the reference moves;

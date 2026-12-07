@@ -90,6 +90,9 @@ jobs:
       - name: Check dependencies
         run: cargo deny check
 
+      - name: Check the vendored crates against advisories
+        run: cargo run --locked -p xtask -- check-vendor-advisories
+
       - name: Check fuzz targets
         run: cargo check --locked --manifest-path fuzz/Cargo.toml
 
@@ -119,8 +122,48 @@ jobs:
             cargo test -p "$crate" --no-default-features --locked
           done
 
+      # check-go skips without go, so a runner image without it fails here instead.
+      - name: Check the Go half of concord-tsnet
+        run: |
+          go version
+          cargo run --locked -p xtask -- check-go
+
+      # They create TUN interfaces, which takes root and a network namespace of their own; one at a time, since the
+      # tests of a binary share that namespace's routes and rules.
+      - name: Run the TUN tests that need root
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo unshare -n
+        run: cargo test --locked -p concord-tun --test teardown --test addresses -- --ignored --test-threads=1
+
       - name: Check that no tracked file changed
         run: git diff --exit-code
+
+  vendor:
+    name: Vendored crates
+    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Test vendored h2 and its upstream suite
+        run: cargo run --locked -p xtask -- test-h2
+
+      - name: Test the other vendored crates
+        run: cargo run --locked -p xtask -- test-vendor
+
+      - name: Check that no file changed or appeared
+        run: |
+          git status --porcelain --ignored -- vendor
+          git status --porcelain
+          test -z "$(git status --porcelain)"
+          test -z "$(git status --porcelain --ignored -- vendor)"
 
   release:
     name: Release build

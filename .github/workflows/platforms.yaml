@@ -46,6 +46,10 @@ jobs:
       - name: Create a Wintun adapter
         run: cargo test --locked -p concord-tun --test wintun -- --ignored
 
+      # mio's Concord tests cover its Windows code.
+      - name: Test vendored mio
+        run: cargo run --locked -p xtask -- test-vendor mio
+
   windows-arm64-clippy:
     name: Windows arm64 clippy
     if: ${{ !github.event.repository.fork }}

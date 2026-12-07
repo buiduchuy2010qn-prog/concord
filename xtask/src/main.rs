@@ -27,10 +27,13 @@ mod size;
 mod stream_policy;
 #[cfg(test)]
 mod task_owner;
+mod test_vendor;
 #[cfg(test)]
 mod tunables;
 #[cfg(test)]
 mod unsafe_policy;
+mod vendor_advisories;
+mod vendor_cargo;
 #[cfg(test)]
 mod vendor_patches;
 
@@ -49,12 +52,14 @@ fn main() -> ExitCode {
         Some("check-go") => go::check(),
         Some("dist") => dist::run(args.collect()),
         Some("test-h2") => h2_tests::run(),
+        Some("test-vendor") => test_vendor::run(&args.collect::<Vec<_>>()),
+        Some("check-vendor-advisories") => vendor_advisories::check(),
         Some("public-suffix") => public_suffix::run(),
         Some("module-corpus") => module_corpus::run(),
         _ => Err(
             "usage: xtask check-layers | schema [--check] | check-size <file> <max-bytes> \
              | check-commits <git log revisions> | mihomo-keys <mihomo checkout> | check-interop-peers | check-go \
-             | test-h2 | public-suffix | module-corpus | dist --target <triple> --out <dir> | bench [--quick|--full] [--base <rev>|--no-baseline] [--mihomo <path>] [concord-bench run options]"
+             | test-h2 | test-vendor [crate...] | check-vendor-advisories | public-suffix | module-corpus | dist --target <triple> --out <dir> | bench [--quick|--full] [--base <rev>|--no-baseline] [--mihomo <path>] [concord-bench run options]"
                 .to_string(),
         ),
     };

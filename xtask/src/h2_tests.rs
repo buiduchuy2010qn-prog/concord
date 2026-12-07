@@ -3,12 +3,11 @@
 //! skipping only the cases documented in `vendor/PATCHES.md` where Concord intentionally diverges
 //! or where crates.io omits `fixtures/hpack/`.
 
-use std::ffi::OsString;
+use std::ffi::OsStr;
 use std::path::Path;
-use std::process::Command;
 
-const H2_MANIFEST: &str = "vendor/h2/Cargo.toml";
-const H2_LOCK_DEST: &str = "vendor/h2/Cargo.lock";
+use crate::vendor_cargo::{TempCopy, push_skips, run_cargo};
+
 const H2_UNIT_LOCK: &str = "vendor/h2-tests/h2-unit.Cargo.lock";
 const SUITE_MANIFEST: &str = "vendor/h2-tests/Cargo.toml";
 const VENDOR_PATCH_ARGS: &[&str] = &[
@@ -72,50 +71,42 @@ const SPLIT_MOCK_ORDER_SKIPS: &[&str] = &[
     "send_trailers_immediately",
 ];
 
-struct LockGuard {
-    dest: std::path::PathBuf,
-}
-
-impl LockGuard {
-    fn install(root: &Path) -> Result<Self, String> {
-        let src = root.join(H2_UNIT_LOCK);
-        let dest = root.join(H2_LOCK_DEST);
-        std::fs::copy(&src, &dest)
-            .map_err(|err| format!("copy {H2_UNIT_LOCK} -> {H2_LOCK_DEST}: {err}"))?;
-        Ok(Self { dest })
-    }
-}
-
-impl Drop for LockGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.dest);
-    }
-}
-
 pub fn run() -> Result<(), String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    {
-        let _lock = LockGuard::install(&root)?;
-        run_h2_unit_tests(&root)?;
-        run_h2_doc_tests(&root)?;
-    }
+    let h2 = TempCopy::new(&root, "h2", &[], H2_UNIT_LOCK)?;
+    run_h2_unit_tests(&root, &h2)?;
+    run_h2_doc_tests(&root, &h2)?;
+    drop(h2);
     run_suite_stock(&root)?;
     run_suite_split(&root)?;
     Ok(())
 }
 
-fn run_h2_unit_tests(root: &Path) -> Result<(), String> {
-    let mut cargo_args = vec!["test", "--locked", "--manifest-path", H2_MANIFEST, "--lib"];
-    cargo_args.extend_from_slice(VENDOR_PATCH_ARGS);
+fn run_h2_unit_tests(root: &Path, h2: &TempCopy) -> Result<(), String> {
+    let manifest = h2.manifest();
+    let cargo_args = cargo_args(&manifest, "--lib");
     let mut test_args = Vec::new();
     push_skips(&mut test_args, UNIT_SKIPS);
     run_cargo(root, &cargo_args, &test_args, "vendor/h2 unit tests")
 }
 
-fn run_h2_doc_tests(root: &Path) -> Result<(), String> {
-    let mut cargo_args = vec!["test", "--locked", "--manifest-path", H2_MANIFEST, "--doc"];
-    cargo_args.extend_from_slice(VENDOR_PATCH_ARGS);
-    run_cargo(root, &cargo_args, &[], "vendor/h2 doc tests")
+fn run_h2_doc_tests(root: &Path, h2: &TempCopy) -> Result<(), String> {
+    let manifest = h2.manifest();
+    run_cargo(
+        root,
+        &cargo_args(&manifest, "--doc"),
+        &[],
+        "vendor/h2 doc tests",
+    )
+}
+
+fn cargo_args<'a>(manifest: &'a Path, kind: &'a str) -> Vec<&'a OsStr> {
+    let mut args: Vec<&OsStr> = ["test", "--locked", "--manifest-path"]
+        .map(OsStr::new)
+        .to_vec();
+    args.extend([manifest.as_os_str(), OsStr::new(kind)]);
+    args.extend(VENDOR_PATCH_ARGS.iter().map(OsStr::new));
+    args
 }
 
 fn run_suite_stock(root: &Path) -> Result<(), String> {
@@ -164,42 +155,6 @@ fn run_suite_split(root: &Path) -> Result<(), String> {
     )
 }
 
-fn push_skips<'a>(args: &mut Vec<&'a str>, skips: &[&'a str]) {
-    for name in skips {
-        args.push("--skip");
-        args.push(name);
-    }
-}
-
-fn target_dir(root: &Path) -> OsString {
-    std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| root.join("target").into_os_string())
-}
-
-fn run_cargo(
-    root: &Path,
-    cargo_args: &[&str],
-    test_args: &[&str],
-    label: &str,
-) -> Result<(), String> {
-    let cargo: OsString = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
-    let mut cmd = Command::new(cargo);
-    cmd.args(cargo_args)
-        .arg("--target-dir")
-        .arg(target_dir(root));
-    if !test_args.is_empty() {
-        cmd.arg("--").args(test_args);
-    }
-    let status = cmd
-        .current_dir(root)
-        .status()
-        .map_err(|err| format!("{label}: {err}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("{label} failed"))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,7 +180,7 @@ mod tests {
     #[test]
     fn h2_test_manifests_targets_and_skips_are_valid() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        assert!(root.join(H2_MANIFEST).is_file());
+        assert!(root.join("vendor/h2/Cargo.toml").is_file());
         assert!(root.join(H2_UNIT_LOCK).is_file());
         assert!(root.join(SUITE_MANIFEST).is_file());
 
