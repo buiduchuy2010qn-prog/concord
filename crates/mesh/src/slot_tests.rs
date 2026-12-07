@@ -2798,7 +2798,7 @@ async fn concurrent_three_stage_apply_never_publishes_undrained_newer_rev_f254()
         .expect("in-flight control RPC did not park inside NodeSlot.inner");
 
     // Start Thread B applying rev (r0 + 2): Stage 1 bumps state.rev -> r0 + 2, then Stage 2
-    // blocks in NodeSlot::drain() waiting for the in-flight control RPC.
+    // blocks in NodeSlot::drain() waiting for the held node gate.
     let (drain_contended_tx, drain_contended_rx) = std_mpsc::sync_channel::<()>(1);
     attempt.node.set_on_drain_contended(Some(Arc::new(move || {
         let _ = drain_contended_tx.try_send(());
@@ -2911,7 +2911,7 @@ async fn undrained_netmap_does_not_leak_remembered_suffix_before_stage2_drain_f2
         .expect("control RPC did not park inside NodeSlot.inner");
 
     // Apply a Netmap replacing remembered `old.example` with `new.example`; Stage 1 updates the
-    // shared SuffixStore, then Stage 2 blocks in `NodeSlot::drain()` on the in-flight control RPC.
+    // shared SuffixStore, then Stage 2 blocks in `NodeSlot::drain()` on the held node gate.
     let (drain_tx, drain_rx) = std_mpsc::sync_channel::<()>(1);
     attempt.node.set_on_drain_contended(Some(Arc::new(move || {
         let _ = drain_tx.try_send(());

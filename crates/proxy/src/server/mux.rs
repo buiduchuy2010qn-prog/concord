@@ -259,17 +259,20 @@ mod tests {
             let flows = Arc::new(Flows::default());
             let client = client(&flows, MuxServer::default(), options(protocol, false));
             let dst = Address::new("example.com", 443);
-            let mut tcp = client.connect_tcp(&dst).await.unwrap();
+            let mut tcp = client.connect_tcp(&dst, &Default::default()).await.unwrap();
             tcp.write_all(b"x").await.unwrap();
             let opened = flows.wait_for(1).await;
             assert_eq!(opened, [(dst, Some(Arc::from("alice")))], "{protocol:?}");
 
             let mut udp = client
-                .connect_udp(&Address::new("8.8.8.8", 53))
+                .connect_udp(&Address::new("8.8.8.8", 53), &Default::default())
                 .await
                 .unwrap();
             udp.write_all(&[0, 1, b'q']).await.unwrap();
-            let mut packets = client.listen_packet(None).await.unwrap();
+            let mut packets = client
+                .listen_packet(None, &Default::default())
+                .await
+                .unwrap();
             let to = Address::new("1.1.1.1", 53);
             let mut packet = vec![0u8; SOCKS.len(&to)];
             SOCKS.write_into(&to, &mut packet).unwrap();
@@ -289,7 +292,9 @@ mod tests {
             let flows = Arc::new(Flows::default());
             let plain = client(&flows, padded.clone(), options(protocol, false));
             let refused = async {
-                let mut tcp = plain.connect_tcp(&Address::new("example.com", 80)).await?;
+                let mut tcp = plain
+                    .connect_tcp(&Address::new("example.com", 80), &Default::default())
+                    .await?;
                 tcp.write_all(b"x").await?;
                 tcp.read_u8().await
             };
@@ -298,7 +303,7 @@ mod tests {
 
             let client = client(&flows, padded.clone(), options(protocol, true));
             let mut tcp = client
-                .connect_tcp(&Address::new("example.com", 80))
+                .connect_tcp(&Address::new("example.com", 80), &Default::default())
                 .await
                 .unwrap();
             tcp.write_all(b"x").await.unwrap();
@@ -324,7 +329,10 @@ mod tests {
             receive_bps: 1,
         });
         let client = client(&flows, mux, options);
-        match client.connect_tcp(&Address::new("example.com", 80)).await {
+        match client
+            .connect_tcp(&Address::new("example.com", 80), &Default::default())
+            .await
+        {
             Ok(_) => panic!("the exchange succeeded"),
             Err(err) => err.to_string(),
         }

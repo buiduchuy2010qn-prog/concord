@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_common::{Address, DialCx, Initiator};
+use concord_common::Address;
 use concord_config::proxy::TlsOpts;
 use concord_quic::{ObfsSpec, transport_config};
 use concord_transport::{QuicDialFn, current_dial_scope};
@@ -65,17 +65,10 @@ pub(super) fn dial(
         let link = link.clone();
         Box::pin(async move {
             let chain = pool_chain(link.egress.name())?;
-            let scope = current_dial_scope();
-            let barred = scope.as_ref().and_then(|s| s.barred.clone());
-            let env = scope
-                .and_then(|s| s.env)
-                .ok_or_else(|| std::io::Error::other("xhttp QUIC dial without an environment"))?;
+            let scope = current_dial_scope().unwrap_or_default();
+            let cx = scope.cx()?;
             POOL_DIALS
                 .scope(chain, async {
-                    let mut cx = DialCx::new(&env, Initiator::Proxy, None);
-                    if let Some(node) = barred.as_deref() {
-                        cx = cx.barring(node);
-                    }
                     let conn = Arc::new(link.connect_any(&cx).await?);
                     Ok((conn.conn.clone(), conn as Arc<dyn Send + Sync>))
                 })
@@ -131,7 +124,7 @@ fn h3_transport(period: i64) -> Result<quinn::TransportConfig, BuildError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use concord_common::{BoxStream, CoreError, NodeDialer, PacketSession};
+    use concord_common::{BoxStream, CoreError, DialCx, Initiator, NodeDialer, PacketSession};
     use concord_config::{Capabilities, ProxyParse, parse_proxy};
     use serde_json::{Value, json};
 

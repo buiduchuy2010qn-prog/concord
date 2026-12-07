@@ -115,11 +115,7 @@ impl GunClient {
         .await
     }
 
-    pub async fn dial(&self) -> io::Result<BoxStream> {
-        self.dial_with(&crate::DialScope::default()).await
-    }
-
-    pub async fn dial_with(&self, scope: &crate::DialScope) -> io::Result<BoxStream> {
+    pub async fn dial(&self, scope: &crate::DialScope) -> io::Result<BoxStream> {
         let (slot, guard) = if scope.is_barred() {
             let fresh = Arc::new(ClientSlot::new());
             let guard = fresh.reserve();

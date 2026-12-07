@@ -90,7 +90,7 @@ async fn xhttp_h3_abandoned_upload_resets_but_shutdown_finishes() {
                 }
             });
             let client = client(dial, mode);
-            let mut stream = client.dial().await.unwrap();
+            let mut stream = client.dial(&Default::default()).await.unwrap();
             stream.write_all(b"partial body").await.unwrap();
             stream.flush().await.unwrap();
             tokio::time::timeout(Duration::from_secs(10), ready_rx.recv())
@@ -143,7 +143,7 @@ async fn xhttp_h3_goaway_retries_without_exposing_a_failed_dial() {
     let mut streams = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let mut stream = client.dial().await.unwrap();
+            let mut stream = client.dial(&Default::default()).await.unwrap();
             stream.write_all(b"hello").await.unwrap();
             let mut got = [0; 5];
             stream.read_exact(&mut got).await.unwrap();
@@ -179,7 +179,7 @@ async fn xhttp_h3_closed_driver_releases_guard_without_another_request() {
         conn.close(0x100u32.into(), b"done");
     });
     let client = client(dial, "stream-one");
-    let stream = client.dial().await.unwrap();
+    let stream = client.dial(&Default::default()).await.unwrap();
     assert!(lock(&lease).as_ref().unwrap().upgrade().is_some());
     closed_tx.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -208,7 +208,7 @@ async fn xhttp_h3_peer_reset_preserves_connection_reset_kind() {
         release_rx.await.unwrap();
     });
     let client = client(dial, "stream-one");
-    let mut stream = client.dial().await.unwrap();
+    let mut stream = client.dial(&Default::default()).await.unwrap();
     let err = tokio::time::timeout(Duration::from_secs(10), stream.read_u8())
         .await
         .unwrap()
@@ -237,7 +237,7 @@ async fn xhttp_h3_truncated_data_is_an_error_without_a_panic() {
         let _ = release_rx.await;
     });
     let client = client(dial, "stream-one");
-    let mut stream = client.dial().await.unwrap();
+    let mut stream = client.dial(&Default::default()).await.unwrap();
     let mut body = Vec::new();
     let err = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut body))
         .await

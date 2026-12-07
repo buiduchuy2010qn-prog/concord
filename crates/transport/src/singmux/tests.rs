@@ -252,9 +252,15 @@ async fn a_closed_client_dials_a_new_session_for_the_next_stream() {
         concord_common::Tasks::current(Default::default(), Default::default()),
     );
     let target = Address::new("1.2.3.4", 80);
-    client.connect_tcp(&target).await.unwrap();
+    client
+        .connect_tcp(&target, &Default::default())
+        .await
+        .unwrap();
     client.reset();
-    client.connect_tcp(&target).await.unwrap();
+    client
+        .connect_tcp(&target, &Default::default())
+        .await
+        .unwrap();
     assert_eq!(lock(&peers).len(), 2);
 }
 
@@ -320,7 +326,10 @@ async fn h2mux_opens_another_session_at_peer_stream_limit() {
     let mut streams = Vec::new();
     for idx in 0..3u8 {
         let stream = tokio::time::timeout(Duration::from_secs(2), async {
-            let mut s = client.connect_tcp(&target).await.unwrap();
+            let mut s = client
+                .connect_tcp(&target, &Default::default())
+                .await
+                .unwrap();
             s.write_all(&[idx]).await.unwrap();
             s.flush().await.unwrap();
             let mut header = [0u8; 10];
@@ -422,7 +431,10 @@ async fn h2mux_evicts_a_session_whose_h2_streams_lock_is_poisoned() {
         concord_common::Tasks::current(Default::default(), Default::default()),
     );
     let target = Address::new("1.2.3.4", 80);
-    let mut first = client.connect_tcp(&target).await.unwrap();
+    let mut first = client
+        .connect_tcp(&target, &Default::default())
+        .await
+        .unwrap();
     first.read_exact(&mut [0u8; 1]).await.unwrap();
     let waker = crate::h2io::tests::panic_waker();
     let mut cx = Context::from_waker(&waker);
@@ -436,7 +448,10 @@ async fn h2mux_evicts_a_session_whose_h2_streams_lock_is_poisoned() {
     release.notify_one();
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let mut second = client.connect_tcp(&target).await.unwrap();
+    let mut second = client
+        .connect_tcp(&target, &Default::default())
+        .await
+        .unwrap();
     second.write_all(b"z").await.unwrap();
     second.flush().await.unwrap();
     let mut reply = [0u8; 10];
@@ -515,7 +530,10 @@ async fn reset_evicts_synchronously_rejects_stale_inflight_dial_and_keeps_post_r
     );
     let target = Address::new("1.2.3.4", 80);
 
-    let mut first = client.connect_tcp(&target).await.unwrap();
+    let mut first = client
+        .connect_tcp(&target, &Default::default())
+        .await
+        .unwrap();
     first.write_all(b"ping").await.unwrap();
     let mut reply = [0u8; 4];
     first.read_exact(&mut reply).await.unwrap();
@@ -525,7 +543,7 @@ async fn reset_evicts_synchronously_rejects_stale_inflight_dial_and_keeps_post_r
     // Second connect forces a new dial and pauses holding dial_gate.
     let c2 = client.clone();
     let t2 = target.clone();
-    let second_task = tokio::spawn(async move { c2.connect_tcp(&t2).await });
+    let second_task = tokio::spawn(async move { c2.connect_tcp(&t2, &Default::default()).await });
     tokio::time::timeout(Duration::from_secs(5), entered_rx)
         .await
         .expect("second dial entered")
@@ -567,7 +585,10 @@ async fn reset_evicts_synchronously_rejects_stale_inflight_dial_and_keeps_post_r
 
     // Reusing after dropping `second` stays on session #2 (not closed by the prior reset).
     drop(second);
-    let mut third = client.connect_tcp(&target).await.unwrap();
+    let mut third = client
+        .connect_tcp(&target, &Default::default())
+        .await
+        .unwrap();
     assert_eq!(connections.load(Ordering::SeqCst), 3);
     third.write_all(b"keep").await.unwrap();
     third.read_exact(&mut reply).await.unwrap();
@@ -643,33 +664,45 @@ async fn reusable_session_offer_does_not_wait_on_the_dial_gate() {
     let target = Address::new("1.2.3.4", 80);
 
     // First stream dials session #0.
-    let first = client.connect_tcp(&target).await.unwrap();
+    let first = client
+        .connect_tcp(&target, &Default::default())
+        .await
+        .unwrap();
     drop(first);
     assert_eq!(connections.load(Ordering::SeqCst), 1);
 
     for _ in 0..64 {
-        let s = client.connect_tcp(&target).await.unwrap();
+        let s = client
+            .connect_tcp(&target, &Default::default())
+            .await
+            .unwrap();
         drop(s);
     }
     assert_eq!(connections.load(Ordering::SeqCst), 1);
 
     // While a second stream holds `dial_gate` dialing session #1, dropping the active stream on
     // session #0 allows a reusable open to succeed immediately without waiting on `dial_gate`.
-    let held = client.connect_tcp(&target).await.unwrap();
+    let held = client
+        .connect_tcp(&target, &Default::default())
+        .await
+        .unwrap();
     let slow_dial = tokio::spawn({
         let c = client.clone();
         let t = target.clone();
-        async move { c.connect_tcp(&t).await }
+        async move { c.connect_tcp(&t, &Default::default()).await }
     });
     tokio::time::timeout(Duration::from_secs(5), dial2_entered_rx)
         .await
         .expect("second dial acquired dial_gate and paused")
         .unwrap();
     drop(held);
-    let fast_reuse = tokio::time::timeout(Duration::from_secs(2), client.connect_tcp(&target))
-        .await
-        .expect("reusable open bypassed in-flight dial_gate")
-        .unwrap();
+    let fast_reuse = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.connect_tcp(&target, &Default::default()),
+    )
+    .await
+    .expect("reusable open bypassed in-flight dial_gate")
+    .unwrap();
     drop(fast_reuse);
     let _ = dial2_release_tx.send(());
     let second = tokio::time::timeout(Duration::from_secs(5), slow_dial)

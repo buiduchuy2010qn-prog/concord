@@ -1,7 +1,7 @@
 use std::io;
 use std::sync::Arc;
 
-use concord_common::{Address, DialCx, Initiator};
+use concord_common::Address;
 use concord_config::proxy::{
     GrpcOpts, H2Opts, HttpOpts, ProxyDef, ShadowTlsLayer, ShadowTlsOpts, TlsOpts, Transport,
     WsOpts, XhttpDownload as XhttpDownloadOpts, XhttpOpts, XhttpReuse,
@@ -472,20 +472,9 @@ fn dial_server(egress: Egress, server: Address) -> DialFn {
         let (egress, server) = (egress.clone(), server.clone());
         Box::pin(async move {
             let dialing = pool_chain(egress.name())?;
-            let scope = current_dial_scope();
-            let barred = scope.as_ref().and_then(|s| s.barred.clone());
-            let env = scope
-                .and_then(|s| s.env)
-                .ok_or_else(|| io::Error::other("grpc dial without an environment"))?;
-            POOL_DIALS
-                .scope(dialing, async {
-                    let mut cx = DialCx::new(&env, Initiator::Proxy, None);
-                    if let Some(node) = barred.as_deref() {
-                        cx = cx.barring(node);
-                    }
-                    egress.dial(&cx, &server).await
-                })
-                .await
+            let scope = current_dial_scope().unwrap_or_default();
+            let cx = scope.cx()?;
+            POOL_DIALS.scope(dialing, egress.dial(&cx, &server)).await
         })
     })
 }

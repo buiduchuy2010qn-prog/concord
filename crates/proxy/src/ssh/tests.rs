@@ -596,7 +596,7 @@ async fn flush_before_first_read_flushes_ssh_id_over_gun_with_backpressured_h2_w
         .await;
 
         // Negative control: raw GunClient without FlushBeforeFirstRead stalls on write_all + read.
-        let mut raw = gun.dial().await.unwrap();
+        let mut raw = gun.dial(&Default::default()).await.unwrap();
         raw.write_all(b"SSH-2.0-concord\r\n").await.unwrap();
         let mut peer = [0u8; 14];
         assert!(
@@ -608,7 +608,7 @@ async fn flush_before_first_read_flushes_ssh_id_over_gun_with_backpressured_h2_w
         drop(raw);
 
         // Positive control: FlushBeforeFirstRead flushes the SSH id before reading peer's id.
-        let mut wrapped = FlushBeforeFirstRead::new(gun.dial().await.unwrap());
+        let mut wrapped = FlushBeforeFirstRead::new(gun.dial(&Default::default()).await.unwrap());
         wrapped.write_all(b"SSH-2.0-concord\r\n").await.unwrap();
         wrapped.read_exact(&mut peer).await.unwrap();
         assert_eq!(&peer, b"SSH-2.0-peer\r\n");

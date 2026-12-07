@@ -90,7 +90,11 @@ async fn every_protocol_echoes_with_and_without_padding() {
     for protocol in PROTOCOLS {
         for padding in [false, true] {
             let h = harness(options(protocol, padding), false);
-            let mut io = h.client.connect_tcp(&target()).await.unwrap();
+            let mut io = h
+                .client
+                .connect_tcp(&target(), &Default::default())
+                .await
+                .unwrap();
             io.write_all(b"hello").await.unwrap();
             let mut got = [0u8; 5];
             io.read_exact(&mut got).await.unwrap();
@@ -105,14 +109,18 @@ async fn a_server_that_pads_refuses_a_client_that_does_not() {
     for protocol in PROTOCOLS {
         let h = harness(options(protocol, false), true);
         let refused = async {
-            let mut io = h.client.connect_tcp(&target()).await?;
+            let mut io = h.client.connect_tcp(&target(), &Default::default()).await?;
             io.write_all(b"hello").await?;
             io.read_u8().await
         };
         assert!(refused.await.is_err(), "{protocol:?}");
         assert!(lock(&h.requests).is_empty());
         let h = harness(options(protocol, true), true);
-        let mut io = h.client.connect_tcp(&target()).await.unwrap();
+        let mut io = h
+            .client
+            .connect_tcp(&target(), &Default::default())
+            .await
+            .unwrap();
         io.write_all(b"x").await.unwrap();
         assert_eq!(io.read_u8().await.unwrap(), b'x', "{protocol:?}");
     }
@@ -124,7 +132,12 @@ async fn streams_of_one_session_carry_their_own_bytes_both_ways() {
         let h = harness(options(protocol, false), false);
         let mut ios = Vec::new();
         for _ in 0..5 {
-            ios.push(h.client.connect_tcp(&target()).await.unwrap());
+            ios.push(
+                h.client
+                    .connect_tcp(&target(), &Default::default())
+                    .await
+                    .unwrap(),
+            );
         }
         for (i, io) in ios.iter_mut().enumerate() {
             io.write_all(&[i as u8]).await.unwrap();
@@ -140,7 +153,11 @@ async fn streams_of_one_session_carry_their_own_bytes_both_ways() {
 async fn large_transfers_cross_the_flow_control_windows() {
     for protocol in PROTOCOLS {
         let h = harness(options(protocol, false), false);
-        let io = h.client.connect_tcp(&target()).await.unwrap();
+        let io = h
+            .client
+            .connect_tcp(&target(), &Default::default())
+            .await
+            .unwrap();
         let data: Vec<u8> = (0..900_000u32).map(|i| (i % 253) as u8).collect();
         let (mut read, mut write) = split(io);
         let send = {
@@ -163,7 +180,11 @@ async fn large_transfers_cross_the_flow_control_windows() {
 async fn a_half_closed_stream_still_gets_its_echo_where_the_protocol_has_half_close() {
     for protocol in [MuxProtocol::Yamux, MuxProtocol::H2Mux] {
         let h = harness(options(protocol, false), false);
-        let mut io = h.client.connect_tcp(&target()).await.unwrap();
+        let mut io = h
+            .client
+            .connect_tcp(&target(), &Default::default())
+            .await
+            .unwrap();
         io.write_all(b"abc").await.unwrap();
         io.shutdown().await.unwrap();
         let mut got = Vec::new();
@@ -177,11 +198,19 @@ async fn udp_streams_carry_their_flags() {
     for protocol in PROTOCOLS {
         let h = harness(options(protocol, false), false);
         let dns = Address::new("8.8.8.8", 53);
-        let mut udp = h.client.connect_udp(&dns).await.unwrap();
+        let mut udp = h
+            .client
+            .connect_udp(&dns, &Default::default())
+            .await
+            .unwrap();
         udp.write_all(&[0, 1, b'q']).await.unwrap();
         let mut echoed = [0u8; 3];
         udp.read_exact(&mut echoed).await.unwrap();
-        let mut packets = h.client.listen_packet(Some(&dns)).await.unwrap();
+        let mut packets = h
+            .client
+            .listen_packet(Some(&dns), &Default::default())
+            .await
+            .unwrap();
         packets.write_all(b"p").await.unwrap();
         assert_eq!(packets.read_u8().await.unwrap(), b'p');
         assert_eq!(
@@ -196,7 +225,11 @@ async fn udp_streams_carry_their_flags() {
 async fn a_session_ends_when_its_client_closes() {
     for protocol in PROTOCOLS {
         let h = harness(options(protocol, false), false);
-        let mut io = h.client.connect_tcp(&target()).await.unwrap();
+        let mut io = h
+            .client
+            .connect_tcp(&target(), &Default::default())
+            .await
+            .unwrap();
         io.write_all(b"x").await.unwrap();
         io.read_u8().await.unwrap();
         h.client.reset();

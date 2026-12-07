@@ -1166,7 +1166,7 @@ mod tests {
                     crate::testing::test_tasks(),
                 );
                 let err = brutal_client
-                    .connect_tcp(&Address::new("never.example", 80))
+                    .connect_tcp(&Address::new("never.example", 80), &Default::default())
                     .await
                     .err()
                     .expect("Brutal over Mux.Cool must fail")
@@ -1196,7 +1196,7 @@ mod tests {
 
                     // Grandchild normal TCP succeeds
                     let mut gc = smux_client
-                        .connect_tcp(&Address::new("gc.example", 443))
+                        .connect_tcp(&Address::new("gc.example", 443), &Default::default())
                         .await
                         .unwrap();
                     gc.write_all(b"gc").await.unwrap();
@@ -1224,7 +1224,10 @@ mod tests {
                     nested_wire.extend_from_slice(&ggc_req);
 
                     let mut gc_mux = smux_client
-                        .connect_tcp(&Address::new("sp.mux.sing-box.arpa", 444))
+                        .connect_tcp(
+                            &Address::new("sp.mux.sing-box.arpa", 444),
+                            &Default::default(),
+                        )
                         .await
                         .unwrap();
                     let _ = gc_mux.write_all(&nested_wire).await;
@@ -1237,7 +1240,7 @@ mod tests {
                     assert!(out.is_empty());
 
                     let mut gc_mc = smux_client
-                        .connect_tcp(&Address::new("v1.mux.cool", 0))
+                        .connect_tcp(&Address::new("v1.mux.cool", 0), &Default::default())
                         .await
                         .unwrap();
                     let _ = gc_mc.write_all(b"no").await;

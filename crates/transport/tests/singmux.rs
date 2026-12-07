@@ -430,7 +430,11 @@ async fn tcp_echo_for_every_protocol_with_and_without_padding() {
     for protocol in PROTOCOLS {
         for padding in [false, true] {
             let h = harness(options(protocol, padding));
-            let mut io = h.client.connect_tcp(&target()).await.unwrap();
+            let mut io = h
+                .client
+                .connect_tcp(&target(), &Default::default())
+                .await
+                .unwrap();
             io.write_all(b"hello").await.unwrap();
             let mut got = [0u8; 5];
             io.read_exact(&mut got).await.unwrap();
@@ -455,7 +459,11 @@ async fn tcp_echo_for_every_protocol_with_and_without_padding() {
 async fn large_transfers_cross_the_flow_control_windows() {
     for protocol in PROTOCOLS {
         let h = harness(options(protocol, false));
-        let io = h.client.connect_tcp(&target()).await.unwrap();
+        let io = h
+            .client
+            .connect_tcp(&target(), &Default::default())
+            .await
+            .unwrap();
         let data: Vec<u8> = (0..900_000u32).map(|i| (i % 253) as u8).collect();
         let (mut r, mut w) = split(io);
         let send = {
@@ -481,7 +489,12 @@ async fn streams_share_a_session_when_connections_are_bounded() {
         let h = harness(options(protocol, false));
         let mut ios = Vec::new();
         for _ in 0..5 {
-            ios.push(h.client.connect_tcp(&target()).await.unwrap());
+            ios.push(
+                h.client
+                    .connect_tcp(&target(), &Default::default())
+                    .await
+                    .unwrap(),
+            );
         }
         for (i, io) in ios.iter_mut().enumerate() {
             io.write_all(&[i as u8]).await.unwrap();
@@ -502,8 +515,16 @@ async fn without_a_bound_a_busy_session_is_not_reused() {
             protocol,
             ..SingMuxOptions::default()
         });
-        let first = h.client.connect_tcp(&target()).await.unwrap();
-        let second = h.client.connect_tcp(&target()).await.unwrap();
+        let first = h
+            .client
+            .connect_tcp(&target(), &Default::default())
+            .await
+            .unwrap();
+        let second = h
+            .client
+            .connect_tcp(&target(), &Default::default())
+            .await
+            .unwrap();
         assert_eq!(h.dials.load(Ordering::SeqCst), 2, "{protocol:?}");
         drop((first, second));
     }
@@ -513,7 +534,11 @@ async fn without_a_bound_a_busy_session_is_not_reused() {
 async fn half_close_where_the_protocol_has_it() {
     for protocol in [MuxProtocol::Yamux, MuxProtocol::H2Mux] {
         let h = harness(options(protocol, false));
-        let mut io = h.client.connect_tcp(&target()).await.unwrap();
+        let mut io = h
+            .client
+            .connect_tcp(&target(), &Default::default())
+            .await
+            .unwrap();
         io.write_all(b"abc").await.unwrap();
         io.shutdown().await.unwrap();
         let mut got = Vec::new();
@@ -527,7 +552,12 @@ async fn split_halves_move_data_both_ways_at_once() {
     for protocol in PROTOCOLS {
         for padding in [false, true] {
             let h = harness(options(protocol, padding));
-            let (mut r, mut w) = h.client.connect_tcp(&target()).await.unwrap().into_split();
+            let (mut r, mut w) = h
+                .client
+                .connect_tcp(&target(), &Default::default())
+                .await
+                .unwrap()
+                .into_split();
             let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
             let send = tokio::spawn({
                 let data = data.clone();
@@ -550,7 +580,12 @@ async fn split_halves_move_data_both_ways_at_once() {
 async fn split_write_shutdown_leaves_the_read_half_working_where_the_protocol_has_it() {
     for protocol in [MuxProtocol::Yamux, MuxProtocol::H2Mux] {
         let h = harness(options(protocol, false));
-        let (mut r, mut w) = h.client.connect_tcp(&target()).await.unwrap().into_split();
+        let (mut r, mut w) = h
+            .client
+            .connect_tcp(&target(), &Default::default())
+            .await
+            .unwrap()
+            .into_split();
         let writer = tokio::spawn(async move {
             w.write_all(b"abc").await.unwrap();
             w.shutdown().await.unwrap();
@@ -566,7 +601,12 @@ async fn split_write_shutdown_leaves_the_read_half_working_where_the_protocol_ha
 #[tokio::test]
 async fn split_smux_shutdown_ends_the_read_half_like_the_whole_stream() {
     let h = harness(options(MuxProtocol::Smux, false));
-    let (mut r, mut w) = h.client.connect_tcp(&target()).await.unwrap().into_split();
+    let (mut r, mut w) = h
+        .client
+        .connect_tcp(&target(), &Default::default())
+        .await
+        .unwrap()
+        .into_split();
     let reader = tokio::spawn(async move {
         let mut got = Vec::new();
         let result = r.read_to_end(&mut got).await;
@@ -583,7 +623,11 @@ async fn split_smux_shutdown_ends_the_read_half_like_the_whole_stream() {
 #[tokio::test]
 async fn smux_shutdown_closes_the_stream() {
     let h = harness(options(MuxProtocol::Smux, false));
-    let mut io = h.client.connect_tcp(&target()).await.unwrap();
+    let mut io = h
+        .client
+        .connect_tcp(&target(), &Default::default())
+        .await
+        .unwrap();
     io.write_all(b"abc").await.unwrap();
     io.shutdown().await.unwrap();
     let mut got = Vec::new();
@@ -647,7 +691,11 @@ async fn udp_with_a_fixed_destination_and_per_packet_addresses() {
     for protocol in PROTOCOLS {
         let h = harness(options(protocol, false));
         let dns = Address::Socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53));
-        let mut io = h.client.connect_udp(&dns).await.unwrap();
+        let mut io = h
+            .client
+            .connect_udp(&dns, &Default::default())
+            .await
+            .unwrap();
         io.write_all(&packet(b"one", None)).await.unwrap();
         io.write_all(&packet(b"second packet", None)).await.unwrap();
         assert_eq!(recv_packet(&mut io, false).await, (b"one".to_vec(), None));
@@ -657,7 +705,11 @@ async fn udp_with_a_fixed_destination_and_per_packet_addresses() {
         );
 
         let peer = Address::new("peer.test", 9000);
-        let mut io = h.client.listen_packet(Some(&dns)).await.unwrap();
+        let mut io = h
+            .client
+            .listen_packet(Some(&dns), &Default::default())
+            .await
+            .unwrap();
         io.write_all(&packet(b"x", Some(&peer))).await.unwrap();
         io.write_all(&packet(b"y", Some(&dns))).await.unwrap();
         assert_eq!(
@@ -682,7 +734,7 @@ async fn a_remote_error_reaches_the_reader() {
         let h = harness(options(protocol, true));
         let mut io = h
             .client
-            .connect_tcp(&Address::new("fail.test", 1))
+            .connect_tcp(&Address::new("fail.test", 1), &Default::default())
             .await
             .unwrap();
         io.write_all(b"x").await.unwrap();
@@ -699,7 +751,11 @@ async fn a_remote_error_reaches_the_reader() {
 async fn a_dead_session_is_replaced() {
     for protocol in [MuxProtocol::Smux, MuxProtocol::Yamux] {
         let h = harness(options(protocol, false));
-        let mut io = h.client.connect_tcp(&target()).await.unwrap();
+        let mut io = h
+            .client
+            .connect_tcp(&target(), &Default::default())
+            .await
+            .unwrap();
         io.write_all(b"a").await.unwrap();
         let mut b = [0u8; 1];
         io.read_exact(&mut b).await.unwrap();
@@ -708,7 +764,11 @@ async fn a_dead_session_is_replaced() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(io.read(&mut b).await.is_err() || b[0] == b'a');
-        let mut again = h.client.connect_tcp(&target()).await.unwrap();
+        let mut again = h
+            .client
+            .connect_tcp(&target(), &Default::default())
+            .await
+            .unwrap();
         again.write_all(b"z").await.unwrap();
         again.read_exact(&mut b).await.unwrap();
         assert_eq!(b[0], b'z');

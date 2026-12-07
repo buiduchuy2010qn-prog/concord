@@ -24,7 +24,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_common::{BoxStream, DialCx, DialEnv, Tasks};
+use concord_common::{BoxStream, DialCx, DialEnv, Initiator, Tasks};
 use concord_tls::TlsConnector;
 use futures_util::future::BoxFuture;
 
@@ -85,6 +85,20 @@ impl DialScope {
 
     pub fn is_barred(&self) -> bool {
         self.barred.is_some()
+    }
+
+    /// The context a pooled client's dial closure dials under: the environment of the flow that
+    /// asked, barred as that flow is.
+    pub fn cx(&self) -> io::Result<DialCx<'_>> {
+        let env = self
+            .env
+            .as_deref()
+            .ok_or_else(|| io::Error::other("pooled dial without an environment"))?;
+        let cx = DialCx::new(env, Initiator::Proxy, None);
+        Ok(match self.barred.as_deref() {
+            Some(node) => cx.barring(node),
+            None => cx,
+        })
     }
 
     pub async fn scoped<F, T>(&self, work: F) -> T
@@ -194,20 +208,17 @@ impl TransportStack {
         matches!(self.layers.first(), Some(Layer::Grpc(_) | Layer::Xhttp(_)))
     }
 
-    pub async fn apply(&self, io: BoxStream, target_host: &str) -> io::Result<BoxStream> {
-        self.run(Some(io), target_host, &DialScope::default()).await
-    }
-
-    pub async fn apply_owned(&self, target_host: &str) -> io::Result<BoxStream> {
-        self.run(None, target_host, &DialScope::default()).await
-    }
-
-    pub async fn apply_owned_with(
+    pub async fn apply(
         &self,
+        io: BoxStream,
         target_host: &str,
         scope: &DialScope,
     ) -> io::Result<BoxStream> {
-        self.run(None, target_host, scope).await
+        scope.scoped(self.run(Some(io), target_host, scope)).await
+    }
+
+    pub async fn apply_owned(&self, target_host: &str, scope: &DialScope) -> io::Result<BoxStream> {
+        scope.scoped(self.run(None, target_host, scope)).await
     }
 
     async fn run(
@@ -218,8 +229,8 @@ impl TransportStack {
     ) -> io::Result<BoxStream> {
         for layer in &self.layers {
             let stream = match (layer, io.take()) {
-                (Layer::Grpc(client), _) => client.dial_with(scope).await?,
-                (Layer::Xhttp(client), _) => client.dial_with(scope).await?,
+                (Layer::Grpc(client), _) => client.dial(scope).await?,
+                (Layer::Xhttp(client), _) => client.dial(scope).await?,
                 (_, None) => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,

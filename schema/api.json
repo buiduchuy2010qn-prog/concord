@@ -4883,10 +4883,14 @@
         {
           "type": "string",
           "enum": [
-            "starting",
             "running",
             "stopped"
           ]
+        },
+        {
+          "type": "string",
+          "const": "starting",
+          "description": "Coming up. A node state the core does not know is reported as this too."
         },
         {
           "type": "string",
@@ -4941,20 +4945,20 @@
         "keyExpiry": {
           "type": "integer",
           "format": "int64",
-          "description": "Unix milliseconds; zero when the key does not expire."
+          "description": "Unix milliseconds; zero when the key does not expire or no expiry is given."
         },
         "routes": {
           "type": "array",
           "items": {
             "type": "string"
           },
-          "description": "The subnets the peer routes for this device."
+          "description": "The peer's subnet routes while the node accepts routes, without default routes and\nthe peer's own addresses. A route that overlaps the device's own network is listed\nbut not taken."
         },
         "rx": {
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
-          "description": "Bytes since the network started, as of this reading: they change without a\n`mesh.watch` delivery."
+          "description": "The node's byte counts for this peer as of the last sample; a status read asks for\nthe next one. Zero before a sample arrives and after one fails. They change without\na `mesh.watch` delivery."
         },
         "tx": {
           "type": "integer",
@@ -5030,7 +5034,8 @@
       "required": [
         "network",
         "exitNode"
-      ]
+      ],
+      "description": "Acts on the node running when the call is served. Success means that node took the\nchoice, even if another replaced it before the reply; the replacement is not changed."
     },
     "MeshPingParams": {
       "type": "object",
@@ -5068,7 +5073,7 @@
         },
         "via": {
           "type": "string",
-          "description": "The peer's address for `direct`, the relay's region for `relay`, the relaying peer\nfor `peer`."
+          "description": "The peer's endpoint for `direct`, the relay's region for `relay`, the peer relay's\nendpoint (`ip:port:vni:<id>`) for `peer`."
         }
       },
       "required": [

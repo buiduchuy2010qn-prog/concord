@@ -173,11 +173,7 @@ impl XhttpClient {
         }))
     }
 
-    pub async fn dial(&self) -> io::Result<BoxStream> {
-        self.dial_with(&crate::DialScope::default()).await
-    }
-
-    pub async fn dial_with(&self, scope: &crate::DialScope) -> io::Result<BoxStream> {
+    pub async fn dial(&self, scope: &crate::DialScope) -> io::Result<BoxStream> {
         match self.mode {
             Mode::StreamOne => self.dial_stream_one(scope).await,
             Mode::StreamUp => self.dial_stream_up(scope).await,
@@ -579,12 +575,12 @@ mod tests {
         )
         .unwrap();
 
-        let mut conn1 = client.dial().await.unwrap();
+        let mut conn1 = client.dial(&Default::default()).await.unwrap();
         let mut mark = [0u8; 1];
         conn1.read_exact(&mut mark).await.unwrap();
         assert_eq!(&mark, b"d");
 
-        let mut conn2 = client.dial().await.unwrap();
+        let mut conn2 = client.dial(&Default::default()).await.unwrap();
         conn2.read_exact(&mut mark).await.unwrap();
         assert_eq!(&mark, b"d");
         assert_eq!(connections.load(Ordering::SeqCst), 2);

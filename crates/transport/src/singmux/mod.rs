@@ -168,12 +168,7 @@ impl SingMuxClient {
         })
     }
 
-    pub async fn connect_tcp(&self, destination: &Address) -> io::Result<BoxStream> {
-        self.connect_tcp_with(destination, &crate::DialScope::default())
-            .await
-    }
-
-    pub async fn connect_tcp_with(
+    pub async fn connect_tcp(
         &self,
         destination: &Address,
         scope: &crate::DialScope,
@@ -188,8 +183,12 @@ impl SingMuxClient {
     }
 
     /// A UDP flow to one fixed destination: each packet is a 2-byte length and its payload.
-    pub async fn connect_udp(&self, destination: &Address) -> io::Result<BoxStream> {
-        let (stream, keep) = self.open_stream(&crate::DialScope::default()).await?;
+    pub async fn connect_udp(
+        &self,
+        destination: &Address,
+        scope: &crate::DialScope,
+    ) -> io::Result<BoxStream> {
+        let (stream, keep) = self.open_stream(scope).await?;
         Ok(Box::new(client_stream_with_guard(
             stream,
             MuxStreamKind::Udp,
@@ -199,12 +198,7 @@ impl SingMuxClient {
     }
 
     /// A UDP socket whose every packet is a SOCKS address, a 2-byte length and its payload.
-    pub async fn listen_packet(&self, first: Option<&Address>) -> io::Result<BoxStream> {
-        self.listen_packet_with(first, &crate::DialScope::default())
-            .await
-    }
-
-    pub async fn listen_packet_with(
+    pub async fn listen_packet(
         &self,
         first: Option<&Address>,
         scope: &crate::DialScope,
@@ -254,12 +248,6 @@ impl SingMuxClient {
             let (session, guard) = match self.offer(scope).await {
                 Ok(picked) => picked,
                 Err(err) => {
-                    if matches!(
-                        concord_common::CoreError::of(&err),
-                        Some(concord_common::CoreError::BarredNode(_))
-                    ) {
-                        return Err(err);
-                    }
                     last = err;
                     continue;
                 }

@@ -900,8 +900,10 @@ mod tests {
             .await;
 
             // Negative control: empty write on HeadFirst without flush stalls under the 4-byte H2 window.
-            let mut unflushed =
-                HeadFirst::new(gun.dial().await.unwrap(), b"TROJAN-HEADER".to_vec());
+            let mut unflushed = HeadFirst::new(
+                gun.dial(&Default::default()).await.unwrap(),
+                b"TROJAN-HEADER".to_vec(),
+            );
             assert_eq!(unflushed.write(&[]).await.unwrap(), 0);
             let mut banner = [0u8; 9];
             assert!(
@@ -917,7 +919,7 @@ mod tests {
 
             // Positive control (both unsplit and split): Kick flushes the header before reading.
             for split in [false, true] {
-                let raw = gun.dial().await.unwrap();
+                let raw = gun.dial(&Default::default()).await.unwrap();
                 let stream = Kick::new(HeadFirst::new(raw, b"TROJAN-HEADER".to_vec()));
                 let mut banner = [0u8; 9];
                 if split {

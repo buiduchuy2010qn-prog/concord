@@ -286,11 +286,15 @@ impl Resolver {
         hosts: &HostsConfig,
         deps: ResolverDeps,
     ) -> Result<Arc<Self>, DnsError> {
+        let system = Arc::new(SystemServers::new(deps.platform.clone()));
         let own = match &deps.mesh {
-            Some(_) => Some(Self::assemble(config, hosts, deps.for_own_lookups(), None)?),
+            Some(_) => {
+                let own = deps.for_own_lookups();
+                Some(Self::assemble(config, hosts, own, None, system.clone())?)
+            }
             None => None,
         };
-        Self::assemble(config, hosts, deps, own)
+        Self::assemble(config, hosts, deps, own, system)
     }
 
     fn assemble(
@@ -298,10 +302,10 @@ impl Resolver {
         hosts: &HostsConfig,
         deps: ResolverDeps,
         own: Option<Arc<Self>>,
+        system: Arc<SystemServers>,
     ) -> Result<Arc<Self>, DnsError> {
         let shared = Arc::new(Shared::of(&deps));
         let tasks = shared.tasks.clone();
-        let system = Arc::new(SystemServers::new(deps.platform));
         let default_ns = if config.enable {
             Vec::new()
         } else {

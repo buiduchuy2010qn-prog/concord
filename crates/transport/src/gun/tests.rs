@@ -107,7 +107,7 @@ async fn request_shape_and_large_echo() {
         dial_to_server(seen.clone(), 200),
         concord_common::Tasks::current(Default::default(), Default::default()),
     );
-    let conn = client.dial().await.unwrap();
+    let conn = client.dial(&Default::default()).await.unwrap();
     let payload: Vec<u8> = (0..300_000u32).map(|i| (i % 247) as u8).collect();
     let send = payload.clone();
     let (mut rd, mut wr) = tokio::io::split(conn);
@@ -142,7 +142,7 @@ async fn custom_user_agent_is_sent() {
         dial_to_server(seen.clone(), 200),
         concord_common::Tasks::current(Default::default(), Default::default()),
     );
-    let mut conn = client.dial().await.unwrap();
+    let mut conn = client.dial(&Default::default()).await.unwrap();
     conn.write_all(b"x").await.unwrap();
     conn.flush().await.unwrap();
     let mut one = [0u8; 1];
@@ -160,7 +160,7 @@ async fn streams_share_one_connection_by_default() {
     );
     let mut conns = Vec::new();
     for _ in 0..5 {
-        conns.push(client.dial().await.unwrap());
+        conns.push(client.dial(&Default::default()).await.unwrap());
     }
     for (idx, conn) in conns.iter_mut().enumerate() {
         let msg = [idx as u8; 3];
@@ -171,6 +171,28 @@ async fn streams_share_one_connection_by_default() {
         assert_eq!(back, msg);
     }
     assert_eq!(seen.connections.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_barred_dial_through_the_stack_never_joins_the_warm_connection() {
+    let seen = Arc::new(Seen::default());
+    let tasks = concord_common::Tasks::current(Default::default(), Default::default());
+    let client = GunClient::new(opts(), dial_to_server(seen.clone(), 200), tasks.clone());
+    let stack = crate::TransportStack::new(vec![crate::Layer::Grpc(client)], tasks);
+    let _warm = stack
+        .apply_owned("node.test", &Default::default())
+        .await
+        .unwrap();
+    let barred = crate::DialScope {
+        env: None,
+        barred: Some("TAILSCALE".into()),
+    };
+    let (near, _far) = duplex(64);
+    let _conn = stack
+        .apply(Box::new(near), "node.test", &barred)
+        .await
+        .unwrap();
+    assert_eq!(seen.connections.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -185,11 +207,11 @@ async fn max_streams_opens_another_connection_when_full() {
     );
     let mut conns = Vec::new();
     for _ in 0..5 {
-        conns.push(client.dial().await.unwrap());
+        conns.push(client.dial(&Default::default()).await.unwrap());
     }
     assert_eq!(seen.connections.load(Ordering::SeqCst), 3);
     drop(conns);
-    let _again = client.dial().await.unwrap();
+    let _again = client.dial(&Default::default()).await.unwrap();
     assert_eq!(seen.connections.load(Ordering::SeqCst), 3);
 }
 
@@ -206,11 +228,11 @@ async fn max_connections_bounds_the_pool_and_min_streams_fills_first() {
     );
     let mut conns = Vec::new();
     for _ in 0..3 {
-        conns.push(client.dial().await.unwrap());
+        conns.push(client.dial(&Default::default()).await.unwrap());
     }
     assert_eq!(seen.connections.load(Ordering::SeqCst), 1);
     for _ in 0..4 {
-        conns.push(client.dial().await.unwrap());
+        conns.push(client.dial(&Default::default()).await.unwrap());
     }
     assert_eq!(seen.connections.load(Ordering::SeqCst), 2);
 }
@@ -223,7 +245,7 @@ async fn half_close_still_delivers_the_reply() {
         dial_to_server(seen, 200),
         concord_common::Tasks::current(Default::default(), Default::default()),
     );
-    let mut conn = client.dial().await.unwrap();
+    let mut conn = client.dial(&Default::default()).await.unwrap();
     conn.write_all(b"last words").await.unwrap();
     conn.shutdown().await.unwrap();
     let mut got = Vec::new();
@@ -239,7 +261,7 @@ async fn a_failing_status_is_a_read_error() {
         dial_to_server(seen, 404),
         concord_common::Tasks::current(Default::default(), Default::default()),
     );
-    let mut conn = client.dial().await.unwrap();
+    let mut conn = client.dial(&Default::default()).await.unwrap();
     conn.write_all(b"x").await.unwrap();
     let mut buf = [0u8; 1];
     let err = conn.read(&mut buf).await.unwrap_err();
@@ -254,13 +276,13 @@ async fn a_dead_connection_is_replaced() {
         dial_to_server(seen.clone(), 200),
         concord_common::Tasks::current(Default::default(), Default::default()),
     );
-    drop(client.dial().await.unwrap());
+    drop(client.dial(&Default::default()).await.unwrap());
     {
         let transport = lock(&client.pool).first().cloned().unwrap();
         transport.close();
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let mut conn = client.dial().await.unwrap();
+    let mut conn = client.dial(&Default::default()).await.unwrap();
     conn.write_all(b"ok").await.unwrap();
     conn.flush().await.unwrap();
     let mut back = [0u8; 2];
@@ -276,7 +298,7 @@ async fn split_halves_echo_concurrently_and_shutdown_keeps_reading() {
         dial_to_server(seen, 200),
         concord_common::Tasks::current(Default::default(), Default::default()),
     );
-    let (mut rd, mut wr) = client.dial().await.unwrap().into_split();
+    let (mut rd, mut wr) = client.dial(&Default::default()).await.unwrap().into_split();
     let payload: Vec<u8> = (0..100_000u32).map(|i| (i % 241) as u8).collect();
     let send = payload.clone();
     let writer = tokio::spawn(async move {
@@ -308,7 +330,7 @@ async fn peer_stream_limit_opens_another_connection_by_default() {
     let mut conns = Vec::new();
     for idx in 0..5u8 {
         let mut conn = tokio::time::timeout(Duration::from_secs(2), async {
-            let mut conn = client.dial().await.unwrap();
+            let mut conn = client.dial(&Default::default()).await.unwrap();
             echo_once(&mut conn, idx).await;
             conn
         })
@@ -334,7 +356,7 @@ async fn explicit_max_connections_opens_another_connection_past_peer_limit() {
     let mut conns = Vec::new();
     for idx in 0..3u8 {
         let conn = tokio::time::timeout(Duration::from_secs(2), async {
-            let mut conn = client.dial().await.unwrap();
+            let mut conn = client.dial(&Default::default()).await.unwrap();
             echo_once(&mut conn, idx).await;
             conn
         })
@@ -360,7 +382,7 @@ async fn explicit_max_connections_spills_at_peer_limit_before_min_streams() {
     let mut conns = Vec::new();
     for idx in 0..5u8 {
         let conn = tokio::time::timeout(Duration::from_secs(2), async {
-            let mut conn = client.dial().await.unwrap();
+            let mut conn = client.dial(&Default::default()).await.unwrap();
             echo_once(&mut conn, idx).await;
             conn
         })
@@ -385,7 +407,7 @@ async fn max_streams_above_peer_limit_opens_another_connection() {
     let mut conns = Vec::new();
     for idx in 0..3u8 {
         let conn = tokio::time::timeout(Duration::from_secs(2), async {
-            let mut conn = client.dial().await.unwrap();
+            let mut conn = client.dial(&Default::default()).await.unwrap();
             echo_once(&mut conn, idx).await;
             conn
         })
@@ -520,14 +542,14 @@ async fn pick_evicts_a_transport_whose_driver_ended() {
         dial,
         concord_common::Tasks::current(Default::default(), Default::default()),
     );
-    let mut first = client.dial().await.unwrap();
+    let mut first = client.dial(&Default::default()).await.unwrap();
     echo_once(&mut first, 1).await;
     let first_transport = lock(&client.pool).first().cloned().unwrap();
     drop(first);
     release.notify_one();
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let mut second = client.dial().await.unwrap();
+    let mut second = client.dial(&Default::default()).await.unwrap();
     echo_once(&mut second, 2).await;
     let pool = lock(&client.pool);
     assert_eq!(pool.len(), 1);
@@ -548,7 +570,7 @@ async fn pick_evicts_a_transport_whose_h2_streams_lock_is_poisoned() {
         dial_hold_first_then_echo(seen.clone(), release.clone()),
         concord_common::Tasks::current(Default::default(), Default::default()),
     );
-    let mut first = client.dial().await.unwrap();
+    let mut first = client.dial(&Default::default()).await.unwrap();
     let first_transport = lock(&client.pool).first().cloned().unwrap();
     let waker = crate::h2io::tests::panic_waker();
     let mut cx = Context::from_waker(&waker);
@@ -562,7 +584,7 @@ async fn pick_evicts_a_transport_whose_h2_streams_lock_is_poisoned() {
     release.notify_one();
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let mut second = client.dial().await.unwrap();
+    let mut second = client.dial(&Default::default()).await.unwrap();
     echo_once(&mut second, 7).await;
     let pool = lock(&client.pool);
     assert_eq!(pool.len(), 1);
@@ -584,7 +606,7 @@ async fn concurrent_burst_past_peer_limit_opens_enough_connections() {
     for idx in 0..205usize {
         let client = client.clone();
         tasks.push(tokio::spawn(async move {
-            let mut conn = client.dial().await.unwrap();
+            let mut conn = client.dial(&Default::default()).await.unwrap();
             echo_once(&mut conn, (idx % 251) as u8).await;
             conn
         }));
@@ -677,8 +699,8 @@ async fn mid_flight_lower_peer_limit_opens_another_connection() {
         dial,
         concord_common::Tasks::current(Default::default(), Default::default()),
     );
-    let first = client.dial().await.unwrap();
-    let second = client.dial().await.unwrap();
+    let first = client.dial(&Default::default()).await.unwrap();
+    let second = client.dial(&Default::default()).await.unwrap();
     assert_eq!(seen.connections.load(Ordering::SeqCst), 1);
 
     lower.notify_one();
@@ -691,7 +713,7 @@ async fn mid_flight_lower_peer_limit_opens_another_connection() {
     }
     assert_eq!(lock(&client.pool)[0].peer_max_streams(), 2);
 
-    let mut third = tokio::time::timeout(Duration::from_secs(2), client.dial())
+    let mut third = tokio::time::timeout(Duration::from_secs(2), client.dial(&Default::default()))
         .await
         .expect("stream stalled after peer lowered concurrent-stream limit")
         .unwrap();
@@ -718,7 +740,7 @@ async fn cancelled_dial_releases_reserved_stream_count() {
     );
     let pending = {
         let client = client.clone();
-        tokio::spawn(async move { client.dial().await })
+        tokio::spawn(async move { client.dial(&Default::default()).await })
     };
     entered.notified().await;
     assert_eq!(lock(&client.pool)[0].streams(), 1);

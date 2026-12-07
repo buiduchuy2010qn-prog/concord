@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use concord_common::{
-    Address, BoxStream, DialCx, Initiator, Network, Outbound, OutboundInfo, PacketSession, Tasks,
+    Address, BoxStream, DialCx, Network, Outbound, OutboundInfo, PacketSession, Tasks,
 };
 use concord_config::proxy::SmuxOpts;
 use concord_transport::{
@@ -36,7 +36,7 @@ impl Outbound for Muxed {
 
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         let scope = DialScope::from_cx(cx);
-        let stream = self.client.connect_tcp_with(dst, &scope).await?;
+        let stream = self.client.connect_tcp(dst, &scope).await?;
         Ok(Box::new(Kick::new(stream)))
     }
 
@@ -49,7 +49,7 @@ impl Outbound for Muxed {
             return self.inner.associate(cx, hint).await;
         }
         let scope = DialScope::from_cx(cx);
-        let stream = self.client.listen_packet_with(Some(hint), &scope).await?;
+        let stream = self.client.listen_packet(Some(hint), &scope).await?;
         Ok(Arc::new(StreamSession::new(
             stream,
             AddrFrames(SOCKS),
@@ -81,16 +81,8 @@ fn dial_through(inner: Arc<dyn Outbound>) -> MuxDialFn {
     Arc::new(move |target: Address| {
         let inner = inner.clone();
         Box::pin(async move {
-            let scope = current_dial_scope();
-            let barred = scope.as_ref().and_then(|s| s.barred.clone());
-            let env = scope
-                .and_then(|s| s.env)
-                .ok_or_else(|| io::Error::other("smux dial without an environment"))?;
-            let mut cx = DialCx::new(&env, Initiator::Proxy, None);
-            if let Some(node) = barred.as_deref() {
-                cx = cx.barring(node);
-            }
-            inner.connect(&cx, &target).await
+            let scope = current_dial_scope().unwrap_or_default();
+            inner.connect(&scope.cx()?, &target).await
         })
     })
 }
@@ -138,7 +130,7 @@ pub(crate) fn wrap(
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use concord_common::OutboundKind;
+    use concord_common::{Initiator, OutboundKind};
 
     use super::*;
     use crate::reject::Reject;

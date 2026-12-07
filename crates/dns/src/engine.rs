@@ -83,7 +83,7 @@ pub struct Resolver {
     pub(crate) mesh: Option<Arc<dyn MeshClaims>>,
     /// The resolver for the joined network's own lookups, built when there is a network. It
     /// has its own upstream connections and answers, so nothing the network carries serves
-    /// what the network needs to come up.
+    /// what the network needs to come up. The two share the system servers.
     pub(crate) own: Option<Arc<Resolver>>,
 }
 
@@ -199,49 +199,44 @@ impl Resolver {
 
     pub fn clear_cache(&self) {
         self.system.flush();
-        for group in self.groups() {
-            group.clear_cache();
-        }
-        if let Some(own) = &self.own {
-            own.clear_cache();
-        }
+        self.clear_groups();
     }
 
     pub fn reset_connections(&self) {
-        for client in &self.clients {
-            client.reset();
-        }
         self.system.flush();
-        if let Some(own) = &self.own {
-            own.reset_connections();
-        }
+        self.reset_clients();
     }
 
     pub fn reset_connections_and_clear_cache(&self) {
         self.system.flush();
-        for client in &self.clients {
-            client.reset();
-        }
+        self.reset_clients();
+        self.clear_groups();
+    }
+
+    fn clear_groups(&self) {
         for group in self.groups() {
             group.clear_cache();
         }
         if let Some(own) = &self.own {
-            own.reset_connections_and_clear_cache();
+            own.clear_groups();
+        }
+    }
+
+    fn reset_clients(&self) {
+        for client in &self.clients {
+            client.reset();
+        }
+        if let Some(own) = &self.own {
+            own.reset_clients();
         }
     }
 
     pub fn set_system_servers(&self, servers: Vec<SocketAddr>) {
-        if let Some(own) = &self.own {
-            own.set_system_servers(servers.clone());
-        }
         self.system.set(servers);
         self.reset_connections_and_clear_cache();
     }
 
     pub fn set_system_blacklist(&self, ips: Vec<IpAddr>) {
-        if let Some(own) = &self.own {
-            own.set_system_blacklist(ips.clone());
-        }
         self.system.set_blacklist(ips);
     }
 

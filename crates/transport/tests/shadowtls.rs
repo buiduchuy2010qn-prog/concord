@@ -336,7 +336,10 @@ async fn serve_v3(client: DuplexStream, decoy: &Decoy, password: &str) {
 }
 
 async fn roundtrip(stack: &TransportStack, client: DuplexStream) {
-    let mut io = stack.apply(Box::new(client), "decoy.test").await.unwrap();
+    let mut io = stack
+        .apply(Box::new(client), "decoy.test", &Default::default())
+        .await
+        .unwrap();
     io.write_all(b"hello").await.unwrap();
     let mut got = [0u8; 5];
     io.read_exact(&mut got).await.unwrap();
@@ -373,7 +376,7 @@ async fn v1_relays_a_tls12_handshake_then_goes_raw() {
         tokio::spawn(async move { serve_v1(far, &decoy).await })
     };
     let mut io = stack(client)
-        .apply(Box::new(near), "decoy.test")
+        .apply(Box::new(near), "decoy.test", &Default::default())
         .await
         .unwrap();
     io.write_all(b"raw bytes").await.unwrap();
@@ -429,7 +432,9 @@ async fn v3_with_the_wrong_password_never_connects() {
         let decoy = decoy.clone();
         tokio::spawn(async move { serve_v3(far, &decoy, "secret").await })
     };
-    let result = stack(client).apply(Box::new(near), "decoy.test").await;
+    let result = stack(client)
+        .apply(Box::new(near), "decoy.test", &Default::default())
+        .await;
     assert!(result.is_err());
     let _ = server.await;
 }
@@ -463,7 +468,9 @@ async fn v3_rejects_a_decoy_that_is_not_tls13() {
         ShadowTlsClient::new(client_options("secret", 3, &[]), decoy.trust.clone()).unwrap();
     let (near, far) = duplex(1 << 20);
     let server = tokio::spawn(async move { serve_v3(far, &tls12_only, "secret").await });
-    let result = stack(client).apply(Box::new(near), "decoy.test").await;
+    let result = stack(client)
+        .apply(Box::new(near), "decoy.test", &Default::default())
+        .await;
     assert!(result.is_err());
     server.abort();
 }
@@ -538,7 +545,10 @@ async fn tls_layer_and_tls_dial_check_alpn() {
             let _ = stream.read(&mut sink).await;
         }
     });
-    let mut io = stack.apply(Box::new(near), "decoy.test").await.unwrap();
+    let mut io = stack
+        .apply(Box::new(near), "decoy.test", &Default::default())
+        .await
+        .unwrap();
     let mut got = [0u8; 2];
     io.read_exact(&mut got).await.unwrap();
     assert_eq!(&got, b"hi");

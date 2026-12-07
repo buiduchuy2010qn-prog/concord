@@ -300,7 +300,10 @@ mod tests {
             Box::pin(async move { Ok(Box::new(near) as BoxStream) })
         });
         let smux = smux_client(dial);
-        let mut smux_udp = smux.connect_udp(&target).await.unwrap();
+        let mut smux_udp = smux
+            .connect_udp(&target, &Default::default())
+            .await
+            .unwrap();
         smux_udp.write_all(&[0, 1, b'x']).await.unwrap();
 
         let got = seen.wait_for(3).await;
@@ -584,18 +587,21 @@ mod tests {
             }
         }));
         let mut nested_mux = vmess_mux_client
-            .connect_tcp(&Address::new(SING_MUX_HOST, SING_MUX_PORT))
+            .connect_tcp(
+                &Address::new(SING_MUX_HOST, SING_MUX_PORT),
+                &Default::default(),
+            )
             .await
             .unwrap();
         assert_rejected_eof(&mut nested_mux, &nested_wire).await;
         let mut nested_mc = vmess_mux_client
-            .connect_tcp(&Address::new(MUX_COOL, 0))
+            .connect_tcp(&Address::new(MUX_COOL, 0), &Default::default())
             .await
             .unwrap();
         assert_rejected_eof(&mut nested_mc, b"probe").await;
         // Same-session positive barrier + UoT inside VMess sing-mux
         let mut sib = vmess_mux_client
-            .connect_tcp(&Address::new("vmess-sib.example", 443))
+            .connect_tcp(&Address::new("vmess-sib.example", 443), &Default::default())
             .await
             .unwrap();
         sib.write_all(b"ok").await.unwrap();
@@ -603,12 +609,12 @@ mod tests {
         sib.read_exact(&mut got).await.unwrap();
         assert_eq!(&got, b"ok");
         let mut smux_u2 = vmess_mux_client
-            .connect_tcp(&Address::new(UOT_MAGIC, 0))
+            .connect_tcp(&Address::new(UOT_MAGIC, 0), &Default::default())
             .await
             .unwrap();
         verify_uot_echo(&mut smux_u2, true, &udp_target).await;
         let mut smux_ul = vmess_mux_client
-            .connect_tcp(&Address::new(UOT_LEGACY_MAGIC, 0))
+            .connect_tcp(&Address::new(UOT_LEGACY_MAGIC, 0), &Default::default())
             .await
             .unwrap();
         verify_uot_echo(&mut smux_ul, false, &udp_target).await;
@@ -706,22 +712,28 @@ mod tests {
             }
         }));
         let mut tr_nested_mux = trojan_mux_client
-            .connect_tcp(&Address::new(SING_MUX_HOST, SING_MUX_PORT))
+            .connect_tcp(
+                &Address::new(SING_MUX_HOST, SING_MUX_PORT),
+                &Default::default(),
+            )
             .await
             .unwrap();
         assert_rejected_eof(&mut tr_nested_mux, &nested_wire).await;
         let mut tr_nested_u2 = trojan_mux_client
-            .connect_tcp(&Address::new(UOT_MAGIC, 0))
+            .connect_tcp(&Address::new(UOT_MAGIC, 0), &Default::default())
             .await
             .unwrap();
         assert_rejected_eof(&mut tr_nested_u2, &uot_v2_probe(&udp_target, b"no")).await;
         let mut tr_nested_ul = trojan_mux_client
-            .connect_tcp(&Address::new(UOT_LEGACY_MAGIC, 0))
+            .connect_tcp(&Address::new(UOT_LEGACY_MAGIC, 0), &Default::default())
             .await
             .unwrap();
         assert_rejected_eof(&mut tr_nested_ul, &uot_legacy_probe(&udp_target, b"no")).await;
         let mut tr_sib = trojan_mux_client
-            .connect_tcp(&Address::new("trojan-sib.example", 443))
+            .connect_tcp(
+                &Address::new("trojan-sib.example", 443),
+                &Default::default(),
+            )
             .await
             .unwrap();
         tr_sib.write_all(b"tr").await.unwrap();
@@ -929,12 +941,15 @@ mod tests {
                 }
             }));
             let mut nested = ss_client
-                .connect_tcp(&Address::new(SING_MUX_HOST, SING_MUX_PORT))
+                .connect_tcp(
+                    &Address::new(SING_MUX_HOST, SING_MUX_PORT),
+                    &Default::default(),
+                )
                 .await
                 .unwrap();
             assert_rejected_eof(&mut nested, &nested_wire).await;
             let mut ok = ss_client
-                .connect_tcp(&Address::new("ok-ss.example", 443))
+                .connect_tcp(&Address::new("ok-ss.example", 443), &Default::default())
                 .await
                 .unwrap();
             ok.write_all(b"hi").await.unwrap();

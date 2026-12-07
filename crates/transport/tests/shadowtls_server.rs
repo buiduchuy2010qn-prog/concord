@@ -178,7 +178,7 @@ async fn through(version: ShadowTlsVersion, client_version: u8, password: &str) 
         dialed.clone(),
     ));
     let mut io = client(client_version, password, &decoy)
-        .apply(Box::new(near), "decoy.test")
+        .apply(Box::new(near), "decoy.test", &Default::default())
         .await
         .unwrap();
     let big: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
@@ -241,7 +241,7 @@ async fn a_v3_client_with_another_password_reaches_only_the_handshake_server() {
         Dialed::default(),
     ));
     let applied = client(3, "three", &decoy)
-        .apply(Box::new(near), "decoy.test")
+        .apply(Box::new(near), "decoy.test", &Default::default())
         .await;
     assert!(applied.is_err());
     drop(applied);

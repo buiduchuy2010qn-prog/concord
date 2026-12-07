@@ -162,7 +162,7 @@ async fn xhttp_h3_preserves_headers_padding_modes_and_independent_halves() {
                 concord_common::Tasks::current(Default::default(), Default::default()),
             )
             .unwrap();
-            let mut stream = client.dial().await.unwrap();
+            let mut stream = client.dial(&Default::default()).await.unwrap();
             let payload = pattern(120_000);
             stream.write_all(&payload).await.unwrap();
             stream.flush().await.unwrap();
@@ -208,7 +208,7 @@ async fn xhttp_h3_xmux_reuses_connections_and_reset_dials_again() {
         if i == 2 {
             client.close();
         }
-        let mut stream = client.dial().await.unwrap();
+        let mut stream = client.dial(&Default::default()).await.unwrap();
         stream.write_all(b"hello").await.unwrap();
         stream.flush().await.unwrap();
         let mut got = [0; 5];

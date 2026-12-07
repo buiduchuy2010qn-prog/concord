@@ -11,6 +11,7 @@ pub enum MeshNetwork {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum MeshState {
+    /// Coming up. A node state the core does not know is reported as this too.
     Starting,
     /// The user has to open `loginUrl`.
     NeedsLogin,
@@ -53,12 +54,15 @@ dto! {
         pub exit_option: bool,
         /// Unix milliseconds; zero when unknown.
         pub last_seen: i64,
-        /// Unix milliseconds; zero when the key does not expire.
+        /// Unix milliseconds; zero when the key does not expire or no expiry is given.
         pub key_expiry: i64,
-        /// The subnets the peer routes for this device.
+        /// The peer's subnet routes while the node accepts routes, without default routes and
+        /// the peer's own addresses. A route that overlaps the device's own network is listed
+        /// but not taken.
         pub routes: Vec<String>,
-        /// Bytes since the network started, as of this reading: they change without a
-        /// `mesh.watch` delivery.
+        /// The node's byte counts for this peer as of the last sample; a status read asks for
+        /// the next one. Zero before a sample arrives and after one fails. They change without
+        /// a `mesh.watch` delivery.
         pub rx: u64,
         pub tx: u64,
     }
@@ -79,6 +83,8 @@ dto! {
         pub peers: Vec<MeshPeer>,
     }
 
+    /// Acts on the node running when the call is served. Success means that node took the
+    /// choice, even if another replaced it before the reply; the replacement is not changed.
     pub struct MeshExitNodeParams {
         pub network: MeshNetwork,
         /// A peer's address or name, `auto:any`, or empty for none.
@@ -96,8 +102,8 @@ dto! {
     pub struct MeshPingResult {
         pub latency_us: u64,
         pub path: MeshPath,
-        /// The peer's address for `direct`, the relay's region for `relay`, the relaying peer
-        /// for `peer`.
+        /// The peer's endpoint for `direct`, the relay's region for `relay`, the peer relay's
+        /// endpoint (`ip:port:vni:<id>`) for `peer`.
         pub via: String,
     }
 }

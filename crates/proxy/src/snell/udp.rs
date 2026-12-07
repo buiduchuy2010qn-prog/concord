@@ -659,7 +659,7 @@ mod tests {
             .await;
 
             let tasks = crate::testing::test_tasks();
-            let stream = gun.dial().await.unwrap();
+            let stream = gun.dial(&Default::default()).await.unwrap();
             let session = SnellPackets::new(
                 stream,
                 Scheme::V4,

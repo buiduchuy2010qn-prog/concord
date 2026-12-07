@@ -166,7 +166,10 @@ async fn websocket_echoes_large_payloads_through_a_strict_server() {
         headers: vec![("Host".into(), "front.example.net".into())],
         ..WsOptions::default()
     });
-    let conn = stack.apply(Box::new(client), "198.51.100.9").await.unwrap();
+    let conn = stack
+        .apply(Box::new(client), "198.51.100.9", &Default::default())
+        .await
+        .unwrap();
     let payload = pattern(200_000);
     let (mut rd, mut wr) = tokio::io::split(conn);
     let send = payload.clone();
@@ -203,7 +206,10 @@ async fn websocket_early_data_is_what_the_server_prepends() {
         early_data_header_name: "Sec-WebSocket-Protocol".into(),
         ..WsOptions::default()
     });
-    let mut conn = stack.apply(Box::new(client), "example.com").await.unwrap();
+    let mut conn = stack
+        .apply(Box::new(client), "example.com", &Default::default())
+        .await
+        .unwrap();
     let request = pattern(1500);
     conn.write_all(&request).await.unwrap();
     conn.flush().await.unwrap();
@@ -227,7 +233,10 @@ async fn websocket_early_data_overflow_follows_as_frames() {
         path: "/ray?ed=100".into(),
         ..WsOptions::default()
     });
-    let mut conn = stack.apply(Box::new(client), "example.com").await.unwrap();
+    let mut conn = stack
+        .apply(Box::new(client), "example.com", &Default::default())
+        .await
+        .unwrap();
     let data = pattern(400);
     conn.write_all(&data).await.unwrap();
     conn.flush().await.unwrap();
@@ -256,7 +265,12 @@ async fn websocket_rejects_a_server_that_does_not_upgrade() {
             .unwrap();
     });
     let stack = ws_stack(WsOptions::default());
-    assert!(stack.apply(Box::new(client), "h").await.is_err());
+    assert!(
+        stack
+            .apply(Box::new(client), "h", &Default::default())
+            .await
+            .is_err()
+    );
 }
 
 mod h2_servers {
@@ -416,8 +430,14 @@ async fn grpc_follows_the_gun_server_contract_and_shares_a_connection() {
         concord_common::Tasks::current(Default::default(), Default::default()),
     );
     assert!(stack.owns_dial());
-    let mut first = stack.apply_owned("node.example.com").await.unwrap();
-    let mut second = stack.apply_owned("node.example.com").await.unwrap();
+    let mut first = stack
+        .apply_owned("node.example.com", &Default::default())
+        .await
+        .unwrap();
+    let mut second = stack
+        .apply_owned("node.example.com", &Default::default())
+        .await
+        .unwrap();
     let big = pattern(70_000);
     first.write_all(&big).await.unwrap();
     first.flush().await.unwrap();
@@ -470,7 +490,7 @@ async fn grpc_survives_a_malformed_server_message() {
         dial,
         concord_common::Tasks::current(Default::default(), Default::default()),
     );
-    let mut conn = client.dial().await.unwrap();
+    let mut conn = client.dial(&Default::default()).await.unwrap();
     let mut buf = [0u8; 8];
     assert!(conn.read(&mut buf).await.is_err());
 }
@@ -537,7 +557,7 @@ async fn grpc_round_trips_large_single_messages_above_32kib_and_1mib() {
         dial,
         concord_common::Tasks::current(Default::default(), Default::default()),
     );
-    let mut conn = client.dial().await.unwrap();
+    let mut conn = client.dial(&Default::default()).await.unwrap();
     let medium = pattern(64 * 1024);
     let large = pattern(1 << 20);
     conn.write_all(&medium).await.unwrap();
@@ -743,7 +763,10 @@ async fn xhttp_roundtrip(mode: &str) -> Arc<XhttpServer> {
         vec![Layer::Xhttp(client)],
         concord_common::Tasks::current(Default::default(), Default::default()),
     );
-    let conn = stack.apply_owned("cdn.example.com").await.unwrap();
+    let conn = stack
+        .apply_owned("cdn.example.com", &Default::default())
+        .await
+        .unwrap();
     let payload = pattern(120_000);
     let (mut rd, mut wr) = tokio::io::split(conn);
     let send = payload.clone();
@@ -783,7 +806,7 @@ async fn xhttp_packet_up_shutdown_flushes_without_waiting_for_interval() {
         concord_common::Tasks::current(Default::default(), Default::default()),
     )
     .unwrap();
-    let mut conn = client.dial().await.unwrap();
+    let mut conn = client.dial(&Default::default()).await.unwrap();
     conn.write_all(b"flush-now").await.unwrap();
     tokio::time::timeout(std::time::Duration::from_millis(500), conn.shutdown())
         .await
@@ -824,7 +847,7 @@ async fn xhttp_stream_one_uses_a_single_request() {
         concord_common::Tasks::current(Default::default(), Default::default()),
     )
     .unwrap();
-    let mut conn = client.dial().await.unwrap();
+    let mut conn = client.dial(&Default::default()).await.unwrap();
     conn.write_all(b"hello stream-one").await.unwrap();
     let mut got = [0u8; 16];
     conn.read_exact(&mut got).await.unwrap();
@@ -877,7 +900,7 @@ async fn xhttp_server_errors_reach_the_reader() {
         concord_common::Tasks::current(Default::default(), Default::default()),
     )
     .unwrap();
-    let mut conn = client.dial().await.unwrap();
+    let mut conn = client.dial(&Default::default()).await.unwrap();
     let mut buf = [0u8; 1];
     let err = conn.read(&mut buf).await.unwrap_err();
     assert!(err.to_string().contains("404"), "{err}");

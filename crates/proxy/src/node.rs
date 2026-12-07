@@ -217,10 +217,7 @@ impl Link {
                     concord_common::CoreError::DialerLoop(self.egress.name().to_string()).into(),
                 );
             }
-            return self
-                .stack
-                .apply_owned_with(&self.transport_host, &scope)
-                .await;
+            return self.stack.apply_owned(&self.transport_host, &scope).await;
         }
         let dial = || self.egress.dial(cx, &self.server);
         let secured: BoxStream = match &self.tls {
@@ -231,8 +228,8 @@ impl Link {
             }
             None => dial().await?,
         };
-        scope
-            .scoped(self.stack.apply(secured, &self.transport_host))
+        self.stack
+            .apply(secured, &self.transport_host, &scope)
             .await
     }
 

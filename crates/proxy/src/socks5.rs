@@ -382,7 +382,7 @@ mod tests {
             })
             .await;
 
-            let mut stream = gun.dial().await.unwrap();
+            let mut stream = gun.dial(&Default::default()).await.unwrap();
             let bound = client_handshake(
                 &mut stream,
                 CMD_CONNECT,

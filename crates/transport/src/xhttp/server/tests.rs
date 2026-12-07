@@ -399,7 +399,7 @@ async fn client_and_server_round_trip_all_modes_over_h2_and_h1() {
         };
 
         let client = XhttpClient::new(c_opts, dial, None, tasks.clone()).unwrap();
-        let mut client_stream = client.dial().await.unwrap();
+        let mut client_stream = client.dial(&Default::default()).await.unwrap();
         let payload = vec![0x5a; 32 * 1024];
         let payload_copy = payload.clone();
         let echo = tokio::spawn(async move {
