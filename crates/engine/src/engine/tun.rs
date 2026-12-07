@@ -7,6 +7,7 @@ use concord_common::sync::lock;
 use concord_tun::{
     Congestion, DeviceSource, Finished, SelfExclusion, StartError, Starting, TunOptions, TunRunner,
 };
+use tokio::task::JoinError;
 
 use super::Engine;
 use crate::apply::Applied;
@@ -110,6 +111,7 @@ impl Engine {
     /// `handleStartTun`: runs TUN on a descriptor the host opened. Takes the
     /// descriptor: it is closed on every failing path. `state` is held throughout, so a
     /// shutdown or stop comes wholly before or wholly after the device and its listeners.
+    /// Once admitted, the caller only waits for the outcome.
     /// A request from a lifetime that has ended, or before init, is refused.
     #[cfg(unix)]
     pub async fn start_inherited_tun(
@@ -121,27 +123,49 @@ impl Engine {
         let ticket = self.life_ticket().map_err(refused)?;
         self.shared.sockets.protect_held().await;
         let state = self.admitted(ticket).await.map_err(refused)?;
-        {
-            let mut slot = self.tun.lock().await;
-            slot.close().await;
-            let (options, congestion) = vpn_options(&tun)?;
-            let starting = self.begin_tun(&options, DeviceSource::Adopt(fd), congestion, None);
-            slot.admit(starting).await?;
-        }
-        if self.running.load(Ordering::SeqCst) {
-            self.reset_resolver_connections();
-            self.route.reset(self.is_running());
-        } else {
-            self.start_admitted(&state).await;
-        }
-        Ok(())
+        let engine = Arc::clone(self);
+        let started = self.own.spawn_to_end_join(async move {
+            {
+                let mut slot = engine.tun.lock().await;
+                slot.close().await;
+                let (options, congestion) = vpn_options(&tun)?;
+                let starting =
+                    engine.begin_tun(&options, DeviceSource::Adopt(fd), congestion, None);
+                slot.admit(starting).await?;
+            }
+            if engine.running.load(Ordering::SeqCst) {
+                engine.reset_resolver_connections();
+                engine.route.reset(engine.is_running());
+            } else {
+                engine.start_admitted(&state).await;
+            }
+            Ok::<_, TunStartError>(())
+        });
+        started
+            .await
+            .map_err(rethrow_panic)
+            .unwrap_or_else(|_| Err(refused(Failure::core("engine task aborted"))))
     }
 
     pub async fn stop_vpn_tun(self: &Arc<Self>) {
-        let _state = self.state.lock().await;
-        self.tun.lock().await.close().await;
-        if self.running.load(Ordering::SeqCst) {
-            self.stop_admitted().await;
+        let state = self.state.clone().lock_owned().await;
+        let engine = Arc::clone(self);
+        let stopped = self.own.spawn_to_end_join(async move {
+            engine.tun.lock().await.close().await;
+            if engine.running.load(Ordering::SeqCst) {
+                engine.stop_admitted().await;
+            }
+            drop(state);
+        });
+        if let Err(cancelled) = stopped.await.map_err(rethrow_panic) {
+            tracing::warn!("stop vpn tun: {cancelled}");
         }
+    }
+}
+
+fn rethrow_panic(err: JoinError) -> JoinError {
+    match err.try_into_panic() {
+        Ok(payload) => std::panic::resume_unwind(payload),
+        Err(cancelled) => cancelled,
     }
 }

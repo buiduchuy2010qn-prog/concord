@@ -17,8 +17,7 @@ use concord_dns::{
     domain_matchers, ip_matchers,
 };
 use concord_group::{
-    EnvFactory, GroupDeps, GroupError, Outbounds, ProxyFactory, RouteMoved, SelectionStore,
-    TestDefaults,
+    EnvFactory, GroupDeps, GroupError, Outbounds, ProxyFactory, SelectionStore, TestDefaults,
 };
 use concord_inbound::ListenSpec;
 use concord_net::{LoopbackGuard, Sockets};
@@ -58,14 +57,6 @@ impl TestDefaults for Options {
 
     fn unified_delay(&self) -> bool {
         self.unified_delay.load(Ordering::Relaxed)
-    }
-}
-
-struct Moved(Arc<RouteCounters>);
-
-impl RouteMoved for Moved {
-    fn moved(&self) {
-        self.0.moved();
     }
 }
 
@@ -173,46 +164,12 @@ impl RuleEnv for DnsRules {
     }
 }
 
-struct SniffDomain(Arc<dyn DomainMatch>);
-
-impl concord_tunnel::sniff::DomainMatch for SniffDomain {
-    fn matches(&self, domain: &str) -> bool {
-        self.0.matches(domain)
-    }
-}
-
-struct SniffIp(Arc<dyn concord_dns::IpMatch>);
-
-impl concord_tunnel::sniff::IpMatch for SniffIp {
-    fn matches(&self, ip: IpAddr) -> bool {
-        self.0.matches(ip)
-    }
-}
-
 fn sniffer_of(config: &SnifferConfig, rules: &dyn RuleEnv) -> Result<Dispatcher, ApplyError> {
     let domains = |entries: &[String], what: &str| {
-        domain_matchers(entries, what, rules)
-            .map(|matchers| {
-                matchers
-                    .into_iter()
-                    .map(|matcher| {
-                        Arc::new(SniffDomain(matcher))
-                            as Arc<dyn concord_tunnel::sniff::DomainMatch>
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .map_err(ApplyError::Dns)
+        domain_matchers(entries, what, rules).map_err(ApplyError::Dns)
     };
     let ips = |items: &concord_config::sniffer::SniffIps, what: &'static str| {
         ip_matchers(items.cidrs.clone(), &items.geoip, &items.rule_sets, rules)
-            .map(|matchers| {
-                matchers
-                    .into_iter()
-                    .map(|matcher| {
-                        Arc::new(SniffIp(matcher)) as Arc<dyn concord_tunnel::sniff::IpMatch>
-                    })
-                    .collect::<Vec<_>>()
-            })
             .map_err(|source| ApplyError::SnifferIps { what, source })
     };
     Ok(Dispatcher::new(DispatcherConfig {
@@ -735,7 +692,7 @@ async fn build_outbounds(
         env: env_factory,
         fetcher: shared.fetcher.clone(),
         events: shared.events.clone(),
-        route: Arc::new(Moved(shared.route.clone())),
+        route: shared.route.clone(),
         options: shared.options.clone(),
         default_url,
         home: home.clone(),

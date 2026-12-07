@@ -95,12 +95,6 @@ impl Runtime {
         }
     }
 
-    /// Whether anything was made for the lookups a joined network makes for itself: their
-    /// resolver, or the dialer of its upstreams.
-    pub fn keeps_own_lookups(&self) -> bool {
-        self.own_dns.is_some() || self.upstreams.made_own()
-    }
-
     pub(crate) fn live(&self) -> LiveOptions {
         **self.live.load()
     }

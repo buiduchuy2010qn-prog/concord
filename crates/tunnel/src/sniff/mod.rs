@@ -1,7 +1,5 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
-use std::net::IpAddr;
-
 mod bitmap;
 mod dispatcher;
 mod error;
@@ -18,14 +16,7 @@ pub(crate) mod testdata;
 #[cfg(test)]
 mod testkit;
 
+pub use concord_dns::{DomainMatch, IpMatch};
 pub(crate) use dispatcher::QuicPlan;
 pub use dispatcher::{Dispatcher, DispatcherConfig, SniffTarget, SnifferEntry, SnifferKind};
 pub(crate) use quic::{QUIC_WAIT, QuicSniffer, SniffOutcome};
-
-pub trait DomainMatch: Send + Sync {
-    fn matches(&self, domain: &str) -> bool;
-}
-
-pub trait IpMatch: Send + Sync {
-    fn matches(&self, ip: IpAddr) -> bool;
-}

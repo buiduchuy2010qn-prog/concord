@@ -1,4 +1,6 @@
+use std::io::{ErrorKind, Read};
 use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,11 +8,13 @@ use std::time::Duration;
 use concord_tun::route::Op;
 use concord_tun::route::fake::{Gate, Recorder};
 use concord_tun::testing::start_fake;
-use concord_tun::{Prefix, Starting, TunOptions};
+use concord_tun::{Finished, Prefix, Starting, TunOptions};
 use futures_util::FutureExt;
+use tempfile::TempDir;
 
-use super::tests::bare_engine;
+use super::tests::{bare_engine, quiet_config, setup_request};
 use super::tun::TunSlot;
+use crate::apply::Applied;
 use crate::tun::{InheritedTun, TunStartError};
 
 fn gated(op: Op, at: usize) -> (Starting, Arc<Gate>) {
@@ -74,13 +78,7 @@ async fn a_cancelled_close_is_waited_by_the_next_close() {
 /// never gets there.
 async fn admitted(engine: &Arc<super::Engine>) -> bool {
     let fd: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
-    let tun = InheritedTun {
-        mtu: None,
-        address: vec!["172.19.0.1/30".into()],
-        dns: Vec::new(),
-        congestion_controller: None,
-    };
-    let result = engine.start_inherited_tun(fd, tun).await;
+    let result = engine.start_inherited_tun(fd, inherited()).await;
     engine.stop_vpn_tun().await;
     !matches!(result, Err(TunStartError::Unavailable(_)))
 }
@@ -90,13 +88,7 @@ async fn an_inherited_start_waits_for_state_before_it_touches_the_slot() {
     let engine = bare_engine();
     let state = engine.state.lock().await;
     let fd: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
-    let tun = InheritedTun {
-        mtu: None,
-        address: vec!["172.19.0.1/30".into()],
-        dns: Vec::new(),
-        congestion_controller: None,
-    };
-    let mut start = pin!(engine.start_inherited_tun(fd, tun));
+    let mut start = pin!(engine.start_inherited_tun(fd, inherited()));
     assert!(stuck(&mut start).await);
     assert!(engine.tun.try_lock().is_ok());
     drop(state);
@@ -126,4 +118,140 @@ async fn an_inherited_start_is_admitted_only_between_init_and_shutdown() {
         .await
         .unwrap();
     assert!(admitted(&engine).await);
+}
+
+fn inherited() -> InheritedTun {
+    InheritedTun {
+        mtu: None,
+        address: vec!["172.19.0.1/30".into()],
+        dns: Vec::new(),
+        congestion_controller: None,
+    }
+}
+
+/// An Android engine, set up but not started, whose profile listens on a free mixed port and
+/// whose slot holds a device that stops at its first route delete, so the next close waits there
+/// until `release`. Desktop would close an adopted device on start for its own `tun` section.
+async fn set_up_with_held_close() -> (Arc<super::Engine>, u16, TempDir, Finished, Arc<Gate>) {
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let (engine, home) =
+        android_initialized(&format!("mixed-port: {port}\nrules:\n  - MATCH,DIRECT\n")).await;
+    engine.setup(setup_request()).await.unwrap();
+    let (starting, gate) = gated(Op::Delete, 1);
+    let finished = starting.finished();
+    engine.tun.lock().await.admit(starting).await.unwrap();
+    (engine, port, home, finished, gate)
+}
+
+async fn android_initialized(profile: &str) -> (Arc<super::Engine>, TempDir) {
+    let engine = super::Engine::new(super::EngineConfig {
+        android: true,
+        ..quiet_config()
+    });
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("config.yaml"), profile).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
+    (engine, home)
+}
+
+async fn settled(engine: &super::Engine) -> tokio::sync::MutexGuard<'_, Option<Applied>> {
+    tokio::time::timeout(Duration::from_secs(30), engine.state.lock())
+        .await
+        .expect("the handed-over work never released the config")
+}
+
+/// The peer end of an adopted descriptor reads end of file once the device has closed it.
+fn still_held(mut ours: &UnixStream) -> bool {
+    match ours.read(&mut [0; 1]) {
+        Ok(read) => read > 0,
+        Err(err) => err.kind() == ErrorKind::WouldBlock,
+    }
+}
+
+#[expect(clippy::disallowed_methods, reason = "a client outside the core")]
+async fn accepts(port: u16) -> bool {
+    tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .is_ok()
+}
+
+#[tokio::test]
+async fn an_inherited_start_whose_caller_leaves_still_starts_the_engine() {
+    let (engine, port, _home, old, gate) = set_up_with_held_close().await;
+    assert!(!accepts(port).await);
+    // A socket is a descriptor the adoption takes, unlike `/dev/null`.
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    ours.set_nonblocking(true).unwrap();
+    tokio::select! {
+        biased;
+        () = gate.reached.notified() => {}
+        _ = engine.start_inherited_tun(theirs.into(), inherited()) => {
+            panic!("the start finished past the gate")
+        }
+    }
+    gate.release.notify_one();
+    let state = settled(&engine).await;
+    assert!(still_held(&ours), "the new device let go of its descriptor");
+    assert!(accepts(port).await, "the listeners did not start");
+    assert!(old.wait().now_or_never().is_some());
+    assert!(engine.is_running());
+    drop(state);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_vpn_stop_whose_caller_leaves_still_stops_the_engine() {
+    let (engine, port, _home, old, gate) = set_up_with_held_close().await;
+    let ticket = engine.life_ticket().unwrap();
+    engine.start_listeners_with(ticket).await.unwrap();
+    assert!(accepts(port).await);
+    tokio::select! {
+        biased;
+        () = gate.reached.notified() => {}
+        () = engine.stop_vpn_tun() => panic!("the stop finished past the gate"),
+    }
+    gate.release.notify_one();
+    let state = settled(&engine).await;
+    assert!(!accepts(port).await, "the listeners outlived the stop");
+    assert!(
+        old.wait().now_or_never().is_some(),
+        "the device outlived the stop"
+    );
+    assert!(!engine.is_running());
+    drop(state);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_panic_in_a_handed_over_inherited_start_reaches_its_caller() {
+    let (engine, _home) = android_initialized("").await;
+    engine.observe_lifecycle(|| panic!("the observer panicked"));
+    let (_ours, theirs) = UnixStream::pair().unwrap();
+    let caller = tokio::spawn({
+        let engine = Arc::clone(&engine);
+        async move { engine.start_inherited_tun(theirs.into(), inherited()).await }
+    });
+    assert!(caller.await.is_err_and(|err| err.is_panic()));
+    engine.observe_lifecycle(|| {});
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_panic_in_a_handed_over_vpn_stop_reaches_its_caller() {
+    let (engine, _home) = android_initialized("").await;
+    let ticket = engine.life_ticket().unwrap();
+    engine.start_listeners_with(ticket).await.unwrap();
+    engine.observe_lifecycle(|| panic!("the observer panicked"));
+    let caller = tokio::spawn({
+        let engine = Arc::clone(&engine);
+        async move { engine.stop_vpn_tun().await }
+    });
+    assert!(caller.await.is_err_and(|err| err.is_panic()));
+    engine.observe_lifecycle(|| {});
+    engine.shutdown().await;
 }

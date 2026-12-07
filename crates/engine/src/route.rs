@@ -62,6 +62,12 @@ impl RouteCounters {
     }
 }
 
+impl concord_group::RouteMoved for RouteCounters {
+    fn moved(&self) {
+        RouteCounters::moved(self);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex as StdMutex;

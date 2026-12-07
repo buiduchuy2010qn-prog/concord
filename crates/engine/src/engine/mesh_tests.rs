@@ -301,21 +301,6 @@ async fn a_resolvers_upstream_is_dialed_in_the_config_the_resolver_belongs_to() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn nothing_is_made_for_a_networks_own_lookups_unless_a_network_is_joined() {
-    let config = "dns: {enable: true, nameserver: ['127.0.0.1:53']}\n\
-                  proxies:\n  - {name: TAILSCALE, type: socks5, server: 127.0.0.1, port: 9}\n\
-                  rules:\n  - MATCH,DIRECT\n";
-    let (plain, _, _plain_home) = running(config).await;
-    assert!(!plain.runtime().unwrap().keeps_own_lookups());
-    plain.shutdown().await;
-
-    let tailnet = Arc::new(Tailnet::default());
-    let (joined, _, _joined_home) = joined(&tailnet, config).await;
-    assert!(joined.runtime().unwrap().keeps_own_lookups());
-    joined.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_mesh_follows_engine_lifecycle_and_wires_tailscale_builtin() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = |extra: &str| {
@@ -340,7 +325,6 @@ async fn production_mesh_follows_engine_lifecycle_and_wires_tailscale_builtin() 
         "mesh must wait for start_listeners"
     );
     let runtime = engine.runtime().unwrap();
-    assert!(runtime.keeps_own_lookups());
     assert!(runtime.outbounds.node("TAILSCALE").is_some());
     let all = runtime.outbounds.group("all").unwrap();
     let names: Vec<String> = all

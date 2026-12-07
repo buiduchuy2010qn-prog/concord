@@ -73,10 +73,6 @@ impl DnsUpstreams {
         Arc::downgrade(&dialer)
     }
 
-    pub(crate) fn made_own(&self) -> bool {
-        self.own.get().is_some()
-    }
-
     pub(crate) fn seat(&self, runtime: &Weak<Runtime>) {
         *lock(&self.seat.runtime) = Some(runtime.clone());
     }
