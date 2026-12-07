@@ -46,7 +46,9 @@ dto! {
 
     /// The first `usage.take` starts the recording. A batch is given again until
     /// `usage.ack` names its id; id 0 is the empty batch. A batch holds what fits the
-    /// reply to the request that first took it, so a host takes and acks until id 0.
+    /// reply to the request that first took it. Each new batch also counts what open
+    /// connections moved since the last one, so while traffic flows no take comes back
+    /// as id 0: a host takes and acks one batch per collection, not until id 0.
     /// `payload_too_large` means a reply to that request id has no room: nothing was
     /// lost, take again with a shorter id. `usage.stop` ends the recording.
     ///
