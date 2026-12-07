@@ -213,10 +213,10 @@ impl Prober {
         let timeout = timeout_from_millis(timeout_ms, DEFAULT_PROBE_TIMEOUT);
         let sweep = Ctx::new(timeout.checked_mul(SWEEP_BUDGET_FACTOR).unwrap_or(timeout));
 
-        let claimed = self.claim_services(&sweep, &wanted);
+        let (contexts, _claimed) = self.claim_services(&sweep, &wanted);
         let checks = wanted
             .iter()
-            .zip(&claimed)
+            .zip(&contexts)
             .map(|(checker, ctx)| async move {
                 let _slot = acquire(&self.services.slots, ctx).await;
                 self.run_service_check(ctx, checker, proxy, timeout).await
@@ -228,7 +228,7 @@ impl Prober {
     /// moment its service is asked again. The host asks for a service again only
     /// once the older answer can no longer be used, so a newer check cancels the
     /// older one and frees its probe slots.
-    fn claim_services<'a>(&'a self, sweep: &Ctx, wanted: &[&Checker]) -> ClaimedContexts<'a> {
+    fn claim_services<'a>(&'a self, sweep: &Ctx, wanted: &[&Checker]) -> (Vec<Ctx>, Claimed<'a>) {
         let mut claimed = Claimed {
             prober: self,
             claims: Vec::new(),
@@ -253,10 +253,7 @@ impl Prober {
             });
             contexts.push(ctx);
         }
-        ClaimedContexts {
-            contexts,
-            _claimed: claimed,
-        }
+        (contexts, claimed)
     }
 
     async fn run_service_check(
@@ -286,20 +283,6 @@ impl Prober {
         item.route_version = stamp.version;
         item.hits = hits.list();
         item
-    }
-}
-
-pub struct ClaimedContexts<'a> {
-    contexts: Vec<Ctx>,
-    _claimed: Claimed<'a>,
-}
-
-impl<'a> IntoIterator for &'a ClaimedContexts<'_> {
-    type Item = &'a Ctx;
-    type IntoIter = std::slice::Iter<'a, Ctx>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.contexts.iter()
     }
 }
 
@@ -390,8 +373,8 @@ mod poisoned {
         let prober = FakeEnv::new(&[]).prober();
         let checkers = default_checkers();
         let wanted: Vec<&Checker> = checkers.iter().take(1).collect();
-        let claimed = prober.claim_services(&Ctx::new(Duration::from_secs(5)), &wanted);
-        let ctx = claimed.contexts.first().unwrap().clone();
+        let (contexts, claimed) = prober.claim_services(&Ctx::new(Duration::from_secs(5)), &wanted);
+        let ctx = contexts.first().unwrap().clone();
         assert_eq!(lock(&prober.claims.services).len(), 1);
         concord_test_support::poison(&prober.claims.services);
         drop(claimed);

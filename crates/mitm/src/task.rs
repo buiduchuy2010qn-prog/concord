@@ -117,7 +117,7 @@ impl MitmEngine {
             .map(|(index, _)| index)
             .collect();
         if !crons.is_empty() {
-            let (core, engine) = (self.core.clone(), self.tasks_handle());
+            let (core, engine) = (self.core.clone(), self.tasks.clone());
             self.core.tasks.spawn(schedule(core, engine, crons, stop));
         }
     }
@@ -138,10 +138,13 @@ impl MitmEngine {
             return;
         }
         for &index in self.core.config.rules.event_scripts(event) {
-            let invocation = event_invocation(&self.core, event);
-            let (core, tasks) = (self.core.clone(), self.tasks_handle());
+            let (core, tasks) = (self.core.clone(), self.tasks.clone());
+            let event = event.to_string();
             self.core.tasks.spawn(async move {
-                let _ = run_task(&core, &tasks, index, invocation).await;
+                let _ = run_task(&core, &tasks, index, |invocation| {
+                    invocation.event = Some(ScriptEvent { name: event });
+                })
+                .await;
             });
         }
     }
@@ -163,26 +166,22 @@ impl MitmEngine {
         let script = &self.core.config.rules.scripts[index];
         let lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let sink = lines.clone();
-        let mut invocation = ScriptInvocation::base(Arc::new(TaskDial {
-            core: self.core.clone(),
-        }));
-        invocation.trigger = "button".to_string();
-        invocation.console = Some(Arc::new(move |line| {
-            let mut lines = lock(&sink);
-            if lines.len() < MAX_OUTPUT_LINES {
-                lines.push(line.to_string());
-            }
-        }));
-        match script.kind {
-            ScriptKind::Cron => invocation.cronexp.clone_from(&script.cronexp),
-            ScriptKind::Event => {
+        let kind = script.kind;
+        let outcome = run_task(&self.core, &self.tasks, index, |invocation| {
+            invocation.trigger = "button".to_string();
+            invocation.console = Some(Arc::new(move |line| {
+                let mut lines = lock(&sink);
+                if lines.len() < MAX_OUTPUT_LINES {
+                    lines.push(line.to_string());
+                }
+            }));
+            if kind == ScriptKind::Event {
                 invocation.event = Some(ScriptEvent {
                     name: "manually".to_string(),
-                })
+                });
             }
-            _ => {}
-        }
-        let outcome = run_task(&self.core, &self.tasks_handle(), index, invocation).await;
+        })
+        .await;
         let mut output = ScriptOutput {
             logs: lock(&lines).clone(),
             ..ScriptOutput::default()
@@ -192,10 +191,6 @@ impl MitmEngine {
             Ok(result) => output.result = String::from_utf8_lossy(&result.value).into_owned(),
         }
         Ok(output)
-    }
-
-    fn tasks_handle(&self) -> Arc<Tasks> {
-        self.tasks.clone()
     }
 
     pub fn notify_started(&self) {
@@ -213,14 +208,6 @@ pub enum ScriptRunError {
     NotFound(String),
     #[error("more than one cron, event or generic script is named {0:?}")]
     Ambiguous(String),
-}
-
-fn event_invocation(core: &Arc<Core>, event: &str) -> ScriptInvocation {
-    let mut invocation = ScriptInvocation::base(Arc::new(TaskDial { core: core.clone() }));
-    invocation.event = Some(ScriptEvent {
-        name: event.to_string(),
-    });
-    invocation
 }
 
 /// Runs a script whose time has come once, even when the device slept through
@@ -245,18 +232,8 @@ async fn schedule(core: Arc<Core>, tasks: Arc<Tasks>, crons: Vec<usize>, stop: C
             let Some(at) = *due else { continue };
             if now >= at {
                 let (core, tasks, index) = (core.clone(), tasks.clone(), *index);
-                let cronexp = core
-                    .config
-                    .rules
-                    .scripts
-                    .get(index)
-                    .map(|s| s.cronexp.clone())
-                    .unwrap_or_default();
                 core.tasks.clone().spawn(async move {
-                    let mut invocation =
-                        ScriptInvocation::base(Arc::new(TaskDial { core: core.clone() }));
-                    invocation.cronexp = cronexp;
-                    let _ = run_task(&core, &tasks, index, invocation).await;
+                    let _ = run_task(&core, &tasks, index, |_| {}).await;
                 });
                 *due = cron.next(now, clock.as_ref());
             }
@@ -275,7 +252,7 @@ async fn run_task(
     core: &Arc<Core>,
     tasks: &Arc<Tasks>,
     index: usize,
-    invocation: ScriptInvocation,
+    fill: impl FnOnce(&mut ScriptInvocation),
 ) -> Result<ScriptResult, ScriptError> {
     let Some(script) = core.config.rules.scripts.get(index) else {
         return Err(ScriptError("the script is gone".to_string()));
@@ -292,8 +269,12 @@ async fn run_task(
         index,
     };
     tracing::info!("[MITM] running script {}", script.name);
-    let dial = Arc::new(TaskDial { core: core.clone() });
-    let result = core.invoke(script, invocation, dial).await;
+    let mut invocation = ScriptInvocation::base(Arc::new(TaskDial { core: core.clone() }));
+    if script.kind == ScriptKind::Cron {
+        invocation.cronexp.clone_from(&script.cronexp);
+    }
+    fill(&mut invocation);
+    let result = core.invoke(script, invocation).await;
     if let Err(err) = &result {
         tracing::warn!("[MITM] script {}: {err}", script.name);
     }

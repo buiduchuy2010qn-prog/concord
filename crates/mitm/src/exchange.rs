@@ -327,14 +327,19 @@ pub(crate) enum Unsent {
     Failed(String),
 }
 
-fn reject_response(action: UrlAction) -> (StatusCode, Option<&'static str>, Vec<u8>) {
-    match action {
+fn reject_response(action: UrlAction) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let (status, content_type, data) = match action {
         UrlAction::Reject => (StatusCode::NOT_FOUND, None, Vec::new()),
         UrlAction::RejectImg => (StatusCode::OK, Some("image/gif"), tiny_gif()),
         UrlAction::RejectDict => (StatusCode::OK, Some("application/json"), b"{}".to_vec()),
         UrlAction::RejectArray => (StatusCode::OK, Some("application/json"), b"[]".to_vec()),
         _ => (StatusCode::OK, None, Vec::new()),
+    };
+    let mut headers = HeaderMap::new();
+    if let Some(content_type) = content_type {
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
     }
+    (status, headers, data)
 }
 
 impl Session {
@@ -371,15 +376,7 @@ impl Session {
             payload: payload.into(),
             index: None,
         };
-        target.cap.routed(&chain, Some(&rule));
-        if let Some(id) = self
-            .core
-            .shared
-            .dialer
-            .record_closed(&flow, &chain, Some(&rule))
-        {
-            target.cap.attach(Some(&id));
-        }
+        self.record_route(&target.cap, &flow, &chain, Some(&rule));
     }
 
     /// Routes a request the session's route may not hold for; `None` leaves it to the
@@ -417,12 +414,7 @@ impl Session {
             Ok(route) => route,
             Err(failure) => {
                 if !failure.chain.is_empty() {
-                    target.cap.routed(&failure.chain, failure.rule.as_ref());
-                    if let Some(id) =
-                        dialer.record_closed(&flow, &failure.chain, failure.rule.as_ref())
-                    {
-                        target.cap.attach(Some(&id));
-                    }
+                    self.record_route(&target.cap, &flow, &failure.chain, failure.rule.as_ref());
                 }
                 return Err(Unsent::Failed(failure.error.to_string()));
             }
@@ -434,10 +426,7 @@ impl Session {
             }));
         };
         target.cap.answered(AnsweredBy::Reject);
-        target.cap.routed(&route.chain, route.rule.as_ref());
-        if let Some(id) = dialer.record_closed(&flow, &route.chain, route.rule.as_ref()) {
-            target.cap.attach(Some(&id));
-        }
+        self.record_route(&target.cap, &flow, &route.chain, route.rule.as_ref());
         let exit = route.chain.first().map_or("", |exit| &**exit);
         match &route.rule {
             Some(rule) => tracing::info!(
@@ -451,11 +440,7 @@ impl Session {
         if reject == Reject::Drop {
             return Err(Unsent::Drop);
         }
-        let (status, content_type, data) = reject_response(reject_action(&route));
-        let mut headers = HeaderMap::new();
-        if let Some(content_type) = content_type {
-            headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-        }
+        let (status, headers, data) = reject_response(reject_action(&route));
         Err(Unsent::Answer(status, headers, data))
     }
 
@@ -561,11 +546,7 @@ impl Session {
                         .note("url-rewrite", "", action.name(), rule.module.as_deref());
                     self.answered(target, AnsweredBy::Reject, RULE_URL_REWRITE, rule.source());
                     tracing::info!("[MITM] {} {}", action.name(), target.url.host);
-                    let (status, content_type, data) = reject_response(action);
-                    let mut headers = HeaderMap::new();
-                    if let Some(content_type) = content_type {
-                        headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-                    }
+                    let (status, headers, data) = reject_response(action);
                     return Some((status, headers, LocalBody::Bytes(data.into())));
                 }
             }

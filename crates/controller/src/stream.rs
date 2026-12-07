@@ -18,7 +18,7 @@ use http::{HeaderMap, Request, Response, StatusCode};
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper_util::rt::TokioIo;
-use serde::{Serialize, Serializer};
+use serde::Serialize;
 use serde_json::json;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use tokio_tungstenite::WebSocketStream;
@@ -230,33 +230,14 @@ pub async fn logs(control: &Arc<Control>, level: LogLevel, structured: bool) -> 
     }
 }
 
-pub struct ClashSnapshot {
-    connections: Vec<ConnectionInfo>,
-    upload_total: i64,
-    download_total: i64,
-    memory: u64,
-}
-
-impl Serialize for ClashSnapshot {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        shapes::snapshot(
-            self.connections.iter(),
-            self.upload_total,
-            self.download_total,
-            self.memory,
-        )
-        .serialize(serializer)
-    }
-}
-
-pub async fn connection_snapshot(control: &Arc<Control>) -> ClashSnapshot {
+pub async fn connection_snapshot(control: &Arc<Control>) -> shapes::Snapshot {
     let mut connections = control.connection_snapshot().connections;
     sort_connections(&mut connections);
     let (upload_total, download_total, memory) = snapshot_totals(control).await;
-    ClashSnapshot {
-        connections,
-        upload_total,
+    shapes::Snapshot {
         download_total,
+        upload_total,
+        connections,
         memory,
     }
 }
@@ -312,7 +293,7 @@ mod tests {
     fn direct_snapshot_sorts_connection_ids_numerically() {
         let mut list = vec![info(10), info(2), info(100), info(1)];
         sort_connections(&mut list);
-        let snap = ClashSnapshot {
+        let snap = shapes::Snapshot {
             connections: list,
             upload_total: 100,
             download_total: 200,
@@ -332,7 +313,15 @@ mod tests {
         assert_eq!(value["downloadTotal"], 200);
         assert_eq!(value["memory"], 4096);
 
-        let empty = serde_json::to_value(shapes::snapshot(std::iter::empty(), 0, 0, 0)).unwrap();
-        assert_eq!(empty["connections"], json!([]));
+        let empty = shapes::Snapshot {
+            connections: Vec::new(),
+            upload_total: 0,
+            download_total: 0,
+            memory: 0,
+        };
+        assert_eq!(
+            serde_json::to_value(empty).unwrap()["connections"],
+            json!([])
+        );
     }
 }

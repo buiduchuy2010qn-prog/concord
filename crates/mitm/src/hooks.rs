@@ -36,10 +36,9 @@ impl Hooks {
             .rules
             .script_by_name(kind, name)
             .ok_or_else(|| ScriptError("no such script".to_string()))?;
-        let dial = Arc::new(TaskDial { core: core.clone() });
-        let mut invocation = ScriptInvocation::base(dial.clone());
+        let mut invocation = ScriptInvocation::base(Arc::new(TaskDial { core: core.clone() }));
         fill(&mut invocation);
-        let result = core.invoke(script, invocation, dial).await?;
+        let result = core.invoke(script, invocation).await?;
         serde_json::from_slice(&result.value)
             .map_err(|_| ScriptError("$done was given nothing readable".to_string()))
     }

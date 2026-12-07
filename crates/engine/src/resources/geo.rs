@@ -117,22 +117,15 @@ impl Borrow<GeoFile> for Claim {
 /// Opens Geo database files with a uniform read/mmap byte cap, optionally confined to `HomeDir`.
 pub(crate) struct BoundedGeoOpener {
     home: Option<Arc<HomeDir>>,
-    limit: u64,
 }
 
 impl BoundedGeoOpener {
     pub(crate) const fn direct() -> Self {
-        BoundedGeoOpener {
-            home: None,
-            limit: DEFAULT_GEO_LIMIT,
-        }
+        BoundedGeoOpener { home: None }
     }
 
     fn in_home(home: Arc<HomeDir>) -> Self {
-        BoundedGeoOpener {
-            home: Some(home),
-            limit: DEFAULT_GEO_LIMIT,
-        }
+        BoundedGeoOpener { home: Some(home) }
     }
 }
 
@@ -150,7 +143,7 @@ impl GeoOpener for BoundedGeoOpener {
     ) -> std::io::Result<Box<dyn AsRef<[u8]> + Send + Sync>> {
         let file = self.open_file(path)?;
         Ok(Box::new(
-            concord_platform::mmap::MappedFile::from_file_bounded(&file, self.limit)?,
+            concord_platform::mmap::MappedFile::from_file_bounded(&file, DEFAULT_GEO_LIMIT)?,
         ))
     }
 }
@@ -178,10 +171,7 @@ impl GeoUpdater {
     pub fn set_home(&self, home: Arc<HomeDir>) {
         self.store
             .set_opener(BoundedGeoOpener::in_home(home.clone()));
-        {
-            let mut slot = lock(&self.home);
-            *slot = Some(home);
-        }
+        *lock(&self.home) = Some(home);
     }
 
     pub fn claim(&self, file: GeoFile) -> Option<Claim> {

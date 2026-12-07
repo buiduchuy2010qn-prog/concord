@@ -116,24 +116,12 @@ pub struct Action {
 #[derive(Clone, Debug, Serialize)]
 pub struct ExchangeList {
     pub capturing: bool,
-    #[serde(skip_serializing_if = "Option::is_none", with = "since_format")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
     pub since: Option<OffsetDateTime>,
     pub exchanges: Vec<ExchangeSummary>,
-}
-
-pub(super) mod since_format {
-    use serde::Serializer;
-    use time::OffsetDateTime;
-
-    pub fn serialize<S: Serializer>(
-        value: &Option<OffsetDateTime>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        match value {
-            Some(at) => time::serde::rfc3339::serialize(at, serializer),
-            None => serializer.serialize_none(),
-        }
-    }
 }
 
 /// A body as kept, decoded unless `encoding` names a coding left on it.

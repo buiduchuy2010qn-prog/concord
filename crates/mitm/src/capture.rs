@@ -34,7 +34,6 @@ struct Record {
     exchange: Exchange,
     request_body: KeptBody,
     response_body: KeptBody,
-    released: bool,
 }
 
 pub struct Capture {
@@ -152,42 +151,31 @@ impl CaptureStore {
     }
 
     pub fn find_body(&self, id: i64, response: bool) -> Option<Body> {
-        let (kept, encoding, limit) = {
+        let (data, truncated, encoding, limit) = {
             let inner = lock(&self.inner);
             let capture = inner.by_id.get(&id)?;
             let record = lock(&capture.record);
-            let (kept, encoding) = if response {
+            let (body, header) = if response {
                 (
-                    (
-                        record.response_body.data.clone(),
-                        record.response_body.truncated,
-                    ),
-                    record
-                        .exchange
-                        .response_header
-                        .as_ref()
-                        .and_then(|header| header.get("Content-Encoding"))
-                        .map(|values| values.join(", "))
-                        .unwrap_or_default(),
+                    &record.response_body,
+                    record.exchange.response_header.as_ref(),
                 )
             } else {
-                (
-                    (
-                        record.request_body.data.clone(),
-                        record.request_body.truncated,
-                    ),
-                    record
-                        .exchange
-                        .request_header
-                        .get("Content-Encoding")
-                        .map(|values| values.join(", "))
-                        .unwrap_or_default(),
-                )
+                (&record.request_body, Some(&record.exchange.request_header))
             };
-            (kept, encoding, capture.body_limit)
+            let encoding = header
+                .and_then(|header| header.get("Content-Encoding"))
+                .map(|values| values.join(", "))
+                .unwrap_or_default();
+            (
+                body.data.clone(),
+                body.truncated,
+                encoding,
+                capture.body_limit,
+            )
         };
         Some(crate::capture_body::decode_body(
-            kept.0, kept.1, &encoding, limit,
+            data, truncated, &encoding, limit,
         ))
     }
 
@@ -282,7 +270,6 @@ impl CaptureStore {
                 exchange,
                 request_body: KeptBody::default(),
                 response_body: KeptBody::default(),
-                released: false,
             }),
         });
         inner.records.push_back(capture.clone());
@@ -410,7 +397,6 @@ impl Capture {
         let mut record = lock(&self.record);
         record.request_body.data = Vec::new();
         record.response_body.data = Vec::new();
-        record.released = true;
     }
 
     fn snapshot(&self) -> Exchange {
@@ -444,14 +430,16 @@ impl Capture {
         }
         let grown = {
             let mut record = lock(&self.record);
-            let released = record.released;
             let body = if response {
                 &mut record.response_body
             } else {
                 &mut record.request_body
             };
             let mut take = data.len() as i64;
-            if self.store.pressure.level() >= PRESSURE_NO_BODIES || released || body.truncated {
+            if self.store.pressure.level() >= PRESSURE_NO_BODIES
+                || self.dropped.load(Ordering::Relaxed)
+                || body.truncated
+            {
                 take = 0;
             } else {
                 take = take.min(self.body_limit - body.data.len() as i64);

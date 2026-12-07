@@ -1907,7 +1907,7 @@ async fn a_finished_session_ends_the_tasks_that_still_hold_it() {
     drop(client);
     let retired = tokio_util::sync::CancellationToken::new();
     retired.cancel();
-    session.serve(server, false, Some(retired)).await;
+    session.serve_until_retired(server, false, &retired).await;
     drop(session);
 
     tracker.close();
@@ -1955,7 +1955,7 @@ fn a_request_accepted_as_the_session_goes_idle_is_still_answered() {
         flow("example.test", 80),
     );
     let (client, server) = tokio::io::duplex(1 << 16);
-    let mut serving = std::pin::pin!(session.serve(server, true, None));
+    let mut serving = std::pin::pin!(session.serve(server, true));
     // The sender is kept: dropping it would close the connection from the client's side.
     let (_sender, answer) = main.block_on(async {
         let (mut sender, connection) = hyper::client::conn::http2::handshake(

@@ -9,7 +9,7 @@ use concord_common::{CoreEvent, EventSink, ResourceKind, ResourcePhase, Tasks};
 use concord_config::MitmDef;
 use concord_config::mitm::module::{InlineFile, ResourceDef, ResourceKind as ModResourceKind};
 use concord_config::mitm::modules::{
-    AppliedModule, MANAGED_DIR, MITM_DIR, ModuleProblem, RESOURCES_DIR, stored_name,
+    AppliedModule, MANAGED_DIR, ModuleProblem, RESOURCES_DIR, stored_name,
 };
 use concord_group::{FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher};
 use concord_mitm::{Mitm, MitmEnv};
@@ -821,6 +821,8 @@ async fn the_index_is_its_owners_alone_when_created_and_when_replaced() {
 #[tokio::test]
 async fn an_open_removes_only_its_own_leftovers_and_follows_no_link() {
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use concord_config::mitm::modules::MITM_DIR;
 
     let rig = Rig::new();
     let kept = rig.fetched(URL, b"kept").await;

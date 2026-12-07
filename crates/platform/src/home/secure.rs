@@ -221,22 +221,6 @@ pub(super) fn clear_nonblock(file: &File) -> io::Result<()> {
     Ok(())
 }
 
-pub fn open_read(base: BorrowedFd<'_>, names: &[OsString]) -> io::Result<File> {
-    let (parents, name) = split_name(names)?;
-    let dir = open_dir(base, parents, None)?;
-    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-    let file = File::from(openat(dir.as_fd(), name, flags, 0)?);
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.nlink() != 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "not a regular single-link file",
-        ));
-    }
-    clear_nonblock(&file)?;
-    Ok(file)
-}
-
 pub fn open_read_entry(base: BorrowedFd<'_>, names: &[OsString]) -> io::Result<super::HomeEntry> {
     let file = if names.is_empty() {
         File::from(open_dir(base, &[], None)?)
@@ -587,7 +571,7 @@ mod tests {
             |_| Ok(()),
         );
         assert!(written.is_err());
-        assert!(open_read(held(&dir).as_fd(), &names(&["profiles", "x"])).is_err());
+        assert!(open_read_entry(held(&dir).as_fd(), &names(&["profiles", "x"])).is_err());
         assert!(open_dir(held(&dir).as_fd(), &names(&["profiles"]), Some(current())).is_err());
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
     }
@@ -630,18 +614,14 @@ mod tests {
         std::fs::write(dir.path().join("regular"), "r").unwrap();
         std::fs::hard_link(dir.path().join("secret"), dir.path().join("alias")).unwrap();
         symlink(dir.path().join("secret"), dir.path().join("soft")).unwrap();
+        std::fs::create_dir(dir.path().join("folder")).unwrap();
         let fifo = CString::new(dir.path().join("pipe").as_os_str().as_bytes()).unwrap();
         // SAFETY: `fifo` is NUL-terminated.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
 
-        assert_eq!(
-            io::read_to_string(open_read(held(&dir).as_fd(), &names(&["regular"])).unwrap())
-                .unwrap(),
-            "r"
-        );
-        let link_err = open_read(held(&dir).as_fd(), &names(&["alias"]))
-            .expect_err("hard link read must be rejected when elevated");
-        assert_eq!(link_err.kind(), io::ErrorKind::PermissionDenied);
+        let owner = current();
+        let home = HomeDir::with_owner(dir.path(), owner.uid, owner.gid);
+        assert_eq!(home.read("regular").unwrap(), b"r");
         assert_eq!(
             open_read_entry(held(&dir).as_fd(), &names(&["alias"]))
                 .err()
@@ -649,9 +629,15 @@ mod tests {
                 .kind(),
             io::ErrorKind::PermissionDenied
         );
-        for name in ["soft", "pipe"] {
-            assert!(
-                open_read(held(&dir).as_fd(), &names(&[name])).is_err(),
+        assert!(home.open_read("soft").is_err());
+        for name in ["alias", "pipe", "folder", ""] {
+            let err = home.open_read(name).expect_err(name);
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{name}");
+        }
+        for name in ["folder", ""] {
+            assert_eq!(
+                home.open_read(name).unwrap_err().to_string(),
+                "not a regular file",
                 "{name}"
             );
         }

@@ -46,10 +46,6 @@ pub(crate) struct FetchAs<'a> {
     skip_cert_verify: bool,
 }
 
-fn fetch_error(kind: FetchErrorKind, message: impl Into<String>) -> FetchError {
-    FetchError::new(kind, message)
-}
-
 fn dial_error(err: io::Error) -> FetchError {
     let kind = match (CoreError::of(&err), err.kind()) {
         (Some(CoreError::IpNotFound(_)), _) => FetchErrorKind::Dns,
@@ -69,14 +65,6 @@ fn http_error(err: HttpError) -> FetchError {
 }
 
 impl TunnelFetcher {
-    pub(crate) fn fetch_as<'a>(&'a self, identity: &'a Identity) -> FetchAs<'a> {
-        FetchAs {
-            fetcher: self,
-            identity,
-            skip_cert_verify: self.options.load().skip_cert_verify,
-        }
-    }
-
     pub(crate) fn fetch_as_with_skip<'a>(
         &'a self,
         identity: &'a Identity,
@@ -113,89 +101,6 @@ impl FetchHop {
             .join(location)
             .map_err(|err| FetchError::with_source(FetchErrorKind::Other, err))?;
         Self::from_url(url)
-    }
-}
-
-impl FetchAs<'_> {
-    /// Follows redirects to the response that is not one, under the request's deadline,
-    /// stripping sensitive and non-allowlisted custom headers once a hop crosses origin.
-    async fn fetch_into(
-        &self,
-        request: &FetchRequest,
-        sink: &mut (dyn AsyncWrite + Send + Unpin),
-    ) -> Result<FetchHead, FetchError> {
-        let deadline = Instant::now() + request.timeout;
-        let mut hop = FetchHop::parse(&request.url)?;
-        let (mut headers, encoding) = request_headers(&request.headers, &self.identity.user_agent);
-        let tls = TlsSettings {
-            trust: self.identity.trust.clone(),
-            skip_cert_verify: self.skip_cert_verify,
-        };
-        let mut hops = Vec::new();
-        let exchange = async {
-            for _ in 0..MAX_REDIRECTS {
-                let stream = self
-                    .fetcher
-                    .tunnel
-                    .dial_inner(&hop.target.address(), request.via_proxy.as_deref())
-                    .await
-                    .map_err(dial_error)?;
-                let mut connection =
-                    connect(stream, &hop.target, &tls, self.fetcher.tunnel.tasks())
-                        .await
-                        .map_err(http_error)?;
-                let mut response = connection
-                    .open(http::Method::GET, &headers, Bytes::new(), request.limit)
-                    .await
-                    .map_err(http_error)?;
-                hops.push(format!("{} {}", response.status, hop.target.host));
-                if is_redirect_status(response.status)
-                    && let Some(location) = response
-                        .headers
-                        .get(http::header::LOCATION)
-                        .and_then(|value| value.to_str().ok())
-                {
-                    let next = hop.follow(location)?;
-                    strip_cross_origin(&mut headers, &hop.target.origin(), &next.target.origin());
-                    hop = next;
-                    continue;
-                }
-                let gunzip = encoding == ResponseEncoding::AutoGunzip
-                    && response
-                        .headers
-                        .get(http::header::CONTENT_ENCODING)
-                        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"gzip"));
-                let head = FetchHead {
-                    status: response.status,
-                    headers: response
-                        .headers
-                        .iter()
-                        .filter(|(name, _)| {
-                            !gunzip
-                                || (*name != http::header::CONTENT_ENCODING
-                                    && *name != http::header::CONTENT_LENGTH)
-                        })
-                        .filter_map(|(name, value)| {
-                            Some((name.to_string(), value.to_str().ok()?.to_string()))
-                        })
-                        .collect(),
-                };
-                pump(&mut response, gunzip, sink).await?;
-                if !head.is_success() {
-                    tracing::warn!("fetch answered {}", hops.join(" -> "));
-                }
-                drop(connection);
-                return Ok(head);
-            }
-            tracing::warn!("fetch redirected {}", hops.join(" -> "));
-            Err(fetch_error(
-                FetchErrorKind::Other,
-                format!("stopped after {MAX_REDIRECTS} redirects"),
-            ))
-        };
-        tokio::time::timeout_at(deadline, exchange)
-            .await
-            .map_err(|_| fetch_error(FetchErrorKind::Timeout, "context deadline exceeded"))?
     }
 }
 
@@ -267,18 +172,94 @@ impl Fetcher for TunnelFetcher {
         sink: &mut (dyn AsyncWrite + Send + Unpin),
     ) -> Result<FetchHead, FetchError> {
         let identity = self.identity.load_full();
-        self.fetch_as(&identity).get_into(request, sink).await
+        let skip_cert_verify = self.options.load().skip_cert_verify;
+        self.fetch_as_with_skip(&identity, skip_cert_verify)
+            .get_into(request, sink)
+            .await
     }
 }
 
 #[async_trait]
 impl Fetcher for FetchAs<'_> {
+    /// Follows redirects to the response that is not one, under the request's deadline,
+    /// stripping sensitive and non-allowlisted custom headers once a hop crosses origin.
     async fn get_into(
         &self,
         request: FetchRequest,
         sink: &mut (dyn AsyncWrite + Send + Unpin),
     ) -> Result<FetchHead, FetchError> {
-        self.fetch_into(&request, sink).await
+        let deadline = Instant::now() + request.timeout;
+        let mut hop = FetchHop::parse(&request.url)?;
+        let (mut headers, encoding) = request_headers(&request.headers, &self.identity.user_agent);
+        let tls = TlsSettings {
+            trust: self.identity.trust.clone(),
+            skip_cert_verify: self.skip_cert_verify,
+        };
+        let mut hops = Vec::new();
+        let exchange = async {
+            for _ in 0..MAX_REDIRECTS {
+                let stream = self
+                    .fetcher
+                    .tunnel
+                    .dial_inner(&hop.target.address(), request.via_proxy.as_deref())
+                    .await
+                    .map_err(dial_error)?;
+                let mut connection =
+                    connect(stream, &hop.target, &tls, self.fetcher.tunnel.tasks())
+                        .await
+                        .map_err(http_error)?;
+                let mut response = connection
+                    .open(http::Method::GET, &headers, Bytes::new(), request.limit)
+                    .await
+                    .map_err(http_error)?;
+                hops.push(format!("{} {}", response.status, hop.target.host));
+                if is_redirect_status(response.status)
+                    && let Some(location) = response
+                        .headers
+                        .get(http::header::LOCATION)
+                        .and_then(|value| value.to_str().ok())
+                {
+                    let next = hop.follow(location)?;
+                    strip_cross_origin(&mut headers, &hop.target.origin(), &next.target.origin());
+                    hop = next;
+                    continue;
+                }
+                let gunzip = encoding == ResponseEncoding::AutoGunzip
+                    && response
+                        .headers
+                        .get(http::header::CONTENT_ENCODING)
+                        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"gzip"));
+                let head = FetchHead {
+                    status: response.status,
+                    headers: response
+                        .headers
+                        .iter()
+                        .filter(|(name, _)| {
+                            !gunzip
+                                || (*name != http::header::CONTENT_ENCODING
+                                    && *name != http::header::CONTENT_LENGTH)
+                        })
+                        .filter_map(|(name, value)| {
+                            Some((name.to_string(), value.to_str().ok()?.to_string()))
+                        })
+                        .collect(),
+                };
+                pump(&mut response, gunzip, sink).await?;
+                if !head.is_success() {
+                    tracing::warn!("fetch answered {}", hops.join(" -> "));
+                }
+                drop(connection);
+                return Ok(head);
+            }
+            tracing::warn!("fetch redirected {}", hops.join(" -> "));
+            Err(FetchError::new(
+                FetchErrorKind::Other,
+                format!("stopped after {MAX_REDIRECTS} redirects"),
+            ))
+        };
+        tokio::time::timeout_at(deadline, exchange)
+            .await
+            .map_err(|_| FetchError::new(FetchErrorKind::Timeout, "context deadline exceeded"))?
     }
 }
 

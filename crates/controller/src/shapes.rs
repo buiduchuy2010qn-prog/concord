@@ -9,7 +9,6 @@ use concord_proto::types::{
     ConnectionInfo, DelayRecord, DnsQueryResult, DnsRecord, GeneralState, GroupInfo, LogLevel,
     Network, NodeInfo, ProviderInfo, ProxyGroups, ProxyState,
 };
-use serde::ser::{SerializeSeq, SerializeStruct};
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value, json};
 use time::format_description::well_known::Rfc3339;
@@ -535,58 +534,21 @@ pub fn connection(info: &ConnectionInfo) -> Connection<'_> {
     }
 }
 
-struct ConnectionSeq<I>(I);
-
-impl<'a, I> Serialize for ConnectionSeq<I>
-where
-    I: Iterator<Item = &'a ConnectionInfo> + Clone,
-{
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let iter = self.0.clone();
-        let mut seq = serializer.serialize_seq(iter.size_hint().1)?;
-        for info in iter {
-            seq.serialize_element(&connection(info))?;
-        }
-        seq.end()
-    }
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    pub download_total: i64,
+    pub upload_total: i64,
+    #[serde(serialize_with = "connection_seq")]
+    pub connections: Vec<ConnectionInfo>,
+    pub memory: u64,
 }
 
-pub struct Snapshot<I> {
-    download_total: i64,
-    upload_total: i64,
-    connections: ConnectionSeq<I>,
-    memory: u64,
-}
-
-impl<'a, I> Serialize for Snapshot<I>
-where
-    I: Iterator<Item = &'a ConnectionInfo> + Clone,
-{
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut state = serializer.serialize_struct("Snapshot", 4)?;
-        state.serialize_field("downloadTotal", &self.download_total)?;
-        state.serialize_field("uploadTotal", &self.upload_total)?;
-        state.serialize_field("connections", &self.connections)?;
-        state.serialize_field("memory", &self.memory)?;
-        state.end()
-    }
-}
-
-pub fn snapshot<'a, I>(
-    connections: I,
-    upload_total: i64,
-    download_total: i64,
-    memory: u64,
-) -> Snapshot<I>
-where
-    I: Iterator<Item = &'a ConnectionInfo> + Clone,
-{
-    Snapshot {
-        download_total,
-        upload_total,
-        connections: ConnectionSeq(connections),
-        memory,
-    }
+fn connection_seq<S: Serializer>(
+    list: &[ConnectionInfo],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(list.iter().map(connection))
 }
 
 fn dns_records(records: &[DnsRecord]) -> Value {
@@ -713,7 +675,13 @@ mod tests {
 
     #[test]
     fn streaming_snapshot_is_byte_for_byte_identical_to_dom() {
-        let empty_new = serde_json::to_vec(&snapshot(std::iter::empty(), 0, 0, 0)).unwrap();
+        let empty_new = serde_json::to_vec(&Snapshot {
+            download_total: 0,
+            upload_total: 0,
+            connections: Vec::new(),
+            memory: 0,
+        })
+        .unwrap();
         let empty_old = serde_json::to_vec(&legacy_snapshot(std::iter::empty(), 0, 0, 0)).unwrap();
         assert_eq!(empty_new, empty_old);
         assert_eq!(
@@ -813,7 +781,13 @@ mod tests {
             );
         }
 
-        let snap_new = serde_json::to_vec(&snapshot(list.iter(), 123_456, 789_012, 4_096)).unwrap();
+        let snap_new = serde_json::to_vec(&Snapshot {
+            download_total: 789_012,
+            upload_total: 123_456,
+            connections: list.to_vec(),
+            memory: 4_096,
+        })
+        .unwrap();
         let snap_old =
             serde_json::to_vec(&legacy_snapshot(list.iter(), 123_456, 789_012, 4_096)).unwrap();
         assert_eq!(

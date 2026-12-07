@@ -10,7 +10,7 @@ use concord_proto::types::{
     ConnectionSnapshot, DelayRunEvent, EngineStatus, GroupInfo, MeshStatus, NodeInfo, ProxyDelta,
     ProxyGroups, Traffic,
 };
-use futures_util::stream::{self, Stream};
+use futures_util::stream;
 use futures_util::{FutureExt, StreamExt};
 use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep};
@@ -294,21 +294,6 @@ pub fn delay_run(
         sink.0.push(DelayRunEvent::Done);
     });
     QueueStream::new(queue, AbortOnDropHandle::new(driver)).boxed()
-}
-
-pub fn map_stream<T, U>(
-    source: impl Stream<Item = Delivery<T>> + Send + 'static,
-    convert: impl Fn(T) -> U + Send + 'static,
-) -> EventStream<U> {
-    source
-        .map(move |delivery| match delivery {
-            Delivery::Event { data, dropped } => Delivery::Event {
-                data: convert(data),
-                dropped,
-            },
-            Delivery::Resync => Delivery::Resync,
-        })
-        .boxed()
 }
 
 #[cfg(test)]

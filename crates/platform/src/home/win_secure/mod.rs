@@ -473,21 +473,6 @@ pub(super) fn write_file(
     written
 }
 
-pub(super) fn open_read(base: &Path, names: &[OsString], guard: &Guard) -> io::Result<File> {
-    let (parents, name) = split_name(names)?;
-    let dir = open_dir(base, parents, false, false, guard)?;
-    let access = FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-    let handle = nt_create_relative(&dir, name, access, FILE_OPEN, FILE_NON_DIRECTORY_FILE, None)?;
-    let info = file_info(&handle)?;
-    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0
-        || is_name_surrogate_handle(&handle, info.dwFileAttributes)?
-        || info.nNumberOfLinks != 1
-    {
-        return Err(permission_denied("not a regular single-link file"));
-    }
-    Ok(File::from(handle))
-}
-
 pub(super) fn open_read_entry(
     base: &Path,
     names: &[OsString],
@@ -878,8 +863,9 @@ mod tests {
             io::ErrorKind::PermissionDenied
         );
         assert_eq!(
-            open_read(dir.path(), &names(&["profiles", "victim"]), &guard)
-                .unwrap_err()
+            open_read_entry(dir.path(), &names(&["profiles", "victim"]), &guard)
+                .err()
+                .expect("a planted victim must not open")
                 .kind(),
             io::ErrorKind::PermissionDenied
         );

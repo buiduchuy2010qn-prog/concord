@@ -9,14 +9,6 @@ pub struct ProcNetEntry {
     pub inode: u64,
 }
 
-/// `Loose` also accepts a socket that merely shares the port, which is what an
-/// Android VPN needs when the flow's source is not the socket's own address.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Match {
-    Exact,
-    Loose,
-}
-
 fn parse_v4(hex: &str) -> Option<IpAddr> {
     if hex.len() != 8 {
         return None;
@@ -67,55 +59,34 @@ fn mapped_or_equal(found: IpAddr, wanted: IpAddr) -> bool {
     }
 }
 
-pub fn select(entries: &[ProcNetEntry], src: SocketAddr, how: Match) -> Option<ProcNetEntry> {
+pub fn select(entries: &[ProcNetEntry], src: SocketAddr) -> Option<ProcNetEntry> {
     // A TIME_WAIT row carries neither an inode nor a uid and may share its port with a live
     // connection.
     let same_port = entries
         .iter()
         .filter(|entry| entry.local.port() == src.port() && (entry.inode != 0 || entry.uid != 0));
-    let exact = same_port
+    same_port
         .clone()
-        .find(|entry| mapped_or_equal(entry.local.ip(), src.ip()));
-    let wildcard = || {
-        same_port
-            .clone()
-            .find(|entry| entry.local.ip().is_unspecified())
-    };
-    let loose = || {
-        let candidates = same_port.clone().filter(|entry| entry.inode != 0);
-        candidates
-            .clone()
-            .find(|entry| entry.uid != 0)
-            .or_else(|| candidates.clone().next())
-    };
-    match how {
-        Match::Exact => exact.or_else(wildcard),
-        Match::Loose => exact.or_else(wildcard).or_else(loose),
-    }
-    .copied()
+        .find(|entry| mapped_or_equal(entry.local.ip(), src.ip()))
+        .or_else(|| {
+            same_port
+                .clone()
+                .find(|entry| entry.local.ip().is_unspecified())
+        })
+        .copied()
 }
 
-pub fn lookup(network: Network, src: SocketAddr, how: Match) -> Option<ProcNetEntry> {
+pub fn lookup(network: Network, src: SocketAddr) -> Option<ProcNetEntry> {
     let proto = network.as_str();
     let tables: &[(&str, bool)] = if src.is_ipv4() {
         &[("", false), ("6", true)]
     } else {
         &[("6", true)]
     };
-    let mut best = None;
-    for (suffix, ipv6) in tables {
-        let Ok(text) = std::fs::read_to_string(format!("/proc/net/{proto}{suffix}")) else {
-            continue;
-        };
-        let entries = parse_table(&text, *ipv6);
-        if let Some(found) = select(&entries, src, Match::Exact) {
-            return Some(found);
-        }
-        if best.is_none() && how == Match::Loose {
-            best = select(&entries, src, Match::Loose);
-        }
-    }
-    best
+    tables.iter().find_map(|(suffix, ipv6)| {
+        let text = std::fs::read_to_string(format!("/proc/net/{proto}{suffix}")).ok()?;
+        select(&parse_table(&text, *ipv6), src)
+    })
 }
 
 #[cfg(test)]
@@ -146,33 +117,20 @@ mod tests {
         let entries = parse_table(TCP6, true);
         assert_eq!(entries[0].local, "[::1]:8080".parse().unwrap());
         let v4: SocketAddr = "127.0.0.1:10000".parse().unwrap();
-        assert_eq!(
-            select(&entries, v4, Match::Exact).map(|e| e.uid),
-            Some(1002)
-        );
+        assert_eq!(select(&entries, v4).map(|e| e.uid), Some(1002));
     }
 
     #[test]
-    fn exact_beats_wildcard_and_loose_adds_port_only_matches() {
+    fn exact_beats_wildcard_and_a_port_alone_matches_nothing() {
         let entries = parse_table(TCP, false);
         let exact: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-        assert_eq!(
-            select(&entries, exact, Match::Exact).map(|e| e.uid),
-            Some(1000)
-        );
+        assert_eq!(select(&entries, exact).map(|e| e.uid), Some(1000));
 
         let wildcard: SocketAddr = "10.9.9.9:80".parse().unwrap();
-        assert_eq!(
-            select(&entries, wildcard, Match::Exact).map(|e| e.uid),
-            Some(123)
-        );
+        assert_eq!(select(&entries, wildcard).map(|e| e.uid), Some(123));
 
         let other_ip: SocketAddr = "10.9.9.9:8080".parse().unwrap();
-        assert_eq!(select(&entries, other_ip, Match::Exact), None);
-        assert_eq!(
-            select(&entries, other_ip, Match::Loose).map(|e| e.uid),
-            Some(1000)
-        );
+        assert_eq!(select(&entries, other_ip), None);
     }
 
     #[test]
@@ -183,7 +141,7 @@ mod tests {
         let entries = parse_table(table, false);
         let src: SocketAddr = "127.0.0.1:50000".parse().unwrap();
         assert_eq!(
-            select(&entries, src, Match::Exact).map(|e| (e.uid, e.inode)),
+            select(&entries, src).map(|e| (e.uid, e.inode)),
             Some((1000, 77777))
         );
     }

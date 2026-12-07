@@ -7,7 +7,7 @@ use std::time::Duration;
 use concord_common::{Network, ProcessInfo};
 use socket2::{Domain, Protocol, Socket, Type};
 
-use super::procnet::{self, Match};
+use super::procnet;
 
 const NETLINK_SOCK_DIAG: i32 = 4;
 const SOCK_DIAG_BY_FAMILY: u16 = 20;
@@ -170,7 +170,7 @@ fn find_with(
     let (uid, inode) = match diag(network, src) {
         Some(diag) => (diag.uid, u64::from(diag.inode)),
         None => {
-            let entry = procnet::lookup(network, src, Match::Exact)?;
+            let entry = procnet::lookup(network, src)?;
             (entry.uid, entry.inode)
         }
     };

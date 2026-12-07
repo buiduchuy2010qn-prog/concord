@@ -9,17 +9,7 @@ use super::{HomeDir, ReplaceError};
 
 impl HomeDir {
     pub fn write_atomic(&self, path: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
-        self.write_atomic_with(path, |file| file.write_all(bytes))
-    }
-
-    /// Streams into a temporary file beside the target, then renames it over the
-    /// target, so a reader sees the old file or the whole new one.
-    pub fn write_atomic_with(
-        &self,
-        path: impl AsRef<Path>,
-        fill: impl FnOnce(&mut File) -> io::Result<()>,
-    ) -> io::Result<()> {
-        Ok(self.replace_with(path.as_ref(), false, fill)?)
+        Ok(self.replace_atomic(path, bytes)?)
     }
 
     /// Atomic write that distinguishes pre-rename failures ([`ReplaceError::Kept`]) from

@@ -548,30 +548,30 @@ impl EventSink for EventBus {
     }
 
     fn closed(&self, record: &ConnRecord) {
-        if self.conn.active() {
-            let totals = (
-                record.upload.load(Ordering::Relaxed),
-                record.download.load(Ordering::Relaxed),
-            );
-            let end = record.settle_end();
-            self.conn.each(|sub| sub.closed(record.seq, totals, end));
-        }
+        self.settled(record, |sub, totals, end| {
+            sub.closed(record.seq, totals, end)
+        });
     }
 
     fn failed(&self, record: Arc<ConnRecord>) {
-        if self.conn.active() {
-            let totals = (
-                record.upload.load(Ordering::Relaxed),
-                record.download.load(Ordering::Relaxed),
-            );
-            let end = record.settle_end();
-            self.conn
-                .each(|sub| sub.failed(record.clone(), totals, end));
-        }
+        self.settled(&record, |sub, totals, end| {
+            sub.failed(record.clone(), totals, end);
+        });
     }
 }
 
 impl EventBus {
+    fn settled(&self, record: &ConnRecord, notify: impl Fn(&ConnSub, (u64, u64), &ConnEnd)) {
+        if self.conn.active() {
+            let totals = (
+                record.upload.load(Ordering::Relaxed),
+                record.download.load(Ordering::Relaxed),
+            );
+            let end = record.settle_end();
+            self.conn.each(|sub| notify(sub, totals, end));
+        }
+    }
+
     fn publish_event(&self, event: CoreEvent) {
         if self.events.active() {
             self.events.each(|sub| sub.push(event.clone()));

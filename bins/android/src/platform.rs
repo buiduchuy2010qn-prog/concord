@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use concord_common::{FlowKey, Network, ProcessInfo, RawSocket};
-use concord_platform::owner::procnet::{self, Match};
+use concord_platform::owner::procnet;
 use concord_platform::{FdPressure, InterfaceInfo, Platform};
 
 const PROCFS_FROM_SDK: i32 = 29;
@@ -132,7 +132,7 @@ fn protocol_of(network: Network) -> i32 {
 }
 
 fn procfs_uid(network: Network, src: SocketAddr) -> Option<u32> {
-    procnet::lookup(network, src, Match::Exact).map(|entry| entry.uid)
+    procnet::lookup(network, src).map(|entry| entry.uid)
 }
 
 #[cfg(test)]

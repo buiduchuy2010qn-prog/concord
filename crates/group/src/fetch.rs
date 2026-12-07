@@ -109,7 +109,7 @@ impl Spilled {
         home.replace_atomic_with(path, |out| io::copy(&mut &self.file, out).map(drop))
     }
 
-    /// Copies the spilled body atomically into `path` via [`HomeDir::write_atomic_with`].
+    /// Copies the spilled body atomically into `path` via [`HomeDir::replace_atomic_with`].
     pub fn store(&self, home: &HomeDir, path: impl AsRef<Path>) -> io::Result<()> {
         Ok(self.replace(home, path)?)
     }

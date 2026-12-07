@@ -46,15 +46,12 @@ impl Session {
     /// Leaves what it was to change as it was when the script fails, runs out
     /// of time or finds no slot within its timeout.
     async fn run_script(
-        self: &Arc<Self>,
+        &self,
         script: &Script,
         host: &str,
         invocation: ScriptInvocation,
     ) -> Option<ScriptResult> {
-        let dial = Arc::new(SessionDial {
-            session: self.clone(),
-        });
-        match self.core.invoke(script, invocation, dial).await {
+        match self.core.invoke(script, invocation).await {
             Ok(result) => Some(result),
             Err(err) => {
                 tracing::warn!("[MITM] script {} on {host}: {err}", script.name);

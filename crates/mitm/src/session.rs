@@ -108,8 +108,6 @@ impl UpConn {
 
 struct Ready {
     tls: tokio_rustls::client::TlsStream<BoxStream>,
-    host: String,
-    port: u16,
     conn: Option<Arc<ConnTag>>,
     hop: Arc<Hop>,
 }
@@ -246,13 +244,7 @@ impl Session {
             if let Some(held) = lock(&self.held).as_ref() {
                 held.mark(ConnStep::TargetTls);
             }
-            *lock(&self.ready) = Some(Ready {
-                tls,
-                host: self.host.clone(),
-                port: self.flow.port,
-                conn,
-                hop,
-            });
+            *lock(&self.ready) = Some(Ready { tls, conn, hop });
             Ok(())
         };
         let result = tokio::time::timeout(HANDSHAKE_TIMEOUT, attempt)
@@ -316,6 +308,20 @@ impl Session {
                 && self.core.shared.dialer.reads_http(&self.flow)
     }
 
+    /// Shows `chain` on the exchange and lists a connection that never opened, closed at once.
+    pub(crate) fn record_route(
+        &self,
+        cap: &Cap,
+        flow: &InterceptFlow,
+        chain: &[Arc<str>],
+        rule: Option<&RuleLabel>,
+    ) {
+        cap.routed(chain, rule);
+        if let Some(id) = self.core.shared.dialer.record_closed(flow, chain, rule) {
+            cap.attach(Some(&id));
+        }
+    }
+
     /// Dials the server a request goes to, by the route decided for it when it has one,
     /// listing a failed dial under the exchange as a connection of its own.
     async fn dial(
@@ -347,12 +353,7 @@ impl Session {
             Ok((upstream, hop)) => Ok((upstream.stream, upstream.conn, hop)),
             Err(failure) => {
                 if !failure.chain.is_empty() {
-                    cap.routed(&failure.chain, failure.rule.as_ref());
-                    if let Some(id) =
-                        dialer.record_closed(&flow, &failure.chain, failure.rule.as_ref())
-                    {
-                        cap.attach(Some(&id));
-                    }
+                    self.record_route(cap, &flow, &failure.chain, failure.rule.as_ref());
                 }
                 Err(failure.error)
             }
@@ -371,8 +372,8 @@ impl Session {
         let ready = slot.as_ref()?;
         let negotiated_h2 = ready.tls.get_ref().1.alpn_protocol() == Some(ALPN_H2.as_bytes());
         let fits = key.https
-            && key.port == ready.port
-            && key.host.eq_ignore_ascii_case(&ready.host)
+            && key.port == self.flow.port
+            && key.host.eq_ignore_ascii_case(&self.host)
             && key
                 .route
                 .as_ref()
@@ -499,9 +500,31 @@ impl Session {
         Ok(UpConn { sender, conn, hop })
     }
 
-    /// Serves the client connection until it closes, its CA is retired, it sits idle or its
-    /// engine is replaced.
-    pub async fn serve<S>(self: &Arc<Self>, io: S, h2: bool, retired: Option<CancellationToken>)
+    /// Serves the client connection until it closes, it sits idle or its engine is replaced.
+    pub async fn serve<S>(self: &Arc<Self>, io: S, h2: bool)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        self.carry(io, h2).await;
+        self.finish();
+    }
+
+    /// [`serve`](Self::serve), also ended, relays included, once the CA it decrypts under is
+    /// retired.
+    pub async fn serve_until_retired<S>(
+        self: &Arc<Self>,
+        io: S,
+        h2: bool,
+        retired: &CancellationToken,
+    ) where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        retired.run_until_cancelled(self.carry(io, h2)).await;
+        self.finish();
+    }
+
+    /// Drives the connection, then waits for the hijacked ones (WebSockets) still being relayed.
+    async fn carry<S>(self: &Arc<Self>, io: S, h2: bool)
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -514,25 +537,13 @@ impl Session {
             session.handle(request, guard)
         });
         let idle = idle_watch(self.activity.clone());
-        let gone = async {
-            match &retired {
-                Some(token) => token.cancelled().await,
-                None => std::future::pending().await,
-            }
-        };
-        let ends = async {
-            tokio::select! {
-                () = idle => {}
-                () = gone => {}
-            }
-        };
         let replaced = &self.core.replaced;
         if h2 {
             let conn = server2::Builder::new(self.tasks.clone())
                 .timer(TokioTimer::new())
                 .serve_connection(TokioIo::new(io), service);
             tokio::pin!(conn);
-            drive(conn, |conn| conn.graceful_shutdown(), ends, replaced).await;
+            drive(conn, |conn| conn.graceful_shutdown(), idle, replaced).await;
         } else {
             let conn = server1::Builder::new()
                 // hyper's head timer also runs while a kept-alive connection waits for its next
@@ -542,28 +553,15 @@ impl Session {
                 .serve_connection(TokioIo::new(io), service)
                 .with_upgrades();
             tokio::pin!(conn);
-            drive(conn, |conn| conn.graceful_shutdown(), ends, replaced).await;
+            drive(conn, |conn| conn.graceful_shutdown(), idle, replaced).await;
         }
-        self.finish(retired.as_ref()).await;
+        let relays = std::mem::take(&mut *lock(&self.relays));
+        for relay in relays {
+            let _ = relay.await;
+        }
     }
 
-    /// A hijacked connection, a WebSocket, is still being relayed; a retired CA cuts it short.
-    async fn finish(&self, retired: Option<&CancellationToken>) {
-        let relays = std::mem::take(&mut *lock(&self.relays));
-        let wait = async {
-            for relay in relays {
-                let _ = relay.await;
-            }
-        };
-        match retired {
-            Some(token) => {
-                tokio::select! {
-                    () = wait => {}
-                    () = token.cancelled() => {}
-                }
-            }
-            None => wait.await,
-        }
+    fn finish(&self) {
         self.ended.cancel();
         lock(&self.pool).clear();
         self.release();

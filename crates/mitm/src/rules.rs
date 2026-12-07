@@ -26,7 +26,7 @@ mod index;
 mod resource;
 mod views;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use resource::read_resource;
 pub(crate) use resource::{FileKind, FileRecord, FileRef, PreparedResources};
 pub use resource::{LocalBody, ResourceDir};

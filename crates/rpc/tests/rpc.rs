@@ -10,13 +10,14 @@ use concord_common::sync::lock;
 use concord_proto::ApiError;
 use concord_proto::StreamPolicy;
 use concord_proto::types::*;
-use concord_rpc::{
-    MemoryChannel, MessageChannel, MessageReader, MessageWriter, SendError, Server, ServerConfig,
-};
+use concord_rpc::{MessageChannel, MessageReader, MessageWriter, SendError, Server, ServerConfig};
 use futures_util::stream::{Stream, StreamExt};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
+
+mod support;
+use support::MemoryChannel;
 
 struct Counted<S> {
     inner: S,

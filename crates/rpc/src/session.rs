@@ -345,10 +345,7 @@ impl<S: ControlService> Session<S> {
         }
         let info = self.service.info();
         let debug = params.capabilities.iter().any(|name| name == "debug") && info.debug;
-        {
-            let mut hello = lock(&self.hello);
-            *hello = Some(Hello { debug });
-        }
+        *lock(&self.hello) = Some(Hello { debug });
         let methods = METHODS
             .iter()
             .filter(|spec| match spec.capability {
@@ -441,10 +438,7 @@ impl<S: ControlService> Session<S> {
                 .unwrap_or(Semaphore::MAX_PERMITS)
                 .min(Semaphore::MAX_PERMITS),
         ));
-        {
-            let mut subs = lock(&self.subs);
-            subs.insert(sub, credit.clone());
-        }
+        lock(&self.subs).insert(sub, credit.clone());
         let mut body = format!("{{\"sub\":{sub}").into_bytes();
         if let Some(snapshot) = snapshot {
             body.extend_from_slice(b",\"snapshot\":");

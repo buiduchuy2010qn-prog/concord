@@ -84,7 +84,7 @@ impl HomeReadDir {
     }
 
     pub fn read_entries(self) -> io::Result<Vec<(String, bool)>> {
-        match self.inner {
+        let listed = match self.inner {
             HomeReadDirInner::Path(path) => {
                 let mut entries = Vec::new();
                 for entry in std::fs::read_dir(path)? {
@@ -94,22 +94,19 @@ impl HomeReadDir {
                         Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
                         Err(err) => return Err(err),
                     };
-                    entries.push((entry.file_name().to_string_lossy().into_owned(), is_dir));
+                    entries.push((entry.file_name(), is_dir));
                 }
-                Ok(entries)
+                entries
             }
             #[cfg(unix)]
-            HomeReadDirInner::Unix(stream) => Ok(stream
-                .list_entries()?
-                .into_iter()
-                .map(|(name, is_dir)| (name.to_string_lossy().into_owned(), is_dir))
-                .collect()),
+            HomeReadDirInner::Unix(stream) => stream.list_entries()?,
             #[cfg(windows)]
-            HomeReadDirInner::Windows(file) => Ok(win_secure::list_children_with_type(&file)?
-                .into_iter()
-                .map(|(name, is_dir)| (name.to_string_lossy().into_owned(), is_dir))
-                .collect()),
-        }
+            HomeReadDirInner::Windows(file) => win_secure::list_children_with_type(&file)?,
+        };
+        Ok(listed
+            .into_iter()
+            .map(|(name, is_dir)| (name.to_string_lossy().into_owned(), is_dir))
+            .collect())
     }
 }
 
@@ -154,13 +151,7 @@ impl Backend {
     }
 
     fn is_elevated(&self) -> bool {
-        match self {
-            Self::Plain => false,
-            #[cfg(unix)]
-            Self::Unix(_) => true,
-            #[cfg(windows)]
-            Self::Windows(_) => true,
-        }
+        !matches!(self, Self::Plain)
     }
 }
 
@@ -533,12 +524,12 @@ impl HomeDir {
     }
 
     pub fn open_read(&self, path: impl AsRef<Path>) -> io::Result<File> {
-        match self.resolve(path)? {
-            Resolved::Plain(confined) => plain::open_read(&confined),
-            #[cfg(unix)]
-            Resolved::Unix { base, names, .. } => secure::open_read(base, &names),
-            #[cfg(windows)]
-            Resolved::Windows { base, names, guard } => win_secure::open_read(&base, &names, guard),
+        match self.open_read_entry(path)? {
+            HomeEntry::File { file, .. } => Ok(file),
+            HomeEntry::Dir(_) => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "not a regular file",
+            )),
         }
     }
 
@@ -890,7 +881,7 @@ mod tests {
     fn a_failed_fill_keeps_the_old_content_and_removes_the_temporary() {
         let (dir, home) = home();
         home.write_atomic("keep.yaml", b"old").unwrap();
-        let result = home.write_atomic_with("keep.yaml", |file| {
+        let result = home.replace_atomic_with("keep.yaml", |file| {
             file.write_all(b"partial")?;
             Err(io::Error::other("download dropped"))
         });

@@ -9,9 +9,6 @@ mod pump;
 mod server;
 mod session;
 
-pub use channel::{
-    Incoming, MemoryChannel, MemoryReader, MemoryWriter, MessageChannel, MessageReader,
-    MessageWriter, SendError,
-};
+pub use channel::{Incoming, MessageChannel, MessageReader, MessageWriter, SendError};
 pub use envelope::{error_response, notification};
 pub use server::{Server, ServerConfig};

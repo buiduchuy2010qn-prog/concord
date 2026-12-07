@@ -119,11 +119,7 @@ struct LeafKey {
     signing: Arc<dyn rustls::sign::SigningKey>,
 }
 
-#[derive(Clone)]
-enum LeafOutcome {
-    Ready(Arc<Leaf>),
-    Failed(Arc<str>),
-}
+type LeafOutcome = Result<Arc<Leaf>, Arc<str>>;
 
 struct InflightGuard {
     ca: Arc<Ca>,
@@ -291,14 +287,7 @@ impl Ca {
             };
             let ca = self.clone();
             tasks.spawn_blocking(move || {
-                let outcome = match ca.issue(&host, now) {
-                    Ok(leaf) => {
-                        let leaf = Arc::new(leaf);
-                        ca.cache_leaf(host, leaf.clone());
-                        LeafOutcome::Ready(leaf)
-                    }
-                    Err(err) => LeafOutcome::Failed(Arc::from(err.to_string())),
-                };
+                let outcome = ca.leaf(&host).map_err(|err| Arc::from(err.to_string()));
                 drop(guard);
                 let _ = tx.send(Some(outcome));
             });
@@ -309,8 +298,8 @@ impl Ca {
             .ok()
             .and_then(|guard| guard.clone());
         match outcome {
-            Some(LeafOutcome::Ready(leaf)) => Ok(leaf),
-            Some(LeafOutcome::Failed(msg)) => Err(CaError::invalid(msg.as_ref())),
+            Some(Ok(leaf)) => Ok(leaf),
+            Some(Err(msg)) => Err(CaError::invalid(msg.as_ref())),
             None => Err(CaError::invalid("leaf signing did not finish")),
         }
     }
@@ -554,10 +543,6 @@ impl Authority {
 
     pub fn resources_dir(&self) -> std::path::PathBuf {
         self.dir().join("resources")
-    }
-
-    pub fn store_path(&self) -> std::path::PathBuf {
-        self.dir().join("store.json")
     }
 
     pub fn home(&self) -> &Arc<HomeDir> {

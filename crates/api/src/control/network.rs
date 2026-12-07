@@ -1,6 +1,7 @@
 use concord_engine::UsageMeasure;
 use concord_proto::ApiError;
 use concord_proto::types::*;
+use futures_util::StreamExt;
 
 use super::{Control, core_error};
 use crate::convert;
@@ -131,7 +132,7 @@ impl Control {
         &self,
         _params: DnsWatchParams,
     ) -> Result<Subscription<Empty, DnsEntry>, ApiError> {
-        let events = streams::map_stream(self.bus.watch_dns(), |entry| entry);
+        let events = self.bus.watch_dns().boxed();
         Ok(Subscription::new(None, events))
     }
 
@@ -139,7 +140,7 @@ impl Control {
         &self,
         _params: RouteWatchParams,
     ) -> Result<Subscription<RouteStamp, RouteStamp>, ApiError> {
-        let events = streams::map_stream(self.bus.watch_route(), |stamp| stamp);
+        let events = self.bus.watch_route().boxed();
         let stamp = convert::route_stamp(self.engine.route_view());
         Ok(Subscription::new(Some(stamp), events))
     }
