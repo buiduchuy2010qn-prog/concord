@@ -34,8 +34,19 @@ windows-sys = { workspace = true, features = [
     "Win32_Storage_FileSystem",
 ] }
 
+[build-dependencies]
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[target.'cfg(unix)'.build-dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
 [dev-dependencies]
+serde_json = { workspace = true }
 tempfile = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true, features = ["fs"] }
 
 [lints]
 workspace = true

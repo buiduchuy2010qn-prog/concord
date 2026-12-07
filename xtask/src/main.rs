@@ -2,6 +2,7 @@ mod bench;
 mod commits;
 #[cfg(test)]
 mod default_features;
+mod dist;
 #[cfg(test)]
 mod doc_paths;
 mod go;
@@ -46,13 +47,14 @@ fn main() -> ExitCode {
         Some("mihomo-keys") => mihomo_keys::run(args.next().as_deref()),
         Some("check-interop-peers") => interop_peers::check(),
         Some("check-go") => go::check(),
+        Some("dist") => dist::run(args.collect()),
         Some("test-h2") => h2_tests::run(),
         Some("public-suffix") => public_suffix::run(),
         Some("module-corpus") => module_corpus::run(),
         _ => Err(
             "usage: xtask check-layers | schema [--check] | check-size <file> <max-bytes> \
              | check-commits <git log revisions> | mihomo-keys <mihomo checkout> | check-interop-peers | check-go \
-             | test-h2 | public-suffix | module-corpus | bench [--quick|--full] [--base <rev>|--no-baseline] [--mihomo <path>] [concord-bench run options]"
+             | test-h2 | public-suffix | module-corpus | dist --target <triple> --out <dir> | bench [--quick|--full] [--base <rev>|--no-baseline] [--mihomo <path>] [concord-bench run options]"
                 .to_string(),
         ),
     };

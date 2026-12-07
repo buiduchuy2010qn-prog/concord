@@ -11,9 +11,17 @@ use sha2::{Digest, Sha256};
 
 use crate::LoadError;
 
-/// `CONCORD_TSNET_SHA256` when Concord was built; unset in development and `concord run`, where
-/// the library loads unchecked.
-const PINNED: Option<&str> = option_env!("CONCORD_TSNET_SHA256");
+/// `CONCORD_TSNET_SHA256` when Concord was built: `build.rs` sets it for a `CONCORD_TSNET_REQUIRED`
+/// build, to nothing where the library cannot be swapped; else the host, whose empty value
+/// `build.rs` refuses. Unset in development, where the library loads unchecked.
+const PINNED: Option<&str> = pin(option_env!("CONCORD_TSNET_SHA256"));
+
+const fn pin(variable: Option<&str>) -> Option<&str> {
+    match variable {
+        Some(pin) if !pin.is_empty() => Some(pin),
+        _ => None,
+    }
+}
 #[cfg(any(not(target_os = "linux"), test))]
 const STAGE_PREFIX: &str = "concord-tsnet-";
 
@@ -275,6 +283,13 @@ fn private_dir(dir: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_the_build_script_leaves_empty_is_no_pin() {
+        assert_eq!(pin(Some("")), None);
+        assert_eq!(pin(None), None);
+        assert_eq!(pin(Some("ab")), Some("ab"));
+    }
 
     #[test]
     fn a_library_that_does_not_match_its_pin_is_refused() {

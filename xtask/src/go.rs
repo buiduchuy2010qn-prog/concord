@@ -1,6 +1,6 @@
-//! `xtask check-go`: the Go half of `concord-tsnet` (`crates/tsnet/go`), which cargo does not
-//! build: `gofmt`, `go vet` with and without the `ctstest` tag, and its tests, which drive the
-//! library through cgo. A machine without `go` skips them and says so.
+//! `xtask check-go`: the checks of the Go half of `concord-tsnet` (`crates/tsnet/go`) that
+//! building it does not run: `gofmt`, `go vet` with and without the `ctstest` tag, and its tests,
+//! which drive the library through cgo. A machine without `go` skips them and says so.
 
 use std::io;
 use std::path::Path;

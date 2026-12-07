@@ -9,8 +9,56 @@ cargo build --release -p concord-desktop   # target/release/concord
 ```
 
 Release uses fat LTO over BoringSSL and aws-lc and takes minutes; build it only when the release binary is what you
-need (size, speed, a bench). Android's `libconcord.so` is built by FlClash's `cargoCore` Gradle task with the NDK
-environment it sets up; the variables a host sets are in `embedding.md`.
+need (size, speed, a bench). A host takes a release build, Android's `libconcord.so` included, from
+`cargo xtask dist` (below); the variables it sets are in `embedding.md`.
+
+### The Tailscale Library
+
+`crates/tsnet/build.rs` builds `crates/tsnet/go` into its `OUT_DIR` whenever cargo runs it, for `check` and `clippy`
+too. It takes the Go release go.mod's `toolchain` line names (`GO`, else `go` on PATH) and a C compiler for cgo:
+clang on macOS, MinGW on Windows (`gcc`, or `aarch64-w64-mingw32-clang` on Arm), `CC_<target>` (one program, by path
+or on PATH, with no arguments) or the host's `cc` elsewhere. On macOS the compiler is always `clang`, whatever
+`CC_<target>` says. A `CC_<target>` whose path is not UTF-8 is refused, since cgo's `CC` cannot carry it. Without them it warns and Concord builds without the
+library; after installing one, `touch crates/tsnet/build.rs`, as cargo does not see an outside change.
+`CONCORD_TSNET_REQUIRED=1` makes that a failure.
+Cargo reruns it when `crates/tsnet/go` or a directory go.mod replaces a module with changes; go's cache does the
+rest. A changed `PATH` alone does not rerun a successful build: name another compiler with `CC_<target>` (not on
+Windows, where cgo's MinGW compiler is fixed: after changing it, `touch crates/tsnet/build.rs`).
+
+Cargo asks a build script to write only under `OUT_DIR`. This one also lets go use the user's own caches and
+telemetry files: `GOCACHE` and `GOMODCACHE`, which are content addressed (go.sum verifies modules), safe to share
+and costly to repeat (each build unit with its own caches compiles for about 20 s more and writes about 0.8 GB), and
+the local counter files of `go telemetry`, in the mode the user chose. Everything temporary stays in `OUT_DIR`.
+
+A development build leaves the library in `OUT_DIR`. To run with it, take the path from cargo and restart the core
+after replacing it, since it is loaded once per process:
+
+```sh
+lib=$(cargo build -p concord-desktop --message-format=json | jq -r 'select(.reason == "build-script-executed"
+  and (.package_id | contains("#concord-tsnet@")))
+  | .out_dir + "/" + (.env[] | select(.[0] == "CONCORD_TSNET_LIBRARY") | .[1])')
+CONCORD_TSNET_LIB="$lib" target/debug/concord <arguments>
+```
+
+### Release Builds For A Host
+
+```sh
+cargo run --locked --target <host triple> -p xtask -- dist --target <triple> --out <dir>
+```
+
+builds the core for `<triple>` in the release profile with the library required, and puts both in `<dir>` with
+`dist.json`: the target, the core's version, each file's name and SHA-256, whether the core pins the library
+(everywhere but Android, whose package nothing can be swapped into), and the files and directories to watch. `<dir>`
+belongs to one run at a time, and a run whose old manifest was removed leaves no `dist.json` unless it completes (the manifest is renamed into
+place last). A file already in `<dir>` is kept, with its modification time, only if it is a regular file with the staged file's bytes and, on Unix, its permissions; otherwise it is replaced. It remaps the home, workspace, cargo and
+toolchain paths out of the binaries (`--remap <dir>=<name>` adds the host's own), defines `NDEBUG` for the C
+dependencies, and links the file `--macos-info-plist` names into the macOS executable. It tells the two build
+scripts what it asks for through one variable, `CONCORD_DIST_RELEASE`: set (to the plist's absolute path, or empty for
+none), the build is a release one that requires the library, and the host's own `CONCORD_TSNET_REQUIRED` and
+`CONCORD_MACOS_INFO_PLIST` are not read, in whatever form a cargo config gives them. Hosts do not set it themselves. The host passes what is its
+own: `CONCORD_PRODUCT_NAME`, `MACOSX_DEPLOYMENT_TARGET`, and for Android the NDK compiler variables. Two runs that
+share a cargo target directory and a triple, with different product names or plists, must not overlap: one could
+take the other's executable.
 
 Windows compiles BoringSSL from source with CMake, the MSVC build tools and LLVM (`libclang` for bindgen), plus NASM
 for `x86_64-pc-windows-msvc`, or `clang-cl` and Ninja for `aarch64-pc-windows-msvc` (its assembly is `.S`, which the

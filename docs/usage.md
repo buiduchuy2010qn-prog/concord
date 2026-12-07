@@ -18,6 +18,11 @@ On Windows the build compiles BoringSSL from source and also needs:
 - NASM on x86_64;
 - `clang-cl` and Ninja on ARM64.
 
+The Tailscale node is a Go library the build makes with the executable: cargo leaves it in the build's `OUT_DIR`,
+and `cargo xtask dist` puts it beside the core. It needs the Go release named by the `toolchain`
+line of `crates/tsnet/go/go.mod` and a C compiler for cgo (clang on macOS, MinGW on Windows). Without them the build
+warns and Concord runs without Tailscale.
+
 Android's `libconcord.so` is built by the embedding application with the Android NDK.
 
 ## Running

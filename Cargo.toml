@@ -83,6 +83,7 @@ arc-swap = "1.9.3"
 dashmap = "6"
 socket2 = { version = "0.6.5", features = ["all"] }
 libc = "0.2"
+rustix = "1"
 libloading = "0.9"
 tikv-jemallocator = { version = "0.7.0", default-features = false }
 tikv-jemalloc-sys = { version = "0.7.1", default-features = false }
