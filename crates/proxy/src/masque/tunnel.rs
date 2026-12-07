@@ -1,8 +1,10 @@
 use std::io;
 use std::sync::Arc;
 
+use bytes::BytesMut;
 use concord_common::{BoxRead, BoxStream, BoxWrite, DialCx, Tasks};
-use gotatun::packet::PacketBufPool;
+use concord_netstack::icmp;
+use gotatun::packet::{Packet, PacketBufPool};
 use gotatun::tun::{IpRecv, IpSend};
 use tokio::io::AsyncReadExt;
 use tokio::task::JoinHandle;
@@ -89,6 +91,7 @@ impl Tunnel {
 enum Operation {
     SendH3 {
         outgoing: StackRecv,
+        incoming: StackSend,
         write: BoxWrite,
         client: Arc<Client>,
         id: u64,
@@ -131,13 +134,14 @@ async fn drive(task: Task) {
         Task::Io { operation, stop } => match operation {
             Operation::SendH3 {
                 outgoing,
+                incoming,
                 write,
                 client,
                 id,
             } => {
                 tokio::select! {
                     () = stop.cancelled() => {}
-                    _ = send_h3(outgoing, &client, id) => { stop.cancel(); }
+                    _ = send_h3(outgoing, &incoming, &client, id) => { stop.cancel(); }
                 }
                 drop(write);
             }
@@ -220,6 +224,7 @@ fn h3_operations(
 ) -> (Operation, Operation) {
     let send = Operation::SendH3 {
         outgoing,
+        incoming: incoming.clone(),
         write,
         client: client.clone(),
         id,
@@ -257,7 +262,12 @@ async fn drain(read: &mut (impl tokio::io::AsyncRead + Unpin)) -> io::Result<()>
     }
 }
 
-async fn send_h3(mut outgoing: StackRecv, client: &Client, id: u64) -> io::Result<()> {
+pub(super) async fn send_h3(
+    mut outgoing: StackRecv,
+    incoming: &StackSend,
+    client: &Client,
+    id: u64,
+) -> io::Result<()> {
     let mut pool: PacketBufPool = PacketBufPool::new(0);
     loop {
         for packet in outgoing.recv(&mut pool).await? {
@@ -268,7 +278,11 @@ async fn send_h3(mut outgoing: StackRecv, client: &Client, id: u64) -> io::Resul
             let Some(limit) = client.quic.conn.max_datagram_size() else {
                 return Err(io::Error::other("MASQUE peer disabled QUIC datagrams"));
             };
-            if packet.len() + datagram::header_len(id)? > limit {
+            let header = datagram::header_len(id)?;
+            if packet.len() + header > limit {
+                if let Some(too_big) = packet_too_big(&packet, limit, header) {
+                    incoming.offer(too_big);
+                }
                 continue;
             }
             datagram::encode(id, packet.buf_mut())?;
@@ -279,6 +293,15 @@ async fn send_h3(mut outgoing: StackRecv, client: &Client, id: u64) -> io::Resul
             }
         }
     }
+}
+
+/// Reports Quinn's current datagram `limit` less the datagram `header`, where connect-ip-go
+/// reports 1280 whatever the limit (`conn.go:57`, `:369`).
+fn packet_too_big(packet: &[u8], limit: usize, header: usize) -> Option<Packet> {
+    let mut buf = BytesMut::zeroed(icmp::PACKET_TOO_BIG_MAX);
+    let len = icmp::build_packet_too_big(&mut buf, packet, limit.saturating_sub(header))?;
+    buf.truncate(len);
+    Some(Packet::from_bytes(buf))
 }
 
 async fn recv_h3(mut incoming: StackSend, client: &Client, id: u64) -> io::Result<()> {

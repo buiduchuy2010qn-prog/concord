@@ -21,7 +21,7 @@ use crate::readiness::SocketOwner;
 use crate::seq::Seq;
 use crate::stream::{ConnId, NetStream, Notifier, Shared};
 use crate::tcp::{Egress, Output, Tcb, TcpConfig, Wakes};
-use crate::wire::{DropReason, TcpSegment, parse_tcp};
+use crate::wire::{DropReason, IpView, TcpSegment, parse_tcp};
 
 pub use arrival::TcpArrival;
 use arrival::send_rst_raw;
@@ -420,6 +420,26 @@ impl TcpStack {
             Ok(arrival) => arrival.deliver(egress, admit, gather),
             Err(reason) => TcpInput::Dropped(reason),
         }
+    }
+
+    /// Hands an ICMP error to the connection whose segment it quotes. False when `view` is
+    /// not an ICMP error about TCP, which leaves it to the host.
+    pub fn icmp_error(&mut self, view: &IpView<'_>, egress: &mut dyn Egress) -> bool {
+        let Some((error, quoted)) = crate::icmp::parse_error(view) else {
+            return false;
+        };
+        self.flush_inline(egress);
+        let Some(&index) = self.by_addr.get(&(quoted.local, quoted.remote)) else {
+            return true;
+        };
+        let id = self.id_of(index);
+        let Some(mut conn) = self.take(id) else {
+            return true;
+        };
+        conn.tcb
+            .on_icmp_error(error, quoted.seq, &mut conn.shared.lock(), &mut self.wakes);
+        self.settle(id, conn, egress);
+        true
     }
 
     pub(super) fn lookup_tcp<'a>(

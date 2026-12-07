@@ -40,6 +40,7 @@ fn stack() -> Wired {
         &crate::testing::test_tasks(),
     );
     wired.stack.serve_tcp_echo(7);
+    wired.stack.serve_tcp_count(9);
     wired.stack.serve_udp(7, |data| Some(data.to_vec()));
     wired.stack.serve_udp(53, dns_answer);
     wired

@@ -166,11 +166,11 @@ fn martian_v6(src: Ipv6Addr, dst: Ipv6Addr) -> bool {
         || dst.to_ipv4_mapped().is_some()
 }
 
-fn kind_of(proto: u8) -> Result<L4Kind, DropReason> {
+fn kind_of(proto: u8, icmp: u8) -> Result<L4Kind, DropReason> {
     match proto {
         PROTO_TCP => Ok(L4Kind::Tcp),
         PROTO_UDP => Ok(L4Kind::Udp),
-        PROTO_ICMP | PROTO_ICMPV6 => Ok(L4Kind::Icmp),
+        _ if proto == icmp => Ok(L4Kind::Icmp),
         _ => Err(DropReason::Unsupported),
     }
 }
@@ -229,7 +229,7 @@ fn parse_v4(packet: &[u8]) -> Result<Parsed<'_>, DropReason> {
     Ok(Parsed::Packet(IpView {
         src: IpAddr::V4(src),
         dst: IpAddr::V4(dst),
-        kind: kind_of(proto)?,
+        kind: kind_of(proto, PROTO_ICMP)?,
         l4: payload,
         packet,
     }))
@@ -275,7 +275,7 @@ fn parse_v6(packet: &[u8]) -> Result<Parsed<'_>, DropReason> {
     Ok(Parsed::Packet(IpView {
         src: IpAddr::V6(src),
         dst: IpAddr::V6(dst),
-        kind: kind_of(next)?,
+        kind: kind_of(next, PROTO_ICMPV6)?,
         l4: packet.get(IPV6_HEADER..).ok_or(DropReason::Malformed)?,
         packet,
     }))

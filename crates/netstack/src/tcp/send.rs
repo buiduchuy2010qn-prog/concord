@@ -21,6 +21,12 @@ pub(crate) enum Output {
     Spent,
 }
 
+pub(super) enum Resent {
+    Window,
+    Full,
+    Sent(Seq),
+}
+
 impl Tcb {
     fn segment_options(&mut self, now: u64, syn: bool, payload: usize) -> TcpOptions {
         let mut options = TcpOptions::default();
@@ -204,6 +210,7 @@ impl Tcb {
         let mut on_full = Output::Blocked;
         let done = self.output_inner(now, state, egress, &mut on_full);
         self.sync_sent(state);
+        self.update_persist(now, state);
         if done { Output::Done } else { on_full }
     }
 
@@ -294,28 +301,73 @@ impl Tcb {
             if self.pace_blocked(now) {
                 break;
             }
-            let mut flags = FLAG_ACK;
-            if seg.fin {
-                flags |= FLAG_FIN;
+            match self.resend(index - 1, false, now, state, egress) {
+                Resent::Window => break,
+                Resent::Full => return false,
+                Resent::Sent(_) => *on_full = Output::Spent,
             }
-            if !self.emit(egress, state, seg.start, seg.payload(), flags, now) {
-                return false;
-            }
-            *on_full = Output::Spent;
-            self.advance_pacing(now, len, 1);
-            let stamp = self.stamp(now);
-            if let Some(stored) = self.sent.get_mut(index - 1) {
-                stored.retrans = true;
-                stored.sent_at = now;
-                stored.stamp = stamp;
-            }
-            self.retrans_bytes += len;
-            if self.phase == Phase::Recovery {
-                self.prr_out += len;
-            }
-            self.rto_at.get_or_insert(now + self.rto());
         }
         true
+    }
+
+    /// Resends what of the record at `index` fits the path and the peer's window. Unless
+    /// `probe`, the record is split there and only the part sent counts as retransmitted.
+    pub(super) fn resend(
+        &mut self,
+        index: usize,
+        probe: bool,
+        now: u64,
+        state: &mut SharedState,
+        egress: &mut dyn Egress,
+    ) -> Resent {
+        let Some(seg) = self.sent.get(index).copied() else {
+            return Resent::Window;
+        };
+        let (payload, fin) = self.sendable(seg.start, seg.end, seg.fin, self.payload_room(0));
+        if payload == 0 && !fin {
+            return Resent::Window;
+        }
+        let end = seg.start + payload + u32::from(fin);
+        let flags = if fin { FLAG_ACK | FLAG_FIN } else { FLAG_ACK };
+        if !self.emit(egress, state, seg.start, payload as usize, flags, now) {
+            return Resent::Full;
+        }
+        self.rto_at = Some(now + self.rto());
+        if probe {
+            return Resent::Sent(end);
+        }
+        if end != seg.end {
+            self.sent.insert(index + 1, Sent { start: end, ..seg });
+        }
+        let len = end.since(seg.start);
+        self.advance_pacing(now, len, 1);
+        let stamp = self.stamp(now);
+        if let Some(stored) = self.sent.get_mut(index) {
+            stored.end = end;
+            stored.fin = fin;
+            stored.retrans = true;
+            stored.sent_at = now;
+            stored.stamp = stamp;
+        }
+        self.retrans_bytes += len;
+        if self.phase == Phase::Recovery {
+            self.prr_out += len;
+        }
+        Resent::Sent(end)
+    }
+
+    /// How much of `[start, end)` the peer's window and `room` payload bytes let go, and
+    /// whether the FIN at its end, if `fin`, goes with it.
+    pub(super) fn sendable(&self, start: Seq, end: Seq, fin: bool, room: u32) -> (u32, bool) {
+        let window_end = self.snd_una + self.snd_wnd;
+        let span = if start.lt(window_end) {
+            window_end.since(start)
+        } else {
+            0
+        };
+        let data = end.since(start) - u32::from(fin);
+        let payload = data.min(span).min(room);
+        (payload, fin && payload == data && payload < span)
     }
 
     fn send_new(
@@ -343,13 +395,13 @@ impl Tcb {
                 }
                 break;
             }
-            let window_end = self.snd_una + self.snd_wnd;
-            let by_window = window_end.since(self.snd_nxt);
-            let mut len = unsent.min(frame).min(by_window);
-            if unsent > 0 && len == 0 {
-                if self.snd_una == self.snd_nxt && self.persist_at.is_none() {
-                    self.persist_at = Some(now + self.rto());
-                }
+            let (mut len, fin_fits) = self.sendable(
+                self.snd_nxt,
+                queued_end + u32::from(fin_ready),
+                fin_ready,
+                frame,
+            );
+            if len == 0 && !fin_fits {
                 break;
             }
             let inflight = self.inflight();
@@ -363,7 +415,7 @@ impl Tcb {
                     len = (open / room * room).max(room);
                 }
             }
-            let fin = fin_ready && len == unsent;
+            let fin = fin_fits && len == unsent;
             let mut flags = FLAG_ACK;
             if len > 0 && len == unsent {
                 flags |= FLAG_PSH;

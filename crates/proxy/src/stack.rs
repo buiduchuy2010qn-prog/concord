@@ -180,9 +180,13 @@ impl Inner {
                     }
                 }
             }
-            // Pings to the stack's own address, as the peer's `ping` of this node expects.
             L4Kind::Icmp if [self.v4, self.v6].contains(&Some(view.dst)) => {
-                self.tx.out().send(&mut |buf| build_echo_reply(buf, view));
+                self.tcp.flush(gather);
+                let mut out = self.tx.out();
+                if !self.tcp.icmp_error(view, &mut out) {
+                    // Pings of the stack's own address, as the peer's `ping` expects.
+                    out.send(&mut |buf| build_echo_reply(buf, view));
+                }
             }
             L4Kind::Icmp => {}
         }
@@ -298,8 +302,24 @@ pub struct Wired {
     pub rx_return: RxReturn,
 }
 
+#[derive(Clone)]
 pub struct StackSend {
     tx: mpsc::Sender<Packet>,
+}
+
+impl StackSend {
+    /// Queues `packet` for the stack without waiting; a full queue drops it.
+    pub(crate) fn offer(&self, packet: Packet) {
+        let _ = self.tx.try_send(packet);
+    }
+}
+
+#[cfg(test)]
+impl StackSend {
+    pub(crate) fn channel(capacity: usize) -> (Self, mpsc::Receiver<Packet>) {
+        let (tx, rx) = mpsc::channel(capacity);
+        (Self { tx }, rx)
+    }
 }
 
 impl IpSend for StackSend {

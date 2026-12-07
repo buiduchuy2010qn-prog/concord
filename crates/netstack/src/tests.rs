@@ -11,6 +11,7 @@ use crate::wire::{
 use crate::{Admit, Congestion, Egress, NetStream, StackConfig, TcpInput, TcpStack};
 
 mod acceptance;
+mod icmp;
 mod timers;
 mod zero_window;
 
@@ -344,6 +345,11 @@ struct Link {
     /// Hands the server each step's segments as one batch, as the TUN driver does.
     batched: bool,
     congestion: Congestion,
+    /// Client packets longer than this go no further; the client gets a Packet Too Big.
+    path_mtu: Option<usize>,
+    too_big: usize,
+    /// Refused client segments whose payload and timestamp alone fit the path.
+    too_big_by_options: usize,
 }
 
 impl Link {
@@ -361,6 +367,9 @@ impl Link {
             delivered: Vec::new(),
             batched: false,
             congestion: Congestion::Cubic,
+            path_mtu: None,
+            too_big: 0,
+            too_big_by_options: 0,
         }
     }
 
@@ -430,6 +439,10 @@ impl Link {
             let mut batch = Vec::new();
             for packet in wire {
                 moved = true;
+                if to_server && self.path_mtu.is_some_and(|mtu| packet.len() > mtu) {
+                    self.refuse(&packet, self.path_mtu.unwrap());
+                    continue;
+                }
                 let roll = self.rng.next() % 1000;
                 let is_syn = parse_packet(&packet)
                     .ok()
@@ -460,6 +473,36 @@ impl Link {
             }
         }
         moved
+    }
+}
+
+impl Link {
+    fn refuse(&mut self, packet: &[u8], mtu: usize) {
+        let Ok(Parsed::Packet(view)) = parse_packet(packet) else {
+            panic!("stack emitted a bad packet");
+        };
+        let seg = parse_tcp(view.l4).unwrap();
+        let timestamped = packet.len() - view.l4.len() + 32 + seg.payload.len();
+        if timestamped <= mtu {
+            self.too_big_by_options += 1;
+        }
+        self.packet_too_big(packet, mtu);
+    }
+
+    /// Hands the client the Packet Too Big a hop with `mtu` returns for `packet`.
+    fn packet_too_big(&mut self, packet: &[u8], mtu: usize) {
+        let mut icmp = vec![0; crate::icmp::PACKET_TOO_BIG_MAX];
+        let len = crate::icmp::build_packet_too_big(&mut icmp, packet, mtu).unwrap();
+        icmp.truncate(len);
+        self.icmp_to_client(&icmp);
+        self.too_big += 1;
+    }
+
+    fn icmp_to_client(&mut self, icmp: &[u8]) {
+        let Ok(Parsed::Packet(view)) = parse_packet(icmp) else {
+            panic!("bad ICMP packet");
+        };
+        assert!(self.client.icmp_error(&view, &mut self.to_server));
     }
 }
 

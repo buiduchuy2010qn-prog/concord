@@ -115,6 +115,38 @@ async fn masque_initial_path_mtu_drops_large_udp_without_shrinking_the_ip_stack(
 }
 
 #[tokio::test]
+async fn masque_initial_path_mtu_resends_a_tcp_upload_at_the_datagram_limit() {
+    let server = fixture::h3_server(false, 200).await;
+    let mut config = config(&server, "h3");
+    // Hold Quinn at its initial 1242-byte path, under the stack's 1280-byte packets.
+    let crate::quic::LinkTransport::Fixed(ref mut transport) = config.link.transport else {
+        panic!("masque link uses a fixed transport");
+    };
+    Arc::get_mut(transport).unwrap().mtu_discovery_config(None);
+    let env = test_env();
+    let cx = DialCx::new(&env, Initiator::Direct, None);
+    let tunnel = Tunnel::connect(&config, &cx).await.unwrap();
+    let mut conn = tunnel
+        .stack
+        .connect_tcp(
+            "10.8.0.1:9".parse().unwrap(),
+            crate::stack::Congestion::Cubic,
+        )
+        .unwrap();
+    let upload = vec![7u8; 64 << 10];
+    let count = tokio::time::timeout(Duration::from_secs(10), async {
+        conn.write_all(&upload).await.unwrap();
+        conn.shutdown().await.unwrap();
+        let mut count = [0u8; 8];
+        conn.read_exact(&mut count).await.unwrap();
+        u64::from_be_bytes(count)
+    })
+    .await
+    .expect("the upload black-holed at the datagram limit");
+    assert_eq!(count, upload.len() as u64);
+}
+
+#[tokio::test]
 async fn masque_cancelled_pending_write_does_not_credit_the_new_short_buffer() {
     let gate = Arc::new(tokio::sync::Notify::new());
     let server = fixture::h3_server_options(
@@ -457,5 +489,69 @@ async fn masque_ip_teardown_and_reset_end_tasks_without_errors() {
         );
         drop(_guard);
         drop(server);
+    }
+}
+
+#[tokio::test]
+async fn masque_send_h3_answers_an_oversized_packet_with_the_clients_datagram_limit() {
+    let server = fixture::h3_server(false, 200).await;
+    let mut config = config(&server, "h3");
+    let crate::quic::LinkTransport::Fixed(ref mut transport) = config.link.transport else {
+        panic!("masque link uses a fixed transport");
+    };
+    Arc::get_mut(transport).unwrap().mtu_discovery_config(None);
+    let env = test_env();
+    let cx = DialCx::new(&env, Initiator::Direct, None);
+    let client = h3::Client::connect(&config, &cx).await.unwrap();
+    let id = client
+        .request(&config, None)
+        .await
+        .unwrap()
+        .id()
+        .into_inner();
+    let Wired {
+        stack: local,
+        send: _inbound,
+        recv: outgoing,
+        driver: _driver,
+        ..
+    } = Stack::start(
+        &StackConfig {
+            addrs: vec!["10.8.0.2".parse().unwrap(), "fd08::2".parse().unwrap()],
+            mtu: 9000,
+            gso: false,
+        },
+        &crate::testing::test_tasks(),
+    );
+    let (incoming, mut injected) = crate::stack::StackSend::channel(8);
+    let sending = client.clone();
+    let _sender =
+        tokio::spawn(
+            async move { super::tunnel::send_h3(outgoing, &incoming, &sending, id).await },
+        );
+    let limit = client.quic.conn.max_datagram_size().unwrap();
+    let header = super::datagram::header_len(id).unwrap();
+
+    let port = local.bind_udp().unwrap();
+    for target in ["10.9.0.1:7", "[fd09::1]:7"] {
+        let target: SocketAddr = target.parse().unwrap();
+        poll_fn(|cx| port.poll_send_to(cx, &[42; 1400], target))
+            .await
+            .unwrap();
+        let too_big = tokio::time::timeout(Duration::from_secs(2), injected.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let view = concord_netstack::wire::parse_ip(&too_big).unwrap();
+        let mtu = if target.is_ipv4() {
+            usize::from(u16::from_be_bytes([view.l4[6], view.l4[7]]))
+        } else {
+            u32::from_be_bytes([view.l4[4], view.l4[5], view.l4[6], view.l4[7]]) as usize
+        };
+        assert_eq!(
+            mtu,
+            limit - header,
+            "{target}: limit {limit}, header {header}"
+        );
     }
 }

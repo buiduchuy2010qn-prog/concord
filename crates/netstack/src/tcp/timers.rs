@@ -2,8 +2,9 @@ use std::io;
 
 use crate::cc::{CLOCK_GRANULARITY, MAX_RTO};
 use crate::stream::SharedState;
-use crate::wire::{FLAG_ACK, FLAG_FIN};
+use crate::wire::FLAG_ACK;
 
+use super::send::Resent;
 use super::{
     Egress, KEEPALIVE_IDLE, KEEPALIVE_INTERVAL, KEEPALIVE_PROBES, Phase, Probe, Sent, State, Tcb,
     Wakes,
@@ -120,9 +121,7 @@ impl Tcb {
             if self.emit(egress, state, probe, 0, FLAG_ACK, now) {
                 self.backoff += 1;
             }
-            if self.snd_wnd == 0 {
-                self.persist_at = Some(now + self.rto());
-            }
+            self.update_persist(now, state);
         }
         if self.reorder_at.is_some_and(|at| at <= now) {
             self.reorder_at = None;
@@ -148,13 +147,11 @@ impl Tcb {
             return;
         }
         let queued_end = self.send_base + state.send.len() as u32;
-        let unsent = queued_end.since(self.snd_nxt);
-        let by_window = (self.snd_una + self.snd_wnd).since(self.snd_nxt);
-        let room = self.payload_room(0);
-        if unsent > 0 && by_window > 0 {
-            let len = unsent.min(room).min(by_window);
+        let (len, _) = self.sendable(self.snd_nxt, queued_end, false, self.payload_room(0));
+        if len > 0 {
             let start = self.snd_nxt;
             if self.emit(egress, state, start, len as usize, FLAG_ACK, now) {
+                self.rto_at = Some(now + self.rto());
                 self.advance_pacing(now, len, 1);
                 let stamp = self.stamp(now);
                 self.sent.push_back(Sent {
@@ -174,19 +171,38 @@ impl Tcb {
                     retrans: false,
                 });
             }
-        } else if let Some(last) = self.sent.iter().rev().find(|s| !s.sacked).copied() {
-            let mut flags = FLAG_ACK;
-            if last.fin {
-                flags |= FLAG_FIN;
-            }
-            if self.emit(egress, state, last.start, last.payload(), flags, now) {
-                self.probe = Some(Probe {
-                    end: last.end,
-                    retrans: true,
-                });
-            }
+        } else if let Some(index) = self.sent.iter().rposition(|s| !s.sacked)
+            && let Resent::Sent(end) = self.resend(index, true, now, state, egress)
+        {
+            self.probe = Some(Probe { end, retrans: true });
         }
-        self.rto_at = Some(now + self.rto());
+    }
+
+    /// Owns the persist deadline: it runs, alone, while the peer's window is closed and a
+    /// sequence number is in flight or still to send; otherwise it goes, and data in flight
+    /// gets its retransmission timer back.
+    pub(super) fn update_persist(&mut self, now: u64, state: &SharedState) {
+        if matches!(
+            self.state,
+            State::Closed | State::SynSent | State::SynReceived
+        ) {
+            return;
+        }
+        let queued_end = self.send_base + state.send.len() as u32;
+        let waiting = self.snd_una != self.snd_nxt
+            || self.snd_nxt.lt(queued_end)
+            || (state.write_closed && self.fin_seq.is_none());
+        if self.snd_wnd == 0 && waiting {
+            self.rto_at = None;
+            self.probe_at = None;
+            self.persist_at.get_or_insert(now + self.rto());
+            return;
+        }
+        self.persist_at = None;
+        if self.snd_una != self.snd_nxt && self.rto_at.is_none() {
+            self.rto_at = Some(now + self.rto());
+            self.arm_probe(now);
+        }
     }
 
     fn on_rto(&mut self, now: u64, state: &mut SharedState, wakes: &mut Wakes) {

@@ -6,6 +6,7 @@ mod buffer;
 mod cc;
 mod engine;
 pub mod frag;
+pub mod icmp;
 mod readiness;
 mod seq;
 mod stream;

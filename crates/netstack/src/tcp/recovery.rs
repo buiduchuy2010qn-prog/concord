@@ -29,7 +29,6 @@ impl Tcb {
             return false;
         }
         if window > 0 && self.snd_wnd == 0 {
-            self.persist_at = None;
             self.backoff = 0;
         }
         let changed = window != self.snd_wnd;
@@ -152,6 +151,7 @@ impl Tcb {
             self.rto_at = Some(now + self.rto());
             self.arm_probe(now);
         }
+        self.update_persist(now, state);
         self.on_fin_acked(now, state, wakes);
         AckOutcome::Continue
     }
