@@ -1115,15 +1115,16 @@ mod tests {
             mesh.reconcile(ReconcileGoal::EnsureRunning(spec)).await,
             ReconcileOutcome::Applied
         );
+        let slot = mesh.inner.active.load_full();
+        let mut events = slot.watch();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while spawned.load(Ordering::SeqCst) == 0
-                || !mesh.inner.active.load().is_phase_running()
-            {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+            while !slot.is_phase_running() {
+                events.changed().await.unwrap();
             }
         })
         .await
         .unwrap();
+        let generation = slot.view().generation;
 
         let mut updated = sample_spec(&mesh, true).await;
         updated.sock_opts.routing_mark = Some(99);
@@ -1131,7 +1132,11 @@ mod tests {
             mesh.reconcile(ReconcileGoal::EnsureRunning(updated)).await,
             ReconcileOutcome::Applied
         );
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        // A restart would commit a new generation, or a new slot, before reconcile returns.
+        let kept = mesh.inner.active.load_full();
+        assert!(kept.same_slot(&slot));
+        assert_eq!(kept.view().generation, generation);
+        assert!(kept.is_phase_running());
         assert_eq!(spawned.load(Ordering::SeqCst), 1);
         assert_eq!(dropped.load(Ordering::SeqCst), 0);
 
@@ -2915,7 +2920,7 @@ mod tests {
             tracked.tasks.clone(),
         );
         let gen_env = GenerationEnv::new(test_env(), SockOpts::default());
-        let (mut attempt, node_tasks, _) = Attempt::new_for_unit(1, &tracked.tasks);
+        let (mut attempt, node_tasks) = Attempt::new_for_unit(1, &tracked.tasks);
         let ApplyResult::Started { generation, .. } = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
             gen_env: gen_env.clone(),

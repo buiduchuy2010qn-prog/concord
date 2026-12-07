@@ -135,7 +135,7 @@ impl TestSlotClaims {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (attempt, _node_tasks, _node_tracker) = Attempt::new_for_unit(1, &tasks);
+        let (attempt, _node_tasks) = Attempt::new_for_unit(1, &tasks);
         let env = crate::testing::test_env();
         let generation = match slot.apply(SlotEvent::Start(StartRequest {
             attempt,

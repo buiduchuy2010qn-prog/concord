@@ -561,14 +561,6 @@ impl Tunnel {
         self.stack_id
     }
 
-    pub(super) fn admit_publish_rev(&self, rev: u64) -> Result<(), GateReject> {
-        self.node.admit_publish_rev(rev)
-    }
-
-    #[expect(
-        dead_code,
-        reason = "the Gate 3 caller in outbound.rs lands with its migration"
-    )]
     pub(super) fn while_open<R>(&self, f: impl FnOnce() -> R) -> Result<R, GateReject> {
         self.node.while_open(f)
     }
@@ -715,7 +707,7 @@ pub(crate) mod tests {
             tracked.tasks.clone(),
         );
         let gen_env = GenerationEnv::new(env, concord_common::SockOpts::default());
-        let (mut attempt, node_tasks, _) = Attempt::new_for_unit(1, &tracked.tasks);
+        let (mut attempt, node_tasks) = Attempt::new_for_unit(1, &tracked.tasks);
         let ApplyResult::Started { generation, .. } = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
             gen_env: gen_env.clone(),
@@ -768,7 +760,7 @@ pub(crate) mod tests {
             tasks.clone(),
         );
         let gen_env = GenerationEnv::new(test_env(), concord_common::SockOpts::default());
-        let (mut attempt, node_tasks, _) = Attempt::new_for_unit(1, tasks);
+        let (mut attempt, node_tasks) = Attempt::new_for_unit(1, tasks);
         let ApplyResult::Started { generation, .. } = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
             gen_env: gen_env.clone(),

@@ -15,7 +15,6 @@ use concord_platform::Platform;
 use concord_proxy::stack::{Congestion, IpStream, SessionTunnel, StackSession, TcpConn};
 use tokio::time::Instant;
 
-use crate::attempt::GateReject;
 use crate::service::START_TIMEOUT;
 use crate::slot::{AddrVerdict, HeldName, PublishedView, TailnetSlot, TunnelGenErr, ViewPermit};
 use crate::tunnel::{ExchangeErr, Tunnel};
@@ -148,7 +147,6 @@ async fn wait_for_ready_view(
 async fn admit_addr(
     slot: &TailnetSlot,
     ip: IpAddr,
-    exit: bool,
     dst: &Address,
     deadline: Instant,
     claims: &mut DialClaims,
@@ -160,7 +158,7 @@ async fn admit_addr(
             wait_for_ready_view(slot, &view, deadline).await?;
             continue;
         }
-        match judge(&view, ip, exit && claims.exit_ok()).map_err(|denied| denied.error(dst))? {
+        match judge(&view, ip, claims.exit_ok()).map_err(|denied| denied.error(dst))? {
             Admit::Mesh(permit) => return Ok((permit, false)),
             Admit::Exit => return Ok((view.permit(), true)),
             Admit::Wait(rev) => {
@@ -169,6 +167,12 @@ async fn admit_addr(
             }
         }
     }
+}
+
+enum Publish {
+    Deliver,
+    Retry,
+    RetryAfter(u64),
 }
 
 /// Gate 3: whether a connection opened on `tunnel` may be handed out; `Ok(false)` retries.
@@ -183,31 +187,34 @@ async fn admit_publish(
 ) -> io::Result<bool> {
     #[cfg(test)]
     slot.run_before_outbound_publish();
-    let stack_id = tunnel.stack_id();
-    let cur_view = slot.view();
-    let gate = tunnel.admit_publish_rev(permit.rev);
-    if cur_view.ready_stack_id == Some(stack_id) && gate.is_ok() {
-        return Ok(true);
+    loop {
+        let verdict = tunnel
+            .while_open(|| {
+                let view = slot.view();
+                if view.generation != permit.generation {
+                    return Ok(Publish::Retry);
+                }
+                Ok(match judge(&view, ip, exit)? {
+                    Admit::Wait(_) => Publish::Retry,
+                    _ if view.ready_stack_id == Some(tunnel.stack_id()) => Publish::Deliver,
+                    _ if view.ready_stack_id.is_some() => Publish::Retry,
+                    // The slot can hand out a ready stack before publishing the view that names it.
+                    _ => Publish::RetryAfter(view.rev),
+                })
+            })
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "tailscale mesh generation was revoked",
+                )
+            })?
+            .map_err(|denied: Denied| denied.error(dst))?;
+        match verdict {
+            Publish::Deliver => return Ok(true),
+            Publish::Retry => return Ok(false),
+            Publish::RetryAfter(rev) => slot.wait_view_after(rev, deadline).await?,
+        }
     }
-    if matches!(gate, Err(GateReject::Revoked)) {
-        return Err(io::Error::new(
-            io::ErrorKind::NotConnected,
-            "tailscale mesh generation was revoked",
-        ));
-    }
-    if cur_view.rev == permit.rev {
-        slot.wait_view_after(permit.rev, deadline).await?;
-    }
-    let next = slot.view();
-    if next.generation != permit.generation
-        || matches!(
-            judge(&next, ip, exit).map_err(|denied| denied.error(dst))?,
-            Admit::Wait(_)
-        )
-    {
-        return Ok(false);
-    }
-    Ok(next.ready_stack_id == Some(stack_id) && tunnel.admit_publish_rev(next.rev).is_ok())
 }
 
 async fn lookup_tailnet_admitted(
@@ -348,7 +355,7 @@ impl Outbound for TailscaleOutbound {
                     let addr = unmap_socket(*addr);
                     let ip = addr.ip();
                     let (permit, exit) =
-                        admit_addr(&self.slot, ip, true, dst, deadline, &mut claims).await?;
+                        admit_addr(&self.slot, ip, dst, deadline, &mut claims).await?;
                     let Some(tunnel) = borrow_tunnel(&self.slot, permit, deadline).await? else {
                         continue;
                     };
@@ -401,7 +408,7 @@ impl Outbound for TailscaleOutbound {
             Address::Socket(addr) => {
                 let ip = unmap(addr.ip());
                 let (permit, exit) =
-                    admit_addr(&self.slot, ip, true, hint, deadline, &mut claims).await?;
+                    admit_addr(&self.slot, ip, hint, deadline, &mut claims).await?;
                 (permit, ip, exit, None)
             }
             Address::Domain(host, _) => {
@@ -457,7 +464,7 @@ impl Outbound for TailscaleOutbound {
                     return Ok(Arc::new(session));
                 }
             }
-            (permit, _) = admit_addr(&self.slot, ip, exit, hint, deadline, &mut claims).await?;
+            (permit, _) = admit_addr(&self.slot, ip, hint, deadline, &mut claims).await?;
         }
     }
 
@@ -641,7 +648,7 @@ mod tests {
         for udp in [false, true] {
             let tasks = Tasks::current(Default::default(), Default::default());
             let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-            let (attempt, node_tasks, _) = Attempt::new_for_unit(1, &tasks);
+            let (attempt, node_tasks) = Attempt::new_for_unit(1, &tasks);
             attempt
                 .node
                 .launch(|| {
@@ -732,7 +739,7 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (attempt, node_tasks, _tracker) = Attempt::new_for_unit(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new_for_unit(1, &tasks);
         assert!(
             attempt
                 .node
@@ -876,7 +883,7 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (a_attempt, _, _) = Attempt::new_for_unit(1, &tasks);
+        let (a_attempt, _) = Attempt::new_for_unit(1, &tasks);
         let _ = slot_a.apply(SlotEvent::Start(StartRequest {
             attempt: a_attempt.clone(),
             gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
@@ -900,7 +907,7 @@ mod tests {
             tasks.clone(),
         );
         let _ = slot_b.apply(SlotEvent::Adopt(frozen_a));
-        let (b_attempt, node_tasks, _) = Attempt::new_for_unit(2, &tasks);
+        let (b_attempt, node_tasks) = Attempt::new_for_unit(2, &tasks);
         assert!(
             b_attempt
                 .node
@@ -1118,7 +1125,7 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (a_attempt, _, _) = Attempt::new_for_unit(1, &tasks);
+        let (a_attempt, _) = Attempt::new_for_unit(1, &tasks);
         let _ = slot_a.apply(SlotEvent::Start(StartRequest {
             attempt: a_attempt.clone(),
             gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
@@ -1138,7 +1145,7 @@ mod tests {
             tasks.clone(),
         );
         let _ = slot.apply(SlotEvent::Adopt(frozen_a));
-        let (attempt, node_tasks, _tracker) = Attempt::new_for_unit(2, &tasks);
+        let (attempt, node_tasks) = Attempt::new_for_unit(2, &tasks);
         let mock_state = Arc::new(crate::launch::tests::MockState::default());
         let sent_dsts: Arc<Mutex<Vec<[u8; 4]>>> = Arc::new(Mutex::new(Vec::new()));
         *lock(&mock_state.on_send) = Some(Box::new({
@@ -1233,7 +1240,7 @@ mod tests {
             tasks.clone(),
         );
         let _ = slot_g.apply(SlotEvent::Adopt(slot.retire()));
-        let (attempt_g, node_tasks_g, _tracker_g) = Attempt::new_for_unit(3, &tasks);
+        let (attempt_g, node_tasks_g) = Attempt::new_for_unit(3, &tasks);
         assert!(
             attempt_g
                 .node
@@ -1270,7 +1277,7 @@ mod tests {
             tasks.clone(),
         );
         let _ = slot_refuse.apply(SlotEvent::Adopt(frozen_g));
-        let (attempt_r, node_tasks_r, _tracker_r) = Attempt::new_for_unit(4, &tasks);
+        let (attempt_r, node_tasks_r) = Attempt::new_for_unit(4, &tasks);
         assert!(
             attempt_r
                 .node
@@ -1362,7 +1369,7 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (attempt, node_tasks, _tracker) = Attempt::new_for_unit(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new_for_unit(1, &tasks);
         assert!(attempt.node.launch(stub_node).is_ok());
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
@@ -1382,7 +1389,7 @@ mod tests {
             links: &[],
         });
 
-        let (next, next_tasks, _next_tracker) = Attempt::new_for_unit(2, &tasks);
+        let (next, next_tasks) = Attempt::new_for_unit(2, &tasks);
         assert!(next.node.launch(stub_node).is_ok());
         let stop_next = CancellationToken::new();
         slot.set_before_outbound_publish(Some(Box::new({
@@ -1450,6 +1457,273 @@ mod tests {
         slot.finish_close(2);
     }
 
+    /// Gate 3 refuses to hand out a session once the node it was opened on is revoked.
+    #[tokio::test]
+    async fn udp_session_is_not_handed_out_from_a_revoked_node() {
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let slot = TailnetSlot::for_test(
+            Tailnet::ephemeral(),
+            PathBuf::from("/tmp/svc2-gate3-revoked"),
+            DirReceipts::default(),
+            tasks.clone(),
+        );
+        let (attempt, node_tasks) = Attempt::new_for_unit(1, &tasks);
+        assert!(attempt.node.launch(stub_node).is_ok());
+        let _ = slot.apply(SlotEvent::Start(StartRequest {
+            attempt: attempt.clone(),
+            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            lease: StartLease::Current,
+        }));
+        let stop = CancellationToken::new();
+        let tunnel = wire_tunnel_for_attempt(&slot, &attempt, &node_tasks, &stop);
+        let _ = slot.apply(SlotEvent::Tunnel {
+            generation: 1,
+            target_ver: 0,
+            update: TunnelUpdate::Ready(tunnel),
+        });
+        let _ = slot.apply(SlotEvent::Netmap {
+            generation: 1,
+            json: ROUTED,
+            links: &[],
+        });
+        slot.set_before_outbound_publish(Some(Box::new({
+            let attempt = attempt.clone();
+            move || attempt.revoke()
+        })));
+
+        let env = test_env();
+        let cx = DialCx::new(
+            &env,
+            Initiator::Direct,
+            Some(Instant::now() + Duration::from_millis(500)),
+        );
+        let outbound = TailscaleOutbound {
+            slot: slot.clone(),
+            platform: test_platform(),
+            info: test_outbound_info(),
+        };
+        let hint = Address::Socket(SocketAddr::new(IpAddr::from([10, 99, 0, 11]), 5353));
+        let err = outbound
+            .associate(&cx, &hint)
+            .await
+            .err()
+            .expect("a session from a revoked node must not be handed out");
+        assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+
+        stop.cancel();
+        slot.finish_close(1);
+    }
+
+    /// The slot hands out a ready stack before it publishes the view naming that stack. Gate 3
+    /// then waits for the view instead of dialling again on the same stack.
+    #[tokio::test]
+    async fn gate3_waits_for_the_view_that_names_a_stack_already_handed_out() {
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let slot = TailnetSlot::for_test(
+            Tailnet::ephemeral(),
+            PathBuf::from("/tmp/svc2-gate3-view-lag"),
+            DirReceipts::default(),
+            tasks.clone(),
+        );
+        let (attempt, node_tasks) = Attempt::new_for_unit(1, &tasks);
+        assert!(attempt.node.launch(stub_node).is_ok());
+        let _ = slot.apply(SlotEvent::Start(StartRequest {
+            attempt: attempt.clone(),
+            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            lease: StartLease::Current,
+        }));
+        let _ = slot.apply(SlotEvent::Netmap {
+            generation: 1,
+            json: ROUTED,
+            links: &[],
+        });
+        let stop = CancellationToken::new();
+        let tunnel = wire_tunnel_for_attempt(&slot, &attempt, &node_tasks, &stop);
+
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        slot.set_after_drain_hook(Some(Box::new(move || {
+            let _ = paused_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        })));
+        let publisher = std::thread::spawn({
+            let slot = slot.clone();
+            let tunnel = tunnel.clone();
+            move || {
+                slot.apply(SlotEvent::Tunnel {
+                    generation: 1,
+                    target_ver: 0,
+                    update: TunnelUpdate::Ready(tunnel),
+                })
+            }
+        });
+        paused_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the publisher did not reach the hook");
+        let handed_out = slot
+            .tunnel_for_gen(1, Duration::from_secs(1))
+            .await
+            .unwrap_or_else(|_| panic!("the slot must already hand out the new stack"));
+        assert_eq!(handed_out.stack_id(), tunnel.stack_id());
+        assert_eq!(slot.view().ready_stack_id, None);
+
+        let env = test_env();
+        let cx = DialCx::new(
+            &env,
+            Initiator::Direct,
+            Some(Instant::now() + Duration::from_millis(500)),
+        );
+        let outbound = TailscaleOutbound {
+            slot: slot.clone(),
+            platform: test_platform(),
+            info: test_outbound_info(),
+        };
+        let hint = Address::Socket(SocketAddr::new(IpAddr::from([10, 99, 0, 11]), 5353));
+        let mut dial = std::pin::pin!(outbound.associate(&cx, &hint));
+        assert!(
+            poll_fn(|c| std::task::Poll::Ready(dial.as_mut().poll(c).is_pending())).await,
+            "Gate 3 must wait for the view instead of retrying the dial"
+        );
+
+        release_tx.send(()).unwrap();
+        assert!(matches!(publisher.join().unwrap(), ApplyResult::Applied));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), dial)
+                .await
+                .expect("the dial did not settle")
+                .is_ok(),
+            "the dial is handed out once the view names the stack"
+        );
+
+        stop.cancel();
+        attempt.revoke();
+        slot.finish_close(1);
+    }
+
+    /// A TCP connection made on a stack the slot handed out before publishing the view naming it
+    /// is delivered once that view arrives, without a second handshake.
+    #[tokio::test]
+    async fn tcp_on_a_stack_handed_out_before_its_view_is_delivered_after_one_handshake() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let slot = TailnetSlot::for_test(
+            Tailnet::ephemeral(),
+            PathBuf::from("/tmp/svc2-gate3-view-lag-tcp"),
+            DirReceipts::default(),
+            tasks.clone(),
+        );
+        let (attempt, node_tasks) = Attempt::new_for_unit(1, &tasks);
+        let frames = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        let wake = Arc::new(Notify::new());
+        let syns = Arc::new(AtomicUsize::new(0));
+        let mock_state = Arc::new(crate::launch::tests::MockState::default());
+        *lock(&mock_state.on_send) = Some(Box::new({
+            let frames = frames.clone();
+            let wake = wake.clone();
+            let syns = syns.clone();
+            move |pkt| {
+                if let Some(reply) = craft_ipv4_tcp_syn_ack(pkt) {
+                    syns.fetch_add(1, Ordering::SeqCst);
+                    lock(&frames).push_back(reply);
+                    wake.notify_one();
+                }
+            }
+        }));
+        assert!(
+            attempt
+                .node
+                .launch(|| Ok(ManagedNode::Mock(crate::launch::tests::MockNode {
+                    state: mock_state.clone(),
+                    rx_taken: false,
+                })))
+                .is_ok()
+        );
+        let _ = slot.apply(SlotEvent::Start(StartRequest {
+            attempt: attempt.clone(),
+            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            lease: StartLease::Current,
+        }));
+        let _ = slot.apply(SlotEvent::Netmap {
+            generation: 1,
+            json: ROUTED,
+            links: &[],
+        });
+        let stop = CancellationToken::new();
+        let tunnel = wire_tunnel_with_rx(
+            &slot,
+            &attempt,
+            &node_tasks,
+            &stop,
+            Box::new(QueueRx { wake, frames }),
+        );
+
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        slot.set_after_drain_hook(Some(Box::new(move || {
+            let _ = paused_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        })));
+        let publisher = std::thread::spawn({
+            let slot = slot.clone();
+            let tunnel = tunnel.clone();
+            move || {
+                slot.apply(SlotEvent::Tunnel {
+                    generation: 1,
+                    target_ver: 0,
+                    update: TunnelUpdate::Ready(tunnel),
+                })
+            }
+        });
+        paused_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the publisher did not reach the hook");
+        assert_eq!(slot.view().ready_stack_id, None);
+
+        let (at_gate_tx, at_gate_rx) = tokio::sync::oneshot::channel();
+        slot.set_before_outbound_publish(Some(Box::new(move || {
+            let _ = at_gate_tx.send(());
+        })));
+        let env = test_env();
+        let cx = DialCx::new(&env, Initiator::Direct, None);
+        let outbound = TailscaleOutbound {
+            slot: slot.clone(),
+            platform: test_platform(),
+            info: test_outbound_info(),
+        };
+        let dst = Address::Socket(SocketAddr::new(IpAddr::from([100, 64, 0, 9]), 80));
+        let mut dial = std::pin::pin!(outbound.connect(&cx, &dst));
+        tokio::select! {
+            biased;
+            res = &mut dial => panic!("the dial settled before its view: {:?}", res.err()),
+            reached = tokio::time::timeout(Duration::from_secs(2), at_gate_rx) => reached
+                .expect("the dial did not reach Gate 3")
+                .expect("the Gate 3 hook was dropped"),
+        }
+        assert_eq!(syns.load(Ordering::SeqCst), 1);
+        assert_eq!(slot.view().ready_stack_id, None);
+
+        release_tx.send(()).unwrap();
+        assert!(matches!(publisher.join().unwrap(), ApplyResult::Applied));
+        assert_eq!(slot.view().ready_stack_id, Some(tunnel.stack_id()));
+        let delivered = tokio::time::timeout(Duration::from_secs(2), dial)
+            .await
+            .expect("the dial did not settle");
+        assert!(
+            delivered.is_ok(),
+            "the connection on the named stack is delivered"
+        );
+        assert_eq!(
+            syns.load(Ordering::SeqCst),
+            1,
+            "the connection made before the view arrived is the one delivered"
+        );
+
+        stop.cancel();
+        attempt.revoke();
+        slot.finish_close(1);
+    }
+
     /// A UDP dial that waited out a handover stays refused when the confirmed node no longer
     /// routes its target but has an exit node.
     #[tokio::test]
@@ -1463,7 +1737,7 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (old_attempt, _, _) = Attempt::new_for_unit(1, &tasks);
+        let (old_attempt, _) = Attempt::new_for_unit(1, &tasks);
         let _ = old.apply(SlotEvent::Start(StartRequest {
             attempt: old_attempt.clone(),
             gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
@@ -1483,7 +1757,7 @@ mod tests {
             tasks.clone(),
         );
         let _ = slot.apply(SlotEvent::Adopt(frozen));
-        let (attempt, node_tasks, _tracker) = Attempt::new_for_unit(2, &tasks);
+        let (attempt, node_tasks) = Attempt::new_for_unit(2, &tasks);
         assert!(attempt.node.launch(stub_node).is_ok());
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
@@ -1550,7 +1824,7 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (attempt, node_tasks, _tracker) = Attempt::new_for_unit(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new_for_unit(1, &tasks);
 
         let frames_v1 = Arc::new(Mutex::new(std::collections::VecDeque::new()));
         let wake_v1 = Arc::new(Notify::new());
@@ -1762,7 +2036,7 @@ mod tests {
 
         let tasks = Tasks::current(Default::default(), Default::default());
         let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-        let (attempt, node_tasks, _) = Attempt::new_for_unit(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new_for_unit(1, &tasks);
         let bridge = outbound_test_bridge(&slot, &attempt, &node_tasks);
         let state = Arc::new(crate::launch::tests::MockState::default());
         let host = "private.mesh.test";
@@ -1928,7 +2202,7 @@ mod tests {
         );
         let sent_v1: Arc<std::sync::Mutex<Vec<[u8; 4]>>> = Arc::default();
         let sent_v2: Arc<std::sync::Mutex<Vec<[u8; 4]>>> = Arc::default();
-        let (attempt, node_tasks, _tracker) = Attempt::new_for_unit(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new_for_unit(1, &tasks);
         let state_v1 = Arc::new(crate::launch::tests::MockState::default());
         {
             let sent = sent_v1.clone();
@@ -2094,7 +2368,7 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (attempt, node_tasks, _tracker) = Attempt::new_for_unit(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new_for_unit(1, &tasks);
         let frames_v1: Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>> = Arc::default();
         let wake_v1 = Arc::new(Notify::new());
         let syns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2207,7 +2481,7 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (attempt, node_tasks, _tracker) = Attempt::new_for_unit(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new_for_unit(1, &tasks);
         let sent_v1: Arc<std::sync::Mutex<Vec<[u8; 4]>>> = Arc::default();
         let sent_v2: Arc<std::sync::Mutex<Vec<[u8; 4]>>> = Arc::default();
         let state_v1 = Arc::new(crate::launch::tests::MockState::default());
@@ -2409,7 +2683,7 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (attempt, node_tasks, _tracker) = Attempt::new_for_unit(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new_for_unit(1, &tasks);
         let frames_v1: Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>> = Arc::default();
         let wake_v1 = Arc::new(Notify::new());
         let syns = Arc::new(std::sync::atomic::AtomicUsize::new(0));

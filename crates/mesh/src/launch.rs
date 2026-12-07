@@ -1384,7 +1384,7 @@ pub(super) mod tests {
                 tracked.tasks.clone(),
             );
             let gen_env = GenerationEnv::new(test_env(), SockOpts::default());
-            let (mut attempt, node_tasks, _) = Attempt::new_for_unit(1, &tracked.tasks);
+            let (mut attempt, node_tasks) = Attempt::new_for_unit(1, &tracked.tasks);
             attempt.generation = 1;
             let exit = AttemptExit::for_start(slot.clone(), attempt.clone(), node_tasks.clone());
             let (bridge, _desired) = Bridge::new(
@@ -1522,7 +1522,7 @@ pub(super) mod tests {
             tracked.tasks.clone(),
         );
         let gen_env = GenerationEnv::new(test_env(), SockOpts::default());
-        let (mut attempt, node_tasks, _) = Attempt::new_for_unit(1, &tracked.tasks);
+        let (mut attempt, node_tasks) = Attempt::new_for_unit(1, &tracked.tasks);
         let ApplyResult::Started { generation, .. } = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
             gen_env: gen_env.clone(),
@@ -2286,8 +2286,25 @@ pub(super) mod tests {
 
         for swap_trigger in [true, false] {
             let tracked = crate::testing::Tracked::new();
+            let (parks_tx, mut parks) = tokio::sync::watch::channel(0u64);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .on_thread_park(move || parks_tx.send_modify(|n| *n += 1))
+                .build()
+                .unwrap();
+            let tasks = Tasks::new(
+                tracked.tracker.clone(),
+                tracked.token.clone(),
+                runtime.handle().clone(),
+            );
+            let (quit_tx, quit_rx) = tokio::sync::oneshot::channel::<()>();
+            let runtime_thread = std::thread::spawn(move || {
+                runtime.block_on(async {
+                    let _ = quit_rx.await;
+                })
+            });
             let grace = Duration::from_millis(60);
-            let h = mock_harness(&tracked.tasks, grace, Arc::new(MockState::default()));
+            let h = mock_harness(&tasks, grace, Arc::new(MockState::default()));
             let receipt = h.attempt.receipt.clone();
             h.bridge.event(Event::Addrs(r#"{"ipv4":"100.64.0.2"}"#));
             let first = wait_tunnel(&h.slot, SWAP_WAIT).await.unwrap();
@@ -2303,7 +2320,7 @@ pub(super) mod tests {
             h.bridge.set_before_inline(move || {
                 if !paused_once.swap(true, Ordering::SeqCst) {
                     let _ = entered_tx.try_send(());
-                    let _ = lock(&release_rx).recv_timeout(Duration::from_secs(5));
+                    let _ = lock(&release_rx).recv();
                 }
             });
             let (contended_tx, contended_rx) = std_mpsc::sync_channel(1);
@@ -2311,8 +2328,9 @@ pub(super) mod tests {
                 let _ = contended_tx.try_send(());
             });
             let (timed_out_tx, timed_out_rx) = std_mpsc::sync_channel(1);
+            let parks_seen = parks.clone();
             h.bridge.set_on_detach_timed_out(move || {
-                let _ = timed_out_tx.try_send(());
+                let _ = timed_out_tx.try_send(*parks_seen.borrow());
             });
 
             let b_cb = h.bridge.clone();
@@ -2340,7 +2358,7 @@ pub(super) mod tests {
             })
             .await
             .expect("detach timeout must report failure within bounded grace");
-            timed_out_rx
+            let parks_at_timeout = timed_out_rx
                 .recv_timeout(Duration::from_secs(2))
                 .expect("teardown must wait for the stuck borrow until the shared deadline");
             assert!(started.elapsed() < Duration::from_secs(1));
@@ -2356,26 +2374,33 @@ pub(super) mod tests {
             assert!(!h.bridge.attach_inline(first.stack.clone()));
             let calls_before = h.state.handover.inline_calls.load(Ordering::SeqCst);
             let b_late = h.bridge.clone();
-            std::thread::spawn(move || b_late.readable())
-                .join()
-                .unwrap();
+            let late = std::thread::spawn(move || b_late.readable());
+            wait_until(|| late.is_finished()).await;
+            late.join().unwrap();
             assert_eq!(
                 h.state.handover.inline_calls.load(Ordering::SeqCst),
                 calls_before
             );
+            // The runtime parks only with no task ready, so a park after the timeout means the
+            // detach task, spawned before it, has run until it waits on the borrow.
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                parks.wait_for(|n| *n > parks_at_timeout),
+            )
+            .await
+            .expect("node runtime must go idle after the detach timeout")
+            .unwrap();
+            assert!(!first.send_stop_is_cancelled());
+            assert!(!first.driver_finished());
             assert!(
-                tokio::time::timeout(
-                    Duration::from_millis(40),
-                    crate::slot_view::wait_stopped(vec![receipt.clone()]),
-                )
-                .await
-                .is_err(),
+                !receipt.is_empty(),
                 "receipt.drained() must stay pending while lingering borrow keeps send/drive alive"
             );
 
             // Release the stuck callback AFTER timeout: the deferred stop fires off-lock, closes and
             // drops DirectRx (never returned to a replacement stack), and drains the tracker.
             release_tx.send(()).unwrap();
+            wait_until(|| cb_thread.is_finished()).await;
             cb_thread.join().unwrap();
 
             tokio::time::timeout(
@@ -2391,6 +2416,10 @@ pub(super) mod tests {
             assert!(first.driver_finished());
             assert!(h.state.dropped.load(Ordering::SeqCst));
             assert!(tracked.tracker.is_empty());
+            drop((first, h));
+            quit_tx.send(()).unwrap();
+            wait_until(|| runtime_thread.is_finished()).await;
+            runtime_thread.join().unwrap();
         }
     }
 }

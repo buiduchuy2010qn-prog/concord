@@ -251,14 +251,6 @@ impl NodeSlot {
         Ok(f(node))
     }
 
-    /// Gate 3: checks `(Open, rev)` inside `NodeSlot.inner` before publishing a
-    /// connected TCP stream or bound UDP session to the caller.
-    pub(crate) fn admit_publish_rev(&self, rev: u64) -> Result<(), GateReject> {
-        self.while_open(|| self.rev.load(Ordering::SeqCst) == rev)?
-            .then_some(())
-            .ok_or(GateReject::StaleRev)
-    }
-
     /// Runs `f` under the gate while the node is open, so revocation waits for it. `f` may only
     /// read the published view: no slot lock, no waiting.
     pub(crate) fn while_open<R>(&self, f: impl FnOnce() -> R) -> Result<R, GateReject> {
@@ -326,11 +318,9 @@ impl Attempt {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn new_for_unit(id: u64, tasks: &Tasks) -> (Self, Tasks, TaskTracker) {
+    pub(crate) fn new_for_unit(id: u64, tasks: &Tasks) -> (Self, Tasks) {
         let env = Arc::new(ArcSwap::from_pointee(crate::testing::test_env()));
-        let (attempt, node_tasks) = Self::new(id, Arc::from("ts"), None, env, tasks);
-        let receipt = attempt.receipt.clone();
-        (attempt, node_tasks, receipt)
+        Self::new(id, Arc::from("ts"), None, env, tasks)
     }
 }
 
