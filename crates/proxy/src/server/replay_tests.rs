@@ -23,17 +23,18 @@ use super::*;
 use crate::snell::{Encode, PING, PROTOCOL, Scheme, Sealer};
 use crate::trojan::build_ss_layer;
 
-fn built(def: &ListenerKind, carried: &Carried) -> Protocol {
-    let env = ServerEnv {
+fn built(def: &ListenerKind, carried: &mut Carried) -> Protocol {
+    let mut env = ServerEnv {
         home: &Arc::new(HomeDir::new(std::env::temp_dir())),
         tasks: &crate::testing::test_tasks(),
         keep: &Keep::Named("listener".into()),
+        installed: &Carried::default(),
         carried,
         clock: &Arc::default(),
         resolver: None,
         trust: None,
     };
-    build(def, &env).unwrap().unwrap()
+    build(def, &mut env).unwrap().unwrap()
 }
 
 /// Runs the handshake of one connection carrying `wire`; the flows it opened.
@@ -79,9 +80,9 @@ async fn a_rebuilt_ss2022_listener_refuses_a_replayed_tcp_request() {
         security: None,
         mux: Default::default(),
     });
-    let carried = Carried::default();
-    assert_eq!(serve(&built(&def, &carried), &wire).await, 1);
-    assert_eq!(serve(&built(&def, &carried), &wire).await, 0);
+    let mut carried = Carried::default();
+    assert_eq!(serve(&built(&def, &mut carried), &wire).await, 1);
+    assert_eq!(serve(&built(&def, &mut carried), &wire).await, 0);
 }
 
 /// Each protocol's accepted salt lands in its own filter, so one protocol under a name
@@ -110,14 +111,14 @@ async fn snell_and_trojan_salts_are_recorded_apart() {
         carriers: Default::default(),
         mux: Default::default(),
     });
-    let carried = Carried::default();
+    let mut carried = Carried::default();
     let kept = carried.of(&Keep::Named("listener".into()));
 
     let mut wire = Vec::new();
     Sealer::new(Scheme::V4, psk.as_bytes())
         .seal_stream(&mut wire, &[PROTOCOL, PING])
         .unwrap();
-    serve(&built(&snell, &carried), &wire).await;
+    serve(&built(&snell, &mut carried), &wire).await;
     let salt = wire.get(..16).unwrap();
     assert!(!kept.snell_salts.record(salt));
     assert!(kept.trojan_salts.record(salt));
@@ -131,7 +132,7 @@ async fn snell_and_trojan_salts_are_recorded_apart() {
     client.shutdown().await.unwrap();
     let mut wire = Vec::new();
     far.read_to_end(&mut wire).await.unwrap();
-    assert_eq!(serve(&built(&trojan, &carried), &wire).await, 1);
+    assert_eq!(serve(&built(&trojan, &mut carried), &wire).await, 1);
     let salt = wire.get(..16).unwrap();
     assert!(!kept.trojan_salts.record(salt));
     assert!(kept.snell_salts.record(salt));

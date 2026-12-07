@@ -111,13 +111,6 @@ impl Engine {
         for error in &errors {
             tracing::error!("{error}");
         }
-        #[cfg(feature = "server")]
-        self.shared.carried.retain(|keep| {
-            applied
-                .inbounds
-                .iter()
-                .any(|listener| crate::inbounds::keep_of(&listener.id).as_ref() == Some(keep))
-        });
         self.faults
             .set_listeners(errors.iter().filter_map(ServiceFault::listener).collect());
         if !self.shared.android {

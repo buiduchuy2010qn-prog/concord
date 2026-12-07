@@ -143,34 +143,34 @@ impl Resolver {
         self.enhancer.pools().for_each(|pool| pool.flush());
     }
 
-    pub fn has_fake_ip_mappings(&self) -> bool {
-        self.enhancer.pools().any(|pool| !pool.is_empty())
-    }
-
     /// `store-fake-ip`: each pool under its file name.
     pub fn fake_ip_pools(&self) -> impl Iterator<Item = (&'static str, &FakeIpPool)> {
         let v4 = self
             .enhancer
             .pool4
-            .as_ref()
+            .as_deref()
             .map(|pool| ("fake-ip.cache", pool));
         let v6 = self
             .enhancer
             .pool6
-            .as_ref()
+            .as_deref()
             .map(|pool| ("fake-ip6.cache", pool));
         v4.into_iter().chain(v6)
     }
 
     pub async fn fake_ip_changed(&self) {
         tokio::select! {
-            () = pool_changed(self.enhancer.pool4.as_ref()) => {}
-            () = pool_changed(self.enhancer.pool6.as_ref()) => {}
+            () = pool_changed(self.enhancer.pool4.as_deref()) => {}
+            () = pool_changed(self.enhancer.pool6.as_deref()) => {}
         }
     }
 
-    pub fn patch_from(&self, old: &Resolver) {
-        self.enhancer.patch_from(&old.enhancer);
+    /// Takes over what `old` holds; returns the fake-ip pools it handed nothing to.
+    pub fn patch_from(&self, old: &Resolver) -> Vec<(&'static str, &FakeIpPool)> {
+        let cold = self.enhancer.patch_from(&old.enhancer);
+        self.fake_ip_pools()
+            .filter(|(_, pool)| cold.iter().any(|other| std::ptr::eq(*other, *pool)))
+            .collect()
     }
 
     /// An answer to a raw DNS message, going through hosts, fake-ip and the

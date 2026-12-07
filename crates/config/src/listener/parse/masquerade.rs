@@ -19,7 +19,7 @@ pub(super) fn masquerade(text: &str) -> R<Option<Masquerade>> {
             };
             let path = path.split(['?', '#']).next().unwrap_or_default();
             let Ok(path) = percent_encoding::percent_decode_str(path).decode_utf8() else {
-                return skip(format!("parse masquerade URL: {text}"));
+                return skip("parse masquerade URL");
             };
             if path.is_empty() {
                 return skip("masquerade file URL names no directory");
@@ -28,8 +28,8 @@ pub(super) fn masquerade(text: &str) -> R<Option<Masquerade>> {
         }
         "http" | "https" => match text.parse::<http::Uri>() {
             Ok(uri) if uri.authority().is_some() => Ok(Some(Masquerade::Proxy(uri))),
-            _ => skip(format!("parse masquerade URL: {text}")),
+            _ => skip("parse masquerade URL"),
         },
-        _ => skip(format!("unknown masquerade URL scheme: {scheme}")),
+        _ => skip("unknown masquerade URL scheme"),
     }
 }

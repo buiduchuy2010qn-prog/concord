@@ -33,13 +33,14 @@ fn new_server(cfg: &Hysteria2Server, home: &Arc<HomeDir>) -> Hysteria2 {
 fn try_server(cfg: &Hysteria2Server, home: &Arc<HomeDir>) -> Result<Hysteria2, ServerError> {
     let tasks = crate::testing::test_tasks();
     let keep = Keep::Named("hy2-test".into());
-    let carried = Carried::default();
+    let mut carried = Carried::default();
     let clock = Arc::new(ClockOffset::default());
     let env = ServerEnv {
         home,
         tasks: &tasks,
         keep: &keep,
-        carried: &carried,
+        installed: &Carried::default(),
+        carried: &mut carried,
         clock: &clock,
         resolver: None,
         trust: None,

@@ -119,8 +119,12 @@ impl Engine {
 }
 
 /// A manual change may already have superseded a core-originated pick while its notification waited.
+/// What `outbounds` made after another config was installed is not reported: `stop` is cancelled
+/// only once the saver has been handed over, so it no longer says which config is in force.
 pub(super) async fn report_selection_changes(
     selections: Arc<SelectionStore>,
+    outbounds: Arc<concord_group::Outbounds>,
+    tunnel: concord_tunnel::Tunnel,
     intent: Arc<Mutex<u64>>,
     ordered_events: super::events::OrderedEvents,
     stop: CancellationToken,
@@ -131,7 +135,10 @@ pub(super) async fn report_selection_changes(
             changes = selections.take_changes() => changes,
         };
         let mut seq = intent.lock().await;
-        if stop.is_cancelled() {
+        if !tunnel
+            .runtime()
+            .is_some_and(|installed| Arc::ptr_eq(&installed.outbounds, &outbounds))
+        {
             return;
         }
         for (group, pick) in changes {

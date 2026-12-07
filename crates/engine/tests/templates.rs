@@ -105,7 +105,10 @@ async fn template_keys_warn_of_nothing_on_any_way_in() {
         android: false,
         platform: Arc::new(NativePlatform::new()),
     });
-    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     let config = home.path().join("config.yaml");
 
     let warned = applied(&engine, Some((path, overlay))).await;

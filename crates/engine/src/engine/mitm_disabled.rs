@@ -1,17 +1,27 @@
 use std::sync::Arc;
 
+use arc_swap::ArcSwapOption;
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
 use concord_tunnel::{ConnTable, Tunnel};
 
 pub(crate) struct ResolvedLimits;
-pub(crate) struct ActiveTerm;
+pub(crate) struct ActiveTerm(Arc<HomeDir>);
 pub(crate) struct PreparedApply(bool);
 pub(crate) struct PostCommitWork;
 
 /// Stands in for the MITM engine in a build without the `mitm` feature: the engine's own
-/// calls into it do nothing. `concord-api` needs the feature for the MITM methods.
-pub struct MitmService;
+/// calls into it do nothing but hold the home. `concord-api` needs the feature for the MITM
+/// methods.
+pub struct MitmService {
+    home: ArcSwapOption<HomeDir>,
+}
+
+impl ActiveTerm {
+    pub(crate) fn home(&self) -> &Arc<HomeDir> {
+        &self.0
+    }
+}
 
 impl MitmService {
     pub(crate) const ENABLED: bool = false;
@@ -22,7 +32,19 @@ impl MitmService {
         _events: super::events::OrderedEvents,
         _android: bool,
     ) -> Self {
-        MitmService
+        MitmService {
+            home: ArcSwapOption::empty(),
+        }
+    }
+
+    pub(crate) fn current_home(&self) -> Option<Arc<HomeDir>> {
+        self.home.load_full()
+    }
+
+    pub(crate) fn snapshot_active(&self) -> Result<ActiveTerm, crate::error::Failure> {
+        self.current_home()
+            .map(ActiveTerm)
+            .ok_or_else(|| crate::error::Failure::core(super::NOT_INITIALIZED))
     }
 
     pub(crate) fn script_hooks(
@@ -33,11 +55,12 @@ impl MitmService {
 
     pub(crate) async fn start(
         &self,
-        _home: &Arc<HomeDir>,
+        home: &Arc<HomeDir>,
         _tunnel: &Tunnel,
         _tasks: concord_common::Tasks,
         _pressure: &crate::oom::PressureArbiter,
     ) -> Result<(), crate::error::Failure> {
+        self.home.store(Some(home.clone()));
         Ok(())
     }
 
@@ -87,5 +110,7 @@ impl MitmService {
 
     pub(crate) fn network_changed(&self) {}
 
-    pub(crate) async fn shutdown(&self) {}
+    pub(crate) async fn shutdown(&self) {
+        self.home.store(None);
+    }
 }

@@ -11,13 +11,12 @@ use tokio_util::sync::CancellationToken;
 
 const FLUSH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
-/// The `store-fake-ip` files of the engine, written by one config's saver at a time: the next
-/// takes over once the one before has made its last write, so the caller cancels a saver
-/// before it starts another. A write holds the store from its snapshot to the rename, so the
-/// snapshot that lands last is the newest. A change counts as saved only once its write
-/// succeeds; a failed one is written again with the next change or the stop. A config reads
-/// the files back only after the latest saver to take over has committed what it holds, into
-/// its own home.
+/// The `store-fake-ip` files of the engine, written by one config's saver at a time: a config
+/// that replaces another cancels its saver and `retire`s it before it starts its own. A write
+/// holds the store from its snapshot to the rename, so the snapshot that lands last is the
+/// newest. A change counts as saved only once its write succeeds; a failed one is written
+/// again with the next change or the stop. A config reads the files back only after the saver
+/// in force has committed what it holds, into its own home.
 #[derive(Default)]
 pub(crate) struct FakeIpStore {
     files: Mutex<Files>,
@@ -60,7 +59,19 @@ impl FakeIpStore {
         read_back();
     }
 
-    pub(crate) fn restore(&self, home: &HomeDir, dns: &Resolver) {
+    /// Returns once the saver in force, which the caller has cancelled, has made its last write.
+    pub(crate) async fn retire(&self) {
+        let last = lock(&self.files).last_task.take();
+        if let Some(last) = last {
+            let _ = last.await;
+        }
+    }
+
+    /// Reads back `cold`, the pools nothing was handed to.
+    pub(crate) fn restore(&self, home: &HomeDir, cold: Vec<(&'static str, &FakeIpPool)>) {
+        if cold.is_empty() {
+            return;
+        }
         self.restore_after_saving(
             |files| {
                 if let Some((from, saver)) = &files.saver
@@ -72,7 +83,7 @@ impl FakeIpStore {
                 }
             },
             || {
-                for (name, pool) in dns.fake_ip_pools() {
+                for (name, pool) in cold {
                     if let Ok(bytes) = home.read(home.join(name))
                         && !pool.restore(&bytes)
                     {
@@ -140,15 +151,8 @@ pub(crate) fn start(
         }
     };
     let mut files = lock(&store.files);
-    let previous = files.last_task.take();
-    let taking_over = store.clone();
-    files.last_task = Some(tasks.spawn_to_end_join(async move {
-        if let Some(previous) = previous {
-            let _ = previous.await;
-        }
-        lock(&taking_over.files).saver = Some(saver);
-        save_coalesced(stop, changed, save).await;
-    }));
+    files.saver = Some(saver);
+    files.last_task = Some(tasks.spawn_to_end_join(save_coalesced(stop, changed, save)));
 }
 
 #[cfg(test)]

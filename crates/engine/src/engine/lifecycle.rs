@@ -1,7 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use concord_common::Tasks;
 use concord_common::sync::lock;
 use concord_platform::HomeDir;
 use concord_tunnel::TunnelStatus;
@@ -18,35 +17,9 @@ impl Engine {
         }
         HomeDir::new(home_dir)
     }
-    pub fn init(self: &Arc<Self>, home_dir: &str, sdk_version: i32) -> Result<(), Failure> {
-        self.init_with_home(self.home_for(home_dir), sdk_version)
-    }
-    pub fn init_with_home(
-        self: &Arc<Self>,
-        home: HomeDir,
-        sdk_version: i32,
-    ) -> Result<(), Failure> {
-        if Tasks::is_current_thread() {
-            return Err(Failure::core(
-                "synchronous init cannot run on a current_thread runtime; use init_async",
-            ));
-        }
-        let state = self
-            .state
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| match self.life_ticket() {
-                Err(failure) => failure,
-                Ok(_) => Failure::EngineBusy("config_apply"),
-            })?;
-        self.lifetime.reopen_now()?;
-        let engine = Arc::clone(self);
-        self.own
-            .block_on(engine.run_init_switch(state, home, sdk_version))
-    }
-    /// Initializes (or switches) the engine's home directory asynchronously, once the config
-    /// commit in progress, if any, has finished. A caller that goes away before then leaves
-    /// the home as it was.
+    /// Initializes (or switches) the engine's home directory, once the config commit in
+    /// progress, if any, has finished. A caller that goes away before then leaves the home as it
+    /// was.
     ///
     /// Requires the engine's Tokio runtime to stay alive until initialization finishes; runtime
     /// shutdown mid-switch is a process-exit path and surfaces as an `init switch task aborted`
@@ -56,11 +29,20 @@ impl Engine {
         home_dir: &str,
         sdk_version: i32,
     ) -> Result<(), Failure> {
+        self.init_with_home(self.home_for(home_dir), sdk_version)
+            .await
+    }
+
+    /// `init_async` for a home whose access policy the caller chose.
+    pub async fn init_with_home(
+        self: &Arc<Self>,
+        home: HomeDir,
+        sdk_version: i32,
+    ) -> Result<(), Failure> {
         self.lifetime.reopen_once_ended().await?;
         let state = self.state.clone().lock_owned().await;
         self.lifetime.reopen_queued()?;
         let engine = Arc::clone(self);
-        let home = self.home_for(home_dir);
         self.own
             .spawn_independent(engine.run_init_switch(state, home, sdk_version))
             .await
@@ -150,8 +132,6 @@ impl Engine {
             );
         }
         self.tasks.reopen();
-        #[cfg(not(feature = "mitm"))]
-        self.home.store(None);
         self.initialized.store(false, Ordering::SeqCst);
         self.lifecycle_changed();
         teardown.finish();

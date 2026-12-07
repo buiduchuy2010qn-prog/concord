@@ -10,12 +10,11 @@ use concord_common::{
 use concord_config::general::General;
 use concord_config::net::IpCidr;
 
-use super::views::users_of;
 use super::{Engine, Outcome};
 use crate::LifeTicket;
 use crate::apply::Applied;
 use crate::error::Failure;
-use crate::resources::GeoUrls;
+use crate::views::GeneralView;
 
 pub struct TunPatch {
     pub enable: bool,
@@ -53,8 +52,6 @@ impl Engine {
         self.shared.geo.reopen();
         self.shared.geo.store.set_dir(home.root());
         home.reclaim();
-        #[cfg(not(feature = "mitm"))]
-        self.home.store(Some(home));
         self.initialized.store(true, Ordering::SeqCst);
     }
 
@@ -101,25 +98,6 @@ impl Engine {
         }
         self.commit_init_home(home, sdk);
         Ok(())
-    }
-
-    #[cfg(feature = "mitm")]
-    pub(super) fn snapshot_setup_target(
-        &self,
-    ) -> Result<(Arc<concord_platform::HomeDir>, super::mitm::ActiveTerm), Failure> {
-        let term = self.mitm.snapshot_active()?;
-        let home = Arc::clone(term.home());
-        Ok((home, term))
-    }
-
-    #[cfg(not(feature = "mitm"))]
-    pub(super) fn snapshot_setup_target(
-        &self,
-    ) -> Result<(Arc<concord_platform::HomeDir>, super::mitm::ActiveTerm), Failure> {
-        let home = self
-            .home()
-            .ok_or_else(|| Failure::core(super::NOT_INITIALIZED))?;
-        Ok((home, super::mitm::ActiveTerm))
     }
 
     #[cfg(test)]
@@ -255,7 +233,7 @@ impl Engine {
         on_committed: Option<super::OnCommitted>,
     ) -> u64 {
         let applied = state.as_mut().expect("checked before the hand-over");
-        let before = Settled::of(applied, &self.shared.geo.urls.load());
+        let before = self.general_view(applied, 0);
         let general = &mut applied.general;
         if let Some(port) = request.mixed_port {
             general.mixed_port = port;
@@ -346,14 +324,14 @@ impl Engine {
         } else if moved {
             self.route.moved();
         }
-        let change = before.change_to(&Settled::of(applied, &self.shared.geo.urls.load()));
+        let change = changed(&before, &self.general_view(applied, 0));
         let mut seq = self.intent.lock().await;
         if !change.is_empty() {
             self.publish_change(&mut seq, origin, Change::General(change));
         }
         if let Some(on_committed) = on_committed {
             on_committed(Outcome::Installed {
-                log_level: applied.general.log_level,
+                general: &applied.general,
             });
         }
         *seq
@@ -386,69 +364,38 @@ impl Engine {
     }
 }
 
-/// What `update` can change that a host keeps, so a patch reports only what moved.
-struct Settled {
-    mode: TunnelMode,
-    log_level: LogLevel,
-    allow_lan: bool,
-    ipv6: bool,
-    mixed_port: u16,
-    tcp_concurrent: bool,
-    find_process_mode: FindProcessMode,
-    unified_delay: bool,
-    users: Vec<String>,
-    geo_auto_update: bool,
-    geo_update_interval: u32,
-    geox_url: BTreeMap<String, String>,
-    tun_enable: bool,
-    tun_device: String,
-    tun_auto_route: bool,
+/// What `update` moved of the settings a host keeps.
+fn changed(before: &GeneralView, after: &GeneralView) -> GeneralChange {
+    fn moved<T: PartialEq + Clone>(before: &T, after: &T) -> Option<T> {
+        (before != after).then(|| after.clone())
+    }
+    GeneralChange {
+        mode: moved(&before.mode, &after.mode),
+        log_level: moved(&before.log_level, &after.log_level),
+        allow_lan: moved(&before.allow_lan, &after.allow_lan),
+        ipv6: moved(&before.ipv6, &after.ipv6),
+        mixed_port: moved(&before.mixed_port, &after.mixed_port),
+        tcp_concurrent: moved(&before.tcp_concurrent, &after.tcp_concurrent),
+        find_process_mode: moved(&before.find_process_mode, &after.find_process_mode),
+        unified_delay: moved(&before.unified_delay, &after.unified_delay),
+        authentication: moved(&before.users, &after.users),
+        geo_auto_update: moved(&before.geo_auto_update, &after.geo_auto_update),
+        geo_update_interval: moved(&before.geo_update_interval, &after.geo_update_interval),
+        geox_url: moved(&before.geox_url, &after.geox_url).map(|urls| {
+            urls.into_iter()
+                .map(|(key, url)| (key.to_string(), url))
+                .collect()
+        }),
+        tun_enable: moved(&before.tun.enable, &after.tun.enable),
+        tun_device: moved(&before.tun.device, &after.tun.device),
+        tun_auto_route: moved(&before.tun.auto_route, &after.tun.auto_route),
+    }
 }
 
-impl Settled {
-    fn of(applied: &Applied, urls: &GeoUrls) -> Self {
-        let general = &applied.general;
-        Settled {
-            mode: general.mode,
-            log_level: general.log_level,
-            allow_lan: general.allow_lan,
-            ipv6: general.ipv6,
-            mixed_port: general.mixed_port,
-            tcp_concurrent: general.tcp_concurrent,
-            find_process_mode: general.find_process_mode,
-            unified_delay: general.unified_delay,
-            users: users_of(general),
-            geo_auto_update: general.geo_auto_update,
-            geo_update_interval: general.geo_update_interval,
-            geox_url: geox_url_of(urls),
-            tun_enable: applied.tun.enable,
-            tun_device: applied.tun.device.clone(),
-            tun_auto_route: applied.tun.auto_route,
-        }
-    }
-
-    fn change_to(&self, after: &Settled) -> GeneralChange {
-        fn moved<T: PartialEq + Clone>(before: &T, after: &T) -> Option<T> {
-            (before != after).then(|| after.clone())
-        }
-        GeneralChange {
-            mode: moved(&self.mode, &after.mode),
-            log_level: moved(&self.log_level, &after.log_level),
-            allow_lan: moved(&self.allow_lan, &after.allow_lan),
-            ipv6: moved(&self.ipv6, &after.ipv6),
-            mixed_port: moved(&self.mixed_port, &after.mixed_port),
-            tcp_concurrent: moved(&self.tcp_concurrent, &after.tcp_concurrent),
-            find_process_mode: moved(&self.find_process_mode, &after.find_process_mode),
-            unified_delay: moved(&self.unified_delay, &after.unified_delay),
-            authentication: moved(&self.users, &after.users),
-            geo_auto_update: moved(&self.geo_auto_update, &after.geo_auto_update),
-            geo_update_interval: moved(&self.geo_update_interval, &after.geo_update_interval),
-            geox_url: moved(&self.geox_url, &after.geox_url),
-            tun_enable: moved(&self.tun_enable, &after.tun_enable),
-            tun_device: moved(&self.tun_device, &after.tun_device),
-            tun_auto_route: moved(&self.tun_auto_route, &after.tun_auto_route),
-        }
-    }
+/// Whether `a` and `b` are one home: one directory under one access policy, as an init
+/// tells them apart.
+pub(crate) fn same_home(a: &concord_platform::HomeDir, b: &concord_platform::HomeDir) -> bool {
+    same_directory(a.root(), b.root()) && a.same_access(b)
 }
 
 /// Whether the two paths lead to one directory, however each is spelled: a second resource
@@ -464,12 +411,6 @@ fn same_directory(a: &Path, b: &Path) -> bool {
     a == b || matches!((identity(a), identity(b)), (Ok(a), Ok(b)) if a == b)
 }
 
-fn geox_url_of(urls: &GeoUrls) -> BTreeMap<String, String> {
-    urls.entries()
-        .into_iter()
-        .map(|(key, url)| (key.to_string(), url.to_string()))
-        .collect()
-}
 impl Engine {
     #[expect(
         clippy::too_many_arguments,
@@ -481,20 +422,26 @@ impl Engine {
         home: Arc<concord_platform::HomeDir>,
         origin: Origin,
         merged_options: CoreOptions,
-        globals: crate::apply::Globals,
-        warnings: Vec<crate::views::WarningView>,
-        outbounds: Arc<concord_group::Outbounds>,
-        runtime: Arc<concord_tunnel::Runtime>,
         selections: Arc<concord_group::SelectionStore>,
-        deferred_geo: Vec<concord_rules::geo::GeoFile>,
-        rule_providers: Arc<crate::resources::RuleProviders>,
+        built: crate::apply::Built,
         prepared_mitm: super::mitm::PreparedApply,
-        applied: Applied,
         save: Option<Vec<u8>>,
         host_credential: Option<String>,
         on_committed: Option<super::OnCommitted>,
     ) -> Result<(), Failure> {
+        let crate::apply::Built {
+            runtime,
+            applied,
+            outbounds,
+            rule_providers,
+            deferred_geo,
+            warnings,
+            globals,
+            restore_selections,
+            ..
+        } = built;
         let fell_back = applied.fell_back;
+        let mut on_committed = on_committed;
         let committed = async {
             let mesh = self
                 .plan_mesh_for_setup(applied.mesh.clone())
@@ -507,7 +454,7 @@ impl Engine {
             if let Some(bytes) = save {
                 crate::apply::save_profile(&home, bytes).await?;
             }
-            let selected = if applied.store_selected {
+            let selected = if restore_selections {
                 self.selected_file.open(&home).await
             } else {
                 None
@@ -522,10 +469,12 @@ impl Engine {
                 .mitm
                 .commit_apply_locked(prepared_mitm, merged_options.mitm_trusted_ca.clone());
             self.install_merged_options(merged_options);
-            if let Some(old) = state.as_ref() {
-                old.stop.cancel();
-            }
+            let retiring = state.as_ref().map(|old| old.stop.clone());
             globals.put_in_force(&self.shared);
+            #[cfg(feature = "server")]
+            if let Some(old) = state.as_ref() {
+                old.carried.retire_untaken(&applied.carried);
+            }
             self.warnings.store(Arc::new(warnings));
             self.selected_file.install(selected, &outbounds);
             self.install_committed_state(&mut state, &runtime, applied);
@@ -535,11 +484,25 @@ impl Engine {
             if let Some(line) = &host_credential {
                 self.set_host_credential(line);
             }
-            self.mitm.finish_post_commit(post_commit).await;
             let applied_ref = state.as_ref().expect("applied installed in commit");
+            // The request settles as soon as its config is in force: the controller settings it
+            // takes must not wait for the disk work below.
+            if let Some(settle) = on_committed.take() {
+                settle(if fell_back {
+                    Outcome::InstalledDefault {
+                        log_level: applied_ref.general.log_level,
+                    }
+                } else {
+                    Outcome::Installed {
+                        general: &applied_ref.general,
+                    }
+                });
+            }
             self.start_applied_services(
                 &home,
                 applied_ref,
+                retiring,
+                post_commit,
                 resolver,
                 outbounds,
                 selections,
@@ -550,18 +513,8 @@ impl Engine {
             Ok(())
         }
         .await;
-        if let Some(on_committed) = on_committed {
-            on_committed(match &committed {
-                Err(failure) => Outcome::Failed(failure),
-                Ok(()) => {
-                    let log_level = state.as_ref().expect("installed").general.log_level;
-                    if fell_back {
-                        Outcome::InstalledDefault { log_level }
-                    } else {
-                        Outcome::Installed { log_level }
-                    }
-                }
-            });
+        if let (Err(failure), Some(on_committed)) = (&committed, on_committed) {
+            on_committed(Outcome::Failed(failure));
         }
         drop(state);
         self.own
@@ -594,6 +547,8 @@ impl Engine {
         &self,
         home: &Arc<concord_platform::HomeDir>,
         applied: &super::Applied,
+        retiring: Option<tokio_util::sync::CancellationToken>,
+        post_commit: super::mitm::PostCommitWork,
         resolver: Arc<concord_dns::Resolver>,
         outbounds: Arc<concord_group::Outbounds>,
         selections: Arc<concord_group::SelectionStore>,
@@ -603,6 +558,16 @@ impl Engine {
         self.shared
             .tunnel
             .set_status(concord_tunnel::TunnelStatus::Running);
+        // The old config's DNS and listeners are handed over before the MITM index is written and
+        // before its saver is told to stop: its credentials must not admit anyone during a disk wait,
+        // and a query its resolver took after the last snapshot would hand out an address no file holds.
+        self.sync_dns_server(applied).await;
+        self.reconcile_listeners(applied).await;
+        self.mitm.finish_post_commit(post_commit).await;
+        if let Some(old) = retiring {
+            old.cancel();
+        }
+        self.shared.fake_ip_store.retire().await;
         if applied.store_fake_ip {
             crate::fake_ip_store::start(
                 self.shared.fake_ip_store.clone(),
@@ -612,13 +577,14 @@ impl Engine {
                 applied.stop.clone(),
             );
         }
-        self.sync_dns_server(applied).await;
         self.start_ntp(applied, &outbounds);
         let answered = concord_common::sync::lock(&self.answered).clone();
         outbounds.start_background(applied.stop.clone(), answered.clone());
         self.own
             .spawn_to_end(super::proxies::report_selection_changes(
                 selections,
+                outbounds.clone(),
+                self.shared.tunnel.clone(),
                 self.intent.clone(),
                 self.ordered_events.clone(),
                 applied.stop.clone(),
@@ -631,7 +597,6 @@ impl Engine {
         );
         rule_providers.start(applied.stop.clone(), answered, &self.tasks);
         self.shared.rule_providers.store(Some(rule_providers));
-        self.reconcile_listeners(applied).await;
         self.route.reset(self.is_running());
         self.shared.geo.sync_auto(
             applied.general.geo_auto_update,

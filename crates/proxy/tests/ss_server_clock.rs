@@ -61,16 +61,17 @@ fn server(offset: Duration) -> Protocol {
         security: None,
         mux: Default::default(),
     });
-    let env = ServerEnv {
+    let mut env = ServerEnv {
         home: &Arc::new(HomeDir::new(std::env::temp_dir())),
         tasks: &Tasks::current(Default::default(), Default::default()),
         keep: &Keep::Named("ss".into()),
-        carried: &Carried::default(),
+        installed: &Carried::default(),
+        carried: &mut Carried::default(),
         clock: &clock,
         resolver: None,
         trust: None,
     };
-    build(&def, &env).unwrap().unwrap()
+    build(&def, &mut env).unwrap().unwrap()
 }
 
 async fn request() -> Vec<u8> {

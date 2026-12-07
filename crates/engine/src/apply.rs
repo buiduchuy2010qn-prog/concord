@@ -32,6 +32,7 @@ use concord_tunnel::sniff::{Dispatcher, DispatcherConfig, SnifferEntry, SnifferK
 use concord_tunnel::{DnsUpstreams, LiveOptions, Runtime, Tunnel};
 use tokio_util::sync::CancellationToken;
 
+use crate::engine::same_home;
 use crate::error::{Failure, GeoUpdateError, RuleLoadError};
 use crate::fake_ip_store::FakeIpStore;
 use crate::lan;
@@ -294,7 +295,6 @@ pub(crate) struct Applied {
     pub tun_inet4: Option<Prefix>,
     pub dns_listen: String,
     pub dns_listen_mark: u32,
-    pub store_selected: bool,
     pub store_fake_ip: bool,
     pub sniffing: bool,
     pub fell_back: bool,
@@ -302,6 +302,9 @@ pub(crate) struct Applied {
     pub inbound_tls: Option<Arc<dyn concord_inbound::TlsDialer>>,
     pub mesh: Option<concord_mesh::TailscaleSpec>,
     pub stop: CancellationToken,
+    /// What the listeners' servers keep across reloads; the next config builds from it.
+    #[cfg(feature = "server")]
+    pub carried: crate::inbounds::Carried,
 }
 
 /// A built config, not yet in force.
@@ -316,6 +319,8 @@ pub(crate) struct Built {
     pub modules: Vec<concord_config::mitm::modules::AppliedModule>,
     pub trust: Arc<TrustStore>,
     pub globals: Globals,
+    /// Whether the install restores the selections the home has kept.
+    pub restore_selections: bool,
 }
 
 /// What a config sets on the engine outside its runtime. A build downloads with its own geo URLs
@@ -330,6 +335,25 @@ pub(crate) struct Globals {
 }
 
 impl Globals {
+    fn of(
+        profile: &Profile,
+        options: &CoreOptions,
+        trust: &Arc<TrustStore>,
+        mesh: Option<Arc<dyn MeshClaims>>,
+    ) -> Self {
+        Globals {
+            geo_urls: Arc::new(GeoUrls::from_config(&profile.geo)),
+            identity: Arc::new(Identity {
+                user_agent: user_agent(&profile.general),
+                trust: trust.clone(),
+            }),
+            skip_cert_verify: options.skip_cert_verify,
+            ip4p: profile.dialer_ip4p_convert,
+            unified_delay: profile.general.unified_delay,
+            mesh,
+        }
+    }
+
     pub(crate) fn put_in_force(self, shared: &Shared) {
         shared.geo.urls.store(self.geo_urls);
         shared.fetcher.identity.store(self.identity);
@@ -359,7 +383,6 @@ pub(crate) struct Shared {
     pub android: bool,
     pub proxy_tasks: Arc<crate::proxy_tasks::ProxyTasks>,
     pub scripts: Arc<concord_common::scripts::ScriptSlot>,
-    pub carried: Arc<crate::inbounds::Carried>,
     pub mesh: Arc<concord_mesh::Mesh>,
     pub test_mesh: Option<Arc<dyn MeshClaims>>,
 }
@@ -457,29 +480,25 @@ pub(crate) fn capabilities() -> Capabilities {
 }
 
 /// Builds without touching anything in force, so a failure leaves the running
-/// config as it is until the caller decides what replaces it.
+/// config as it is until the caller decides what replaces it. The listeners carry on from
+/// `previous`, the config in force, only read.
 pub(crate) async fn build(
     shared: &Shared,
+    #[cfg_attr(
+        not(feature = "server"),
+        expect(unused_variables, reason = "only servers carry state across reloads")
+    )]
+    previous: Option<&Applied>,
     home: &Arc<HomeDir>,
     mut profile: Profile,
-    selections: Arc<SelectionStore>,
+    selections: &Arc<SelectionStore>,
     options: &CoreOptions,
 ) -> Result<Built, ApplyError> {
     let trust = shared
         .trust
         .for_custom(profile.tls.custom_certificates.clone());
     let (staged_mesh, mesh_claims) = stage_mesh(shared, home, &profile, &trust).await?;
-    let globals = Globals {
-        geo_urls: Arc::new(GeoUrls::from_config(&profile.geo)),
-        identity: Arc::new(Identity {
-            user_agent: user_agent(&profile.general),
-            trust: trust.clone(),
-        }),
-        skip_cert_verify: options.skip_cert_verify,
-        ip4p: profile.dialer_ip4p_convert,
-        unified_delay: profile.general.unified_delay,
-        mesh: mesh_claims,
-    };
+    let globals = Globals::of(&profile, options, &trust, mesh_claims);
 
     let store = Arc::new(RuleSetStore::new());
     let rule_providers = Arc::new(RuleProviders::new(
@@ -512,7 +531,7 @@ pub(crate) async fn build(
         shared,
         home,
         profile,
-        selections,
+        selections.clone(),
         env,
         &trust,
         mesh_outbound,
@@ -541,7 +560,11 @@ pub(crate) async fn build(
             ..LiveOptions::default()
         },
     });
-    let inbounds = build_inbounds(shared, home, &trust, dns, &profile.inbounds);
+    #[cfg(feature = "server")]
+    let (inbounds, carried) =
+        build_inbounds(shared, previous, home, &trust, dns, &profile.inbounds);
+    #[cfg(not(feature = "server"))]
+    let inbounds = crate::inbounds::build(&profile.inbounds);
     let applied = Applied {
         inbounds,
         inbound_tls: None,
@@ -552,7 +575,6 @@ pub(crate) async fn build(
             String::new()
         },
         dns_listen_mark: profile.dns.listen_routing_mark,
-        store_selected: profile.store_selected,
         store_fake_ip: profile.store_fake_ip,
         sniffing: profile.sniffer.enable,
         fell_back: false,
@@ -561,6 +583,8 @@ pub(crate) async fn build(
         general: profile.general,
         mesh: mesh_spec,
         stop: CancellationToken::new(),
+        #[cfg(feature = "server")]
+        carried,
     };
     Ok(Built {
         runtime,
@@ -573,29 +597,39 @@ pub(crate) async fn build(
         modules: profile.modules,
         trust,
         globals,
+        restore_selections: profile.store_selected,
     })
 }
 
+#[cfg(feature = "server")]
 fn build_inbounds(
     shared: &Shared,
+    previous: Option<&Applied>,
     home: &Arc<HomeDir>,
     trust: &Arc<TrustStore>,
     dns: Arc<Resolver>,
     inbounds: &concord_config::listener::InboundDefs,
-) -> Vec<concord_inbound::NamedListener> {
+) -> (
+    Vec<concord_inbound::NamedListener>,
+    crate::inbounds::Carried,
+) {
     let resolver: Arc<dyn concord_common::HostResolver> = dns;
     let proxy_tasks = shared.proxy_tasks.tasks();
-    crate::inbounds::build(
+    let none = crate::inbounds::Carried::default();
+    let mut carried = crate::inbounds::Carried::default();
+    let inbounds = crate::inbounds::build(
         inbounds,
-        &crate::inbounds::BuildEnv {
+        &mut crate::inbounds::BuildEnv {
             home,
-            carried: &shared.carried,
+            installed: previous.map_or(&none, |applied| &applied.carried),
+            carried: &mut carried,
             clock: &shared.clock,
             tasks: &proxy_tasks,
             resolver: &resolver,
             trust,
         },
-    )
+    );
+    (inbounds, carried)
 }
 
 async fn build_dns(
@@ -613,6 +647,17 @@ async fn build_dns(
         Some(_) => upstreams.own(),
         None => weak.clone(),
     };
+    let previous = shared.tunnel.runtime();
+    let previous = previous.as_ref().map(|runtime| &runtime.dns);
+    // A resolver of another home hands on copies: a pool shared with it would go on changing
+    // after the switch.
+    let installed = shared.rule_providers.load();
+    let shareable = previous.filter(|_| {
+        installed
+            .as_ref()
+            .is_some_and(|installed| same_home(installed.home(), home))
+    });
+    drop(installed);
     let mut fetched = HashSet::new();
     let dns = loop {
         let deps = ResolverDeps {
@@ -630,7 +675,8 @@ async fn build_dns(
             mesh: globals.mesh.clone(),
             own_dialer: own.clone(),
         };
-        match Resolver::new(&profile.dns, &profile.hosts, deps) {
+        let old = shareable.map(|dns| &**dns);
+        match Resolver::replacing(&profile.dns, &profile.hosts, deps, old) {
             Ok(resolver) => break resolver,
             Err(err) => match GeoProblem::in_dns(&err) {
                 Some(problem) if fetched.insert(problem) => {
@@ -640,12 +686,12 @@ async fn build_dns(
             },
         }
     };
-    let carried = shared.tunnel.runtime().is_some_and(|previous| {
-        dns.patch_from(&previous.dns);
-        previous.dns.has_fake_ip_mappings()
-    });
-    if profile.store_fake_ip && !carried {
-        shared.fake_ip_store.restore(home, &dns);
+    let cold = match previous {
+        Some(previous) => dns.patch_from(previous),
+        None => dns.fake_ip_pools().collect(),
+    };
+    if profile.store_fake_ip {
+        shared.fake_ip_store.restore(home, cold);
     }
     Ok((dns, upstreams))
 }
@@ -717,7 +763,7 @@ fn user_agent(general: &General) -> String {
 mod env;
 mod profile;
 use env::{dial_env, stage_mesh, tailscale_spec};
-pub(crate) use profile::{load, load_profile_checked, save_profile};
+pub(crate) use profile::{Source, load, read_profile, save_profile};
 
 #[cfg(test)]
 mod tests {

@@ -4,7 +4,7 @@ mod tests;
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -34,7 +34,6 @@ use self::state::{
 };
 use super::certs::CertificateWatches;
 use super::{ServerEnv, ServerError, TlsSetup};
-use crate::util::lock;
 
 const MAX_BODY: usize = 4 << 10;
 const READ_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -58,8 +57,21 @@ impl Drop for RealmCore {
 /// Carries a realm listener's live state across profile reloads when its state-owning
 /// configuration is unchanged, while letting the state shut down as soon as the last
 /// active `Realm` service drops.
-#[derive(Default)]
-pub(super) struct Kept(Mutex<Weak<RealmCore>>);
+#[derive(Clone, Default)]
+pub(super) struct Kept(Weak<RealmCore>);
+
+impl Kept {
+    /// Ends this slot's sessions unless `next` serves the same core.
+    pub(super) fn retire_unless(&self, next: Option<&Kept>) {
+        let Some(core) = self.0.upgrade() else {
+            return;
+        };
+        if next.is_none_or(|next| !Weak::ptr_eq(&next.0, &self.0)) {
+            core.stop.cancel();
+            core.state.close_all();
+        }
+    }
+}
 
 pub(super) struct Realm {
     core: Arc<RealmCore>,
@@ -69,7 +81,7 @@ pub(super) struct Realm {
 impl Realm {
     pub(super) fn new(
         config: &Hysteria2RealmServer,
-        kept: &Kept,
+        kept: &mut Kept,
         env: &ServerEnv<'_>,
     ) -> Result<Arc<Self>, ServerError> {
         let tls = match &config.tls {
@@ -87,34 +99,31 @@ impl Realm {
             tls: None,
             ..config.clone()
         };
-        let core = {
-            let mut slot = lock(&kept.0);
-            if let Some(core) = slot.upgrade().filter(|c| c.state.settings == settings) {
-                core
-            } else {
-                let state = Arc::new(RealmState::new(settings).map_err(|err| {
-                    ServerError::Invalid(format!(
-                        "invalid realm name pattern {:?}: {err}",
-                        config.realm_name_pattern
-                    ))
-                })?);
-                let stop = CancellationToken::new();
-                let reaper_state = state.clone();
-                let reaper_stop = stop.clone();
-                env.tasks.spawn(async move {
-                    let mut ticker = tokio::time::interval(REAPER_INTERVAL);
-                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                    loop {
-                        tokio::select! {
-                            () = reaper_stop.cancelled() => return,
-                            _ = ticker.tick() => reaper_state.reap_expired(Instant::now()),
-                        }
+        let core = if let Some(core) = kept.0.upgrade().filter(|c| c.state.settings == settings) {
+            core
+        } else {
+            let state = Arc::new(RealmState::new(settings).map_err(|err| {
+                ServerError::Invalid(format!(
+                    "invalid realm name pattern {:?}: {err}",
+                    config.realm_name_pattern
+                ))
+            })?);
+            let stop = CancellationToken::new();
+            let reaper_state = state.clone();
+            let reaper_stop = stop.clone();
+            env.tasks.spawn(async move {
+                let mut ticker = tokio::time::interval(REAPER_INTERVAL);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        () = reaper_stop.cancelled() => return,
+                        _ = ticker.tick() => reaper_state.reap_expired(Instant::now()),
                     }
-                });
-                let core = Arc::new(RealmCore { state, stop });
-                *slot = Arc::downgrade(&core);
-                core
-            }
+                }
+            });
+            let core = Arc::new(RealmCore { state, stop });
+            kept.0 = Arc::downgrade(&core);
+            core
         };
         Ok(Arc::new(Realm { core, tls }))
     }

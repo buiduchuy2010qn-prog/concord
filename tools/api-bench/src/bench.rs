@@ -88,7 +88,10 @@ async fn boot(sink: Arc<dyn concord_common::EventSink>) -> Rig {
         android: false,
         platform: Arc::new(NativePlatform::new()),
     });
-    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine
         .setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,

@@ -254,8 +254,20 @@ fn enhancer(
     ipv6: bool,
     stored: bool,
     rules: &dyn RuleEnv,
+    previous: Option<&Resolver>,
 ) -> Result<Enhancer, DnsError> {
-    let pool = |range| FakeIpPool::with_size(range, if stored { STORED_SIZE } else { STORE_SIZE });
+    if !config.enable {
+        return Ok(Enhancer::plain(config.use_hosts, ipv6));
+    }
+    // The previous resolver keeps answering until this one is installed: one pool for both,
+    // or its later addresses are handed out again here.
+    let pool = |range, old: Option<&Arc<FakeIpPool>>| {
+        let new = FakeIpPool::with_size(range, if stored { STORED_SIZE } else { STORE_SIZE })?;
+        Ok::<_, DnsError>(match old {
+            Some(old) if old.allocates_like(&new) => Arc::clone(old),
+            _ => Arc::new(new),
+        })
+    };
     let mut enhancer = Enhancer::plain(config.use_hosts, ipv6);
     match config.enhanced_mode {
         EnhancedMode::Normal => return Ok(enhancer),
@@ -264,9 +276,11 @@ fn enhancer(
             enhancer.mode = DnsMode::FakeIp;
             enhancer.skipper = Some(skipper(config, rules)?);
             enhancer.fake_ttl = config.fake_ip_ttl.max(1);
-            enhancer.pool4 = config.fake_ip_range.map(pool).transpose()?;
+            let old4 = previous.and_then(|old| old.enhancer.pool4.as_ref());
+            let old6 = previous.and_then(|old| old.enhancer.pool6.as_ref());
+            enhancer.pool4 = config.fake_ip_range.map(|r| pool(r, old4)).transpose()?;
             if ipv6 {
-                enhancer.pool6 = config.fake_ip_range6.map(pool).transpose()?;
+                enhancer.pool6 = config.fake_ip_range6.map(|r| pool(r, old6)).transpose()?;
             }
             if enhancer.pool4.is_none() && enhancer.pool6.is_none() {
                 return Err(DnsError::config(
@@ -286,15 +300,26 @@ impl Resolver {
         hosts: &HostsConfig,
         deps: ResolverDeps,
     ) -> Result<Arc<Self>, DnsError> {
+        Self::replacing(config, hosts, deps, None)
+    }
+
+    /// As `new`, for the resolver that will take over from `previous`.
+    pub fn replacing(
+        config: &DnsConfig,
+        hosts: &HostsConfig,
+        deps: ResolverDeps,
+        previous: Option<&Resolver>,
+    ) -> Result<Arc<Self>, DnsError> {
         let system = Arc::new(SystemServers::new(deps.platform.clone()));
         let own = match &deps.mesh {
             Some(_) => {
                 let own = deps.for_own_lookups();
-                Some(Self::assemble(config, hosts, own, None, system.clone())?)
+                let system = system.clone();
+                Some(Self::assemble(config, hosts, own, None, system, None)?)
             }
             None => None,
         };
-        Self::assemble(config, hosts, deps, own, system)
+        Self::assemble(config, hosts, deps, own, system, previous)
     }
 
     fn assemble(
@@ -303,6 +328,7 @@ impl Resolver {
         deps: ResolverDeps,
         own: Option<Arc<Self>>,
         system: Arc<SystemServers>,
+        previous: Option<&Resolver>,
     ) -> Result<Arc<Self>, DnsError> {
         let shared = Arc::new(Shared::of(&deps));
         let tasks = shared.tasks.clone();
@@ -353,11 +379,8 @@ impl Resolver {
         };
 
         let ipv6 = config.ipv6 && deps.ipv6;
-        let enhancer = if config.enable {
-            enhancer(config, ipv6, deps.store_fake_ip, deps.rules.as_ref())?
-        } else {
-            Enhancer::plain(config.use_hosts, ipv6)
-        };
+        let rules = deps.rules.as_ref();
+        let enhancer = enhancer(config, ipv6, deps.store_fake_ip, rules, previous)?;
         let hosts = Hosts::from_config(hosts, config.enable && config.use_system_hosts)?;
 
         if !config.enable {

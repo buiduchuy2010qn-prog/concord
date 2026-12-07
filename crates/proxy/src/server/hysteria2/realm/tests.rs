@@ -299,13 +299,14 @@ fn make_realm_config(realm_addr: SocketAddr, stun_addr: SocketAddr) -> Arc<Realm
     let home = Arc::new(HomeDir::new(dir.path().to_path_buf()));
     let tasks = crate::testing::test_tasks();
     let keep = Keep::Named(Arc::from("test"));
-    let carried = Carried::default();
+    let mut carried = Carried::default();
     let clock = Arc::new(concord_common::ClockOffset::default());
     let env = ServerEnv {
         home: &home,
         tasks: &tasks,
         keep: &keep,
-        carried: &carried,
+        installed: &Carried::default(),
+        carried: &mut carried,
         clock: &clock,
         trust: None,
         resolver: None,

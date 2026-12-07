@@ -1129,7 +1129,7 @@ async fn start_concord(
         android: false,
         platform: Arc::new(NativePlatform::new()),
     });
-    engine.init(home.to_str().unwrap(), 0).unwrap();
+    engine.init_async(home.to_str().unwrap(), 0).await.unwrap();
     engine
         .setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,
@@ -1641,7 +1641,10 @@ async fn snell_random_probe_matches_mihomo() {
         android: false,
         platform: Arc::new(NativePlatform::new()),
     });
-    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine
         .setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,
@@ -1854,7 +1857,10 @@ async fn mihomo_hysteria2_uses_concord_realm_server() {
         android: false,
         platform: Arc::new(NativePlatform::new()),
     });
-    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine
         .setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,
@@ -1995,7 +2001,10 @@ async fn mihomo_client_reaches_concord_hysteria2_via_realm() {
         android: false,
         platform: Arc::new(NativePlatform::new()),
     });
-    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine
         .setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,
@@ -2222,7 +2231,8 @@ async fn concord_hysteria2_registers_with_mihomo_realm_and_handles_409() {
         platform: Arc::new(NativePlatform::new()),
     });
     engine
-        .init(concord_dir.path().to_str().unwrap(), 0)
+        .init_async(concord_dir.path().to_str().unwrap(), 0)
+        .await
         .unwrap();
     engine
         .setup(SetupRequest {
@@ -2446,7 +2456,10 @@ async fn mieru_tcp_probe_matches_mihomo() {
         android: false,
         platform: Arc::new(NativePlatform::new()),
     });
-    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine
         .setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,
@@ -2561,7 +2574,10 @@ async fn vless_decryption_negative_and_restart_recovery() {
             android: false,
             platform: Arc::new(NativePlatform::new()),
         });
-        engine.init(home.path().to_str().unwrap(), 0).unwrap();
+        engine
+            .init_async(home.path().to_str().unwrap(), 0)
+            .await
+            .unwrap();
         engine
             .setup(SetupRequest {
                 source: concord_engine::ProfileSource::Working,
@@ -2831,7 +2847,10 @@ async fn vless_decryption_failure_probe_matches_mihomo() {
         android: false,
         platform: Arc::new(NativePlatform::new()),
     });
-    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine
         .setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,
@@ -3195,7 +3214,10 @@ async fn xhttp_http_probe_matches_mihomo() {
         android: false,
         platform: Arc::new(NativePlatform::new()),
     });
-    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine
         .setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,

@@ -147,20 +147,6 @@ impl Control {
         });
     }
 
-    /// Takes the controller from the profile in force. A core running on its own
-    /// calls this when it loads its profile, not on a dashboard's reload, as
-    /// mihomo recreates the controller only when it parses its config.
-    pub async fn adopt_profile_controller(&self) {
-        if self.host_owned() {
-            return;
-        }
-        let (address, secret, cors) = self.engine.profile_controller().await;
-        self.set_external_controller(ControllerSettings {
-            address,
-            secret,
-            cors,
-        });
-    }
     pub fn engine(&self) -> &Arc<Engine> {
         &self.engine
     }

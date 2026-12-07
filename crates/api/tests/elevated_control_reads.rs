@@ -238,6 +238,7 @@ async fn elevated_control_rpcs_reject_outside_home_hard_links_and_symlink_parent
     let meta = std::fs::metadata(dir.path()).unwrap();
     engine
         .init_with_home(HomeDir::with_owner(dir.path(), meta.uid(), meta.gid()), 0)
+        .await
         .unwrap();
     let control = Control::new(engine.clone(), bus, ControlOptions::default());
 

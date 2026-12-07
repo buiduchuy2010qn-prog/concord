@@ -511,6 +511,15 @@ pub struct ShadowQuicServer {
 pub struct InboundDefs {
     pub listeners: Vec<ListenerDef>,
     pub tunnels: Vec<TunnelDef>,
+    pub skipped: Vec<SkippedListener>,
+}
+
+/// A listener the profile declares which could not be read, so nothing serves it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SkippedListener {
+    Named(String),
+    /// By the top-level key of a default listener.
+    Default(&'static str),
 }
 
 /// A `proxy` or `rule` naming nothing in the profile is refused, where mihomo falls back to

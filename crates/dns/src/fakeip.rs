@@ -57,6 +57,7 @@ pub struct FakeIpPool {
     gateway: u128,
     first: u128,
     last: u128,
+    capacity: usize,
     state: Mutex<PoolState>,
     changed: Notify,
 }
@@ -89,6 +90,7 @@ impl FakeIpPool {
             gateway,
             first,
             last,
+            capacity: size,
             state: Mutex::new(PoolState {
                 offset: first - 1,
                 by_host: LruCache::new(size),
@@ -151,6 +153,12 @@ impl FakeIpPool {
 
     pub fn is_broadcast(&self, ip: IpAddr) -> bool {
         to_bits(ip) == self.last && self.network.contains(ip)
+    }
+
+    /// Whether `other` hands out the same addresses and keeps as many mappings.
+    pub(crate) fn allocates_like(&self, other: &FakeIpPool) -> bool {
+        (self.v6, self.first, self.last, self.capacity)
+            == (other.v6, other.first, other.last, other.capacity)
     }
 
     pub fn flush(&self) {
@@ -251,10 +259,11 @@ impl FakeIpPool {
     }
 
     /// Carries over the mappings of the previous configuration's pool whose addresses this
-    /// one hands out; the allocation cursor follows only for the same range.
-    pub fn adopt(&self, old: &FakeIpPool) {
+    /// one hands out; the allocation cursor follows only for the same range. False when
+    /// that leaves this one with none of them.
+    pub fn adopt(&self, old: &FakeIpPool) -> bool {
         if std::ptr::eq(self, old) {
-            return;
+            return true;
         }
         let mut mine = lock(&self.state);
         let theirs = lock(&old.state);
@@ -274,6 +283,7 @@ impl FakeIpPool {
             mine.offset = theirs.offset;
         }
         self.mark_changed(&mut mine);
+        !mine.by_ip.is_empty()
     }
 }
 

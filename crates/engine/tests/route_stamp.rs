@@ -38,7 +38,7 @@ struct Rig {
 }
 
 impl Rig {
-    fn new() -> Rig {
+    async fn new() -> Rig {
         let stamps = Arc::new(Stamps::default());
         let engine = Engine::new(EngineConfig {
             sink: stamps.clone(),
@@ -46,7 +46,10 @@ impl Rig {
             platform: Arc::new(NativePlatform::new()),
         });
         let home = tempfile::tempdir().unwrap();
-        engine.init(home.path().to_str().unwrap(), 0).unwrap();
+        engine
+            .init_async(home.path().to_str().unwrap(), 0)
+            .await
+            .unwrap();
         Rig {
             engine,
             stamps,
@@ -115,7 +118,7 @@ async fn http_body(body: &'static str) -> SocketAddr {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_apply_and_a_listener_start_advance_the_epoch() {
-    let rig = Rig::new();
+    let rig = Rig::new().await;
     rig.apply("rules:\n  - MATCH,DIRECT\n").await;
     let applied = rig.stamp();
 
@@ -133,7 +136,7 @@ async fn an_apply_and_a_listener_start_advance_the_epoch() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_start_and_a_stop_report_the_listeners_with_the_epoch_they_move() {
-    let rig = Rig::new();
+    let rig = Rig::new().await;
     rig.apply("rules:\n  - MATCH,DIRECT\n").await;
     let applied = rig.engine.watch_route(true);
     assert!(!applied.running);
@@ -152,7 +155,7 @@ async fn a_start_and_a_stop_report_the_listeners_with_the_epoch_they_move() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_network_advances_the_epoch() {
-    let rig = Rig::new();
+    let rig = Rig::new().await;
     rig.apply("rules:\n  - MATCH,DIRECT\n").await;
     let before = rig.stamp();
 
@@ -164,7 +167,7 @@ async fn a_new_network_advances_the_epoch() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repeating_a_mode_moves_the_route_once_and_a_pick_never_moves_the_epoch() {
-    let rig = Rig::new();
+    let rig = Rig::new().await;
     rig.apply(
         "proxy-groups:\n  - {name: G, type: select, proxies: [DIRECT, REJECT]}\nrules:\n  - MATCH,G\n",
     )
@@ -194,7 +197,7 @@ async fn repeating_a_mode_moves_the_route_once_and_a_pick_never_moves_the_epoch(
 async fn a_provider_that_swaps_its_nodes_moves_the_route_and_the_same_content_does_not() {
     let server =
         http_body("proxies:\n  - {name: one, type: socks5, server: 127.0.0.1, port: 1}\n").await;
-    let rig = Rig::new();
+    let rig = Rig::new().await;
     rig.apply(&format!(
         "proxy-providers:\n  sub:\n    type: http\n    url: http://{server}/p\n    path: providers/p.yaml\n\
          proxy-groups:\n  - {{name: G, type: select, use: [sub]}}\nrules:\n  - MATCH,DIRECT\n"

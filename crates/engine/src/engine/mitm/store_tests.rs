@@ -487,7 +487,7 @@ async fn a_close_ends_the_refreshes_and_waits_for_the_apply_in_flight() {
             drop(candidate);
             tokio::time::timeout(TIMEOUT, close).await.unwrap();
         }
-        assert!(!rig.store.has_profile());
+        assert!(rig.store.applied().is_none());
         assert_eq!(
             std::fs::read(rig.dir.path().join(index_path())).unwrap(),
             index_before

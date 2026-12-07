@@ -11,7 +11,7 @@ use concord_common::serve::{InboundCx, Peer, StreamService};
 use concord_common::{
     BoxStream, ClockOffset, FlowHandler, FlowMeta, Tasks, UdpFlow, UdpPayload, UdpReply,
 };
-use concord_config::listener::Hysteria2RealmServer;
+use concord_config::listener::{Hysteria2RealmServer, ListenerKind, TcpSecurity, VmessServer};
 use concord_platform::HomeDir;
 use futures_util::{FutureExt, StreamExt};
 use serde_json::{Value, json};
@@ -41,20 +41,21 @@ async fn start_realm(
     let home = Arc::new(HomeDir::new(tmp.path().to_path_buf()));
     let stop = CancellationToken::new();
     let tasks = crate::testing::test_tasks().with_stop(stop.clone());
-    let carried = Carried::default();
+    let mut carried = Carried::default();
     let clock = Arc::new(ClockOffset::default());
     let keep = Keep::Named("realm-test".into());
     let env = ServerEnv {
         home: &home,
         tasks: &tasks,
         keep: &keep,
-        carried: &carried,
+        installed: &Carried::default(),
+        carried: &mut carried,
         clock: &clock,
         resolver: None,
         trust: None,
     };
-    let kept = Kept::default();
-    let realm = Realm::new(&cfg, &kept, &env).unwrap();
+    let mut kept = Kept::default();
+    let realm = Realm::new(&cfg, &mut kept, &env).unwrap();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let cx = Arc::new(InboundCx {
@@ -952,21 +953,22 @@ async fn kept_carries_state_when_unchanged_and_rebuilds_on_change() {
     let home = Arc::new(HomeDir::new(tmp.path().to_path_buf()));
     let stop = CancellationToken::new();
     let tasks = crate::testing::test_tasks().with_stop(stop.clone());
-    let carried = Carried::default();
+    let mut carried = Carried::default();
     let clock = Arc::new(ClockOffset::default());
     let keep = Keep::Named("realm-kept".into());
     let env = ServerEnv {
         home: &home,
         tasks: &tasks,
         keep: &keep,
-        carried: &carried,
+        installed: &Carried::default(),
+        carried: &mut carried,
         clock: &clock,
         resolver: None,
         trust: None,
     };
-    let kept = Kept::default();
+    let mut kept = Kept::default();
     let cfg = base_cfg("tok-1");
-    let first = Realm::new(&cfg, &kept, &env).unwrap();
+    let first = Realm::new(&cfg, &mut kept, &env).unwrap();
     let sid = first
         .core
         .state
@@ -978,7 +980,7 @@ async fn kept_carries_state_when_unchanged_and_rebuilds_on_change() {
         )
         .unwrap();
 
-    let second = Realm::new(&cfg, &kept, &env).unwrap();
+    let second = Realm::new(&cfg, &mut kept, &env).unwrap();
     assert!(Arc::ptr_eq(&first.core, &second.core));
     drop(first);
     let old_state = second.core.state.clone();
@@ -989,7 +991,7 @@ async fn kept_carries_state_when_unchanged_and_rebuilds_on_change() {
         .unwrap();
 
     let changed = base_cfg("tok-2");
-    let third = Realm::new(&changed, &kept, &env).unwrap();
+    let third = Realm::new(&changed, &mut kept, &env).unwrap();
     assert!(!Arc::ptr_eq(&second.core, &third.core));
     assert_eq!(poll_kind(&mut events), None);
     drop(second);
@@ -1007,7 +1009,7 @@ async fn kept_carries_state_when_unchanged_and_rebuilds_on_change() {
         max_realms: 1,
         ..changed.clone()
     };
-    let fourth = Realm::new(&capped, &kept, &env).unwrap();
+    let fourth = Realm::new(&capped, &mut kept, &env).unwrap();
     assert!(!Arc::ptr_eq(&third.core, &fourth.core));
 
     let made = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
@@ -1023,7 +1025,7 @@ async fn kept_carries_state_when_unchanged_and_rebuilds_on_change() {
         }),
         ..capped.clone()
     };
-    let fifth = Realm::new(&secured, &kept, &env).unwrap();
+    let fifth = Realm::new(&secured, &mut kept, &env).unwrap();
     assert!(Arc::ptr_eq(&fourth.core, &fifth.core));
     assert!(fifth.tls.is_some());
 
@@ -1058,4 +1060,92 @@ fn stale_sse_drop_does_not_overwrite_replacement_channel() {
     drop(first);
     heartbeat();
     assert_eq!(poll_kind(&mut subscribe()), Some(Some("heartbeat_ack")));
+}
+
+#[tokio::test]
+async fn only_an_installed_realm_config_hands_its_sessions_on() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = Arc::new(HomeDir::new(tmp.path().to_path_buf()));
+    let stop = CancellationToken::new();
+    let tasks = crate::testing::test_tasks().with_stop(stop.clone());
+    let clock = Arc::new(ClockOffset::default());
+    let keep = Keep::Named("realm-installed".into());
+    let build = |installed: &Carried, kind: &ListenerKind| {
+        let mut next = Carried::default();
+        next.declare(installed, &keep);
+        let service = crate::server::build(
+            kind,
+            &mut ServerEnv {
+                home: &home,
+                tasks: &tasks,
+                keep: &keep,
+                installed,
+                carried: &mut next,
+                clock: &clock,
+                resolver: None,
+                trust: None,
+            },
+        );
+        (next, service)
+    };
+    let install = |installed: &mut Carried, kind: &ListenerKind| {
+        let (next, service) = build(installed, kind);
+        installed.retire_untaken(&next);
+        *installed = next;
+        service
+    };
+    let realm = |token: &str| ListenerKind::Hysteria2Realm(base_cfg(token));
+    let core = |installed: &Carried| installed.realm(&keep).0.upgrade().unwrap();
+    let mut installed = Carried::default();
+
+    let _first = install(&mut installed, &realm("tok-1"));
+    let first = core(&installed);
+    drop(build(&installed, &realm("tok-2")));
+    let _reloaded = install(&mut installed, &realm("tok-1"));
+    assert!(Arc::ptr_eq(&core(&installed), &first));
+    assert!(!first.stop.is_cancelled());
+
+    let _changed = install(&mut installed, &realm("tok-2"));
+    assert!(first.stop.is_cancelled());
+    let _back = install(&mut installed, &realm("tok-1"));
+    let back = core(&installed);
+    assert!(!Arc::ptr_eq(&back, &first));
+
+    // A kind that keeps nothing of the name is only declared.
+    let mut plain = Carried::default();
+    plain.declare(&installed, &keep);
+    installed.retire_untaken(&plain);
+    installed = plain;
+    assert!(back.stop.is_cancelled());
+
+    let _again = install(&mut installed, &realm("tok-1"));
+    let failing = core(&installed);
+    let unreadable = ListenerKind::Hysteria2Realm(Hysteria2RealmServer {
+        tls: Some(concord_config::listener::TcpTls {
+            tls: concord_config::listener::ServerTls {
+                certificate: "missing.crt".into(),
+                private_key: "missing.key".into(),
+                client_auth: concord_config::listener::ClientAuth::None,
+                client_auth_cert: String::new(),
+            },
+            ech_key: String::new(),
+        }),
+        ..base_cfg("tok-1")
+    });
+    assert!(install(&mut installed, &unreadable).is_err());
+    assert!(failing.stop.is_cancelled());
+
+    let _last = install(&mut installed, &realm("tok-1"));
+    let last = core(&installed);
+    let replays = installed.of(&keep);
+    let vmess = ListenerKind::Vmess(VmessServer {
+        users: Default::default(),
+        security: TcpSecurity::Plain,
+        carriers: Default::default(),
+        mux: Default::default(),
+    });
+    assert!(install(&mut installed, &vmess).is_ok());
+    assert!(last.stop.is_cancelled());
+    assert!(Arc::ptr_eq(&installed.of(&keep), &replays));
+    stop.cancel();
 }

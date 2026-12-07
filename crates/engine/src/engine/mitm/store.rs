@@ -39,7 +39,7 @@ const DOWNLOAD_CONCURRENCY: usize = 4;
 
 pub(super) type Gate = tokio::sync::OwnedMutexGuard<()>;
 
-pub(super) struct Applied {
+pub(crate) struct Applied {
     pub(super) section: MitmDef,
     pub(super) modules: Vec<AppliedModule>,
     pub(super) limits: Limits,
@@ -168,12 +168,7 @@ impl ResourceStore {
         (entry.file.as_deref().map(managed_rel), status, entry.error)
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_profile(&self) -> bool {
-        lock(&self.state).profile.is_some()
-    }
-
-    pub(super) fn applied(&self) -> Option<Arc<Applied>> {
+    pub(crate) fn applied(&self) -> Option<Arc<Applied>> {
         let state = lock(&self.state);
         state
             .profile

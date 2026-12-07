@@ -159,6 +159,10 @@ pub(crate) struct RuleProviders {
 }
 
 impl RuleProviders {
+    pub fn home(&self) -> &HomeDir {
+        &self.home
+    }
+
     pub fn new(
         defs: &[RuleProviderDef],
         store: &Arc<RuleSetStore>,

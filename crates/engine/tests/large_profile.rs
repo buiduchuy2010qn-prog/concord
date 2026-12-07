@@ -118,7 +118,10 @@ fn stages_of_a_large_profile() {
             android: false,
             platform: Arc::new(NativePlatform::new()),
         });
-        engine.init(home.path().to_str().unwrap(), 0).unwrap();
+        engine
+            .init_async(home.path().to_str().unwrap(), 0)
+            .await
+            .unwrap();
         report("engine");
         engine
             .setup(SetupRequest {

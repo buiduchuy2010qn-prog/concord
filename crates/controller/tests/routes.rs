@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use concord_api::{Control, ControlOptions, ControlService, Delivery, EventBus, LogBridge};
+use concord_api::{
+    Control, ControlOptions, ControlService, Delivery, EventBus, LogBridge, Origin, Reload,
+};
 use concord_common::sync::lock;
 use concord_engine::{Engine, EngineConfig};
 use concord_platform::NativePlatform;
@@ -82,10 +84,17 @@ impl Rig {
             ));
         }
         std::fs::write(dir.path().join("config.yaml"), profile).unwrap();
-        control
-            .config_apply(ConfigApplyParams::default())
-            .await
-            .unwrap();
+        if profile_controller {
+            control
+                .reload_profile_as(Origin::Host, Reload::Started)
+                .await
+                .unwrap();
+        } else {
+            control
+                .config_apply(ConfigApplyParams::default())
+                .await
+                .unwrap();
+        }
         let stop = CancellationToken::new();
         let served = tokio::spawn(concord_controller::serve(control.clone(), stop.clone()));
         let rig = Rig {
@@ -97,9 +106,7 @@ impl Rig {
             served,
             _dir: dir,
         };
-        if profile_controller {
-            rig.control.adopt_profile_controller().await;
-        } else {
+        if !profile_controller {
             rig.listen(port).await;
         }
         rig.wait_open(port).await;
@@ -2020,6 +2027,181 @@ async fn a_selection_succeeds_when_its_file_cannot_be_written_and_retries_later(
     std::fs::remove_dir(&file).unwrap();
     assert_eq!(choose().await.status, 204);
     assert!(file.is_file());
+    rig.stop.cancel();
+    rig.served.await.unwrap();
+}
+
+/// The status the controller answers a `GET /version` with, or `None` when nothing answered.
+async fn status(port: u16, secret: &str) -> Option<u16> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.ok()?;
+    let request = format!(
+        "GET /version HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nAuthorization: Bearer {secret}\r\n\r\n"
+    );
+    let mut reply = Vec::new();
+    stream.write_all(request.as_bytes()).await.ok()?;
+    timeout(PATIENCE, stream.read_to_end(&mut reply))
+        .await
+        .ok()?
+        .ok()?;
+    std::str::from_utf8(reply.get(9..12)?).ok()?.parse().ok()
+}
+
+/// Fills the fake-IP pool through the real DNS listener, which is all a dashboard-side test sees.
+async fn fill_fake_ips(dns: u16, names: usize) {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut buf = [0u8; 512];
+    for n in 0..names {
+        let mut query = (n as u16).to_be_bytes().to_vec();
+        query.extend_from_slice(&[1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        for label in [format!("filler{n}"), "example".into(), "com".into()] {
+            query.push(u8::try_from(label.len()).unwrap());
+            query.extend_from_slice(label.as_bytes());
+        }
+        query.extend_from_slice(&[0, 0, 1, 0, 1]);
+        let mut asked = 0;
+        loop {
+            socket.send_to(&query, ("127.0.0.1", dns)).await.unwrap();
+            match timeout(Duration::from_millis(200), socket.recv_from(&mut buf)).await {
+                Ok(received) => {
+                    received.unwrap();
+                    if buf[..2] == query[..2] {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    asked += 1;
+                    assert!(asked < 50, "the DNS listener never answered filler{n}");
+                }
+            }
+        }
+    }
+}
+
+fn fake_ip_profile(dns: u16) -> String {
+    format!(
+        "dns:\n  enable: true\n  listen: 127.0.0.1:{dns}\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  nameserver: ['127.0.0.1:1']\nprofile:\n  store-fake-ip: true\nrules:\n  - MATCH,DIRECT\n"
+    )
+}
+
+/// Runs `change` on a core whose old saver has a large last write to make, and checks that the
+/// old secret is refused with a 401 before that write, and that the new one is admitted.
+async fn tightens_before_the_old_saver_has_written(
+    rig: &Rig,
+    dns: u16,
+    new: &str,
+    change: impl std::future::Future<Output = ()>,
+) {
+    rig.control.engine().start_listeners().await;
+    fill_fake_ips(dns, 60_000).await;
+    let cache = rig._dir.path().join("fake-ip.cache");
+    let len = |file: &std::path::Path| std::fs::metadata(file).ok().map(|meta| meta.len());
+    let before = len(&cache);
+    assert_eq!(status(rig.port, rig.secret).await, Some(200));
+    let watching = tokio::spawn({
+        let (port, secret, cache) = (rig.port, rig.secret, cache.clone());
+        async move {
+            while status(port, secret).await != Some(401) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            len(&cache)
+        }
+    });
+
+    change.await;
+
+    let at_switch = timeout(Duration::from_secs(20), watching)
+        .await
+        .expect("the old secret was never refused")
+        .unwrap();
+    assert_eq!(
+        at_switch, before,
+        "the old secret was still admitted after the old saver had written"
+    );
+    for _ in 0..500 {
+        if len(&cache) != before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_ne!(len(&cache), before, "the old saver never wrote");
+    assert_eq!(status(rig.port, new).await, Some(200));
+    assert_eq!(status(rig.port, rig.secret).await, Some(401));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rotated_secret_takes_effect_before_the_old_saver_has_written() {
+    let dns = port_to_bind_later();
+    let rig = Rig::with_profile(false, &fake_ip_profile(dns)).await;
+    tightens_before_the_old_saver_has_written(&rig, dns, "tightened", async {
+        rig.control
+            .config_apply(ConfigApplyParams {
+                host: Some(HostSettings {
+                    secret: Some("tightened".into()),
+                    ..HostSettings::default()
+                }),
+                ..ConfigApplyParams::default()
+            })
+            .await
+            .unwrap();
+    })
+    .await;
+    rig.stop.cancel();
+    rig.served.await.unwrap();
+}
+
+fn with_controller(profile: &str, port: u16, secret: &str) -> String {
+    format!("{profile}external-controller: 127.0.0.1:{port}\nsecret: {secret}\n")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_profile_load_takes_its_secret_before_the_old_saver_has_written() {
+    let dns = port_to_bind_later();
+    let rig = Rig::with_profile(true, &fake_ip_profile(dns)).await;
+    tightens_before_the_old_saver_has_written(&rig, dns, "tightened", async {
+        std::fs::write(
+            rig._dir.path().join("config.yaml"),
+            with_controller(&fake_ip_profile(dns), rig.port, "tightened"),
+        )
+        .unwrap();
+        rig.control
+            .reload_profile_as(Origin::Host, Reload::Started)
+            .await
+            .unwrap();
+    })
+    .await;
+    rig.stop.cancel();
+    rig.served.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dashboard_reload_beside_a_profile_load_leaves_the_controller_to_the_load() {
+    let rig = Rig::new(true).await;
+    for round in 0..20 {
+        let (loaded, dashboard) = (format!("loaded{round}"), format!("dashboard{round}"));
+        std::fs::write(
+            rig._dir.path().join("config.yaml"),
+            with_controller(PROFILE, rig.port, &loaded),
+        )
+        .unwrap();
+        let load = rig.control.reload_profile_as(Origin::Host, Reload::Started);
+        let reload = async {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            rig.control
+                .reload_profile_as(
+                    Origin::Controller,
+                    Reload::Text(with_controller(PROFILE, rig.port, &dashboard)),
+                )
+                .await
+        };
+        let (load, reload) = tokio::join!(load, reload);
+        load.unwrap();
+        reload.unwrap();
+        assert_eq!(
+            rig.control.external_controller().borrow().secret,
+            loaded,
+            "round {round}"
+        );
+    }
     rig.stop.cancel();
     rig.served.await.unwrap();
 }

@@ -1,9 +1,8 @@
 use concord_common::sync::lock;
 use concord_common::{RouteStamp, RouteView};
-use concord_config::general::ControllerCors;
 use concord_tun::Congestion;
 
-use super::{Engine, MitmService};
+use super::{Applied, Engine, MitmService};
 use crate::apply;
 use crate::faults::ServiceFault;
 use crate::lan;
@@ -42,29 +41,17 @@ impl Engine {
         self.shared.clock.nanos()
     }
 
-    /// The profile's `external-controller` and `secret`; empty while a host owns them.
-    pub async fn profile_controller(&self) -> (String, String, ControllerCors) {
-        self.state
-            .lock()
-            .await
-            .as_ref()
-            .map(|applied| {
-                (
-                    applied.general.external_controller.clone(),
-                    applied.general.secret.clone(),
-                    applied.general.external_controller_cors.clone(),
-                )
-            })
-            .unwrap_or_default()
-    }
-
     pub async fn general(&self) -> Option<GeneralView> {
         let state = self.state.lock().await;
         let applied = state.as_ref()?;
         let seq = *self.intent.lock().await;
+        Some(self.general_view(applied, seq))
+    }
+
+    pub(super) fn general_view(&self, applied: &Applied, seq: u64) -> GeneralView {
         let general = &applied.general;
         let urls = self.shared.geo.urls.load();
-        Some(GeneralView {
+        GeneralView {
             seq,
             port: general.port,
             socks_port: general.socks_port,
@@ -113,7 +100,7 @@ impl Engine {
                 .map(|outbounds| outbounds.selections())
                 .unwrap_or_default(),
             fell_back: applied.fell_back,
-        })
+        }
     }
 
     pub fn rules(&self) -> Vec<RuleView> {
@@ -201,7 +188,7 @@ impl Engine {
     }
 }
 
-pub(super) fn users_of(general: &concord_config::general::General) -> Vec<String> {
+fn users_of(general: &concord_config::general::General) -> Vec<String> {
     general
         .authentication
         .iter()

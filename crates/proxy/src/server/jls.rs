@@ -232,20 +232,21 @@ mod tests {
     #[test]
     fn a_listener_built_again_shares_the_hellos_its_name_kept() {
         let dir = tempfile::tempdir().unwrap();
-        let carried = Carried::default();
+        let mut carried = Carried::default();
         let keep = Keep::Named("in".into());
-        let env = ServerEnv {
+        let mut env = ServerEnv {
             home: &Arc::new(concord_platform::HomeDir::new(dir.path())),
             tasks: &crate::testing::test_tasks(),
             keep: &keep,
-            carried: &carried,
+            installed: &Carried::default(),
+            carried: &mut carried,
             clock: &Arc::default(),
             resolver: None,
             trust: None,
         };
         let security = UserSecurity::Jls(def("a.test:443".into()));
-        let first = AuthFront::new(&security, &env).unwrap();
-        let again = AuthFront::new(&security, &env).unwrap();
+        let first = AuthFront::new(&security, &mut env).unwrap();
+        let again = AuthFront::new(&security, &mut env).unwrap();
         assert_eq!(Arc::strong_count(&carried.of(&keep).jls), 3);
         drop((first, again));
     }

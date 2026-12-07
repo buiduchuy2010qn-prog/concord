@@ -120,7 +120,10 @@ pub fn from_general(general: &Map, report: &mut LoadReport) -> Result<InboundDef
         let mut f = Fields::new(tuic, "tuic-server", true);
         match default_tuic(&mut f) {
             Ok(def) => defs.listeners.extend(def),
-            Err(err) => report.warn("listener_skipped", "tuic-server", err.to_string()),
+            Err(err) => {
+                defs.skipped.push(SkippedListener::Default("tuic-server"));
+                report.warn("listener_skipped", "tuic-server", err.to_string());
+            }
         }
         report.warn_ignored("", &f.take_ignored());
     }
@@ -190,8 +193,9 @@ pub fn read(
                 defs.listeners.push(def);
             }
             Err(Fail::Skip(Skip(reason))) => {
-                let name = map.get("name").and_then(Value::as_str).unwrap_or_default();
+                let name = Fields::new(map, "", true).string("name")?;
                 report.warn("listener_skipped", path, format!("{name}: {reason}"));
+                defs.skipped.push(SkippedListener::Named(name));
             }
             Err(Fail::Hard(err)) => return Err(err),
         }
@@ -214,7 +218,10 @@ pub fn read(
                 kind: kind(user, secret),
                 default_of: Some(key),
             }),
-            Err(err) => report.warn("listener_skipped", key, err.to_string()),
+            Err(err) => {
+                defs.skipped.push(SkippedListener::Default(key));
+                report.warn("listener_skipped", key, err.to_string());
+            }
         }
     }
     for (index, value) in tunnels.iter().enumerate() {
@@ -256,7 +263,7 @@ fn global_vmess(username: String, uuid: String) -> ListenerKind {
 /// (`listener/shadowsocks/utils.go:51-63`): the scheme is not checked, and the user and
 /// secret are percent-decoded, a malformed escape refused.
 fn global_url(text: &str) -> Result<(String, String, Binds)> {
-    let invalid = || ConfigError::new(format!("invalid listener url {text}"));
+    let invalid = || ConfigError::new("invalid listener url");
     let (_, rest) = text.split_once("://").ok_or_else(invalid)?;
     let (userinfo, hosts) = rest.rsplit_once('@').ok_or_else(invalid)?;
     let (user, secret) = userinfo.split_once(':').ok_or_else(invalid)?;

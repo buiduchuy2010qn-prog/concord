@@ -49,7 +49,7 @@ struct Rig {
 }
 
 impl Rig {
-    fn new() -> Rig {
+    async fn new() -> Rig {
         let events = Arc::new(Events::default());
         let engine = Engine::new(EngineConfig {
             sink: events.clone(),
@@ -57,7 +57,10 @@ impl Rig {
             platform: Arc::new(NativePlatform::new()),
         });
         let home = tempfile::tempdir().unwrap();
-        engine.init(home.path().to_str().unwrap(), 0).unwrap();
+        engine
+            .init_async(home.path().to_str().unwrap(), 0)
+            .await
+            .unwrap();
         Rig {
             engine,
             events,
@@ -120,7 +123,7 @@ async fn serve(body: Option<&'static [u8]>) -> SocketAddr {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unknown_resource_is_refused() {
-    let rig = Rig::new();
+    let rig = Rig::new().await;
     rig.apply("rules:\n  - MATCH,DIRECT\n").await;
 
     let failure = rig.engine.geo_update("GEOFOO").unwrap_err();
@@ -135,7 +138,7 @@ async fn an_unknown_resource_is_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_update_per_resource_runs_at_a_time() {
     let stuck = serve(None).await;
-    let rig = Rig::new();
+    let rig = Rig::new().await;
     rig.apply(&format!(
         "geox-url:\n  mmdb: http://{stuck}/m\n  asn: http://{stuck}/a\nrules:\n  - MATCH,DIRECT\n"
     ))
@@ -156,7 +159,7 @@ async fn one_update_per_resource_runs_at_a_time() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_download_ends_the_update_with_an_error_and_frees_the_resource() {
     let server = serve(Some(b"")).await;
-    let rig = Rig::new();
+    let rig = Rig::new().await;
     rig.apply(&format!(
         "geox-url:\n  mmdb: http://{server}/m\nrules:\n  - MATCH,DIRECT\n"
     ))
@@ -179,7 +182,7 @@ async fn a_failed_download_ends_the_update_with_an_error_and_frees_the_resource(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_download_equal_to_the_file_on_disk_is_skipped_and_does_not_move_the_route() {
     let server = serve(Some(b"same bytes")).await;
-    let rig = Rig::new();
+    let rig = Rig::new().await;
     std::fs::write(rig.home.path().join("geoip.metadb"), b"same bytes").unwrap();
     rig.apply(&format!(
         "geox-url:\n  mmdb: http://{server}/m\nrules:\n  - MATCH,DIRECT\n"
@@ -201,7 +204,7 @@ async fn a_download_equal_to_the_file_on_disk_is_skipped_and_does_not_move_the_r
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_invalid_download_leaves_the_file_on_disk() {
     let server = serve(Some(b"not a database")).await;
-    let rig = Rig::new();
+    let rig = Rig::new().await;
     std::fs::write(rig.home.path().join("geoip.metadb"), b"old bytes").unwrap();
     rig.apply(&format!(
         "geox-url:\n  mmdb: http://{server}/m\nrules:\n  - MATCH,DIRECT\n"
@@ -234,7 +237,7 @@ async fn an_invalid_download_leaves_the_file_on_disk() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_database_the_profile_needs_and_lacks_is_fetched_and_reported() {
     let server = serve(Some(b"not a database")).await;
-    let rig = Rig::new();
+    let rig = Rig::new().await;
     std::fs::write(
         rig.home.path().join("config.yaml"),
         format!(
@@ -265,7 +268,7 @@ async fn a_database_the_profile_needs_and_lacks_is_fetched_and_reported() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_asn_database_the_rules_lack_is_fetched_after_the_apply() {
     let server = serve(Some(b"not a database")).await;
-    let rig = Rig::new();
+    let rig = Rig::new().await;
     std::fs::write(
         rig.home.path().join("config.yaml"),
         format!("geox-url:\n  asn: http://{server}/a\nrules:\n  - IP-ASN,13335,DIRECT\n  - MATCH,DIRECT\n"),
@@ -296,7 +299,7 @@ async fn an_asn_database_the_rules_lack_is_fetched_after_the_apply() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_database_dns_needs_and_lacks_is_fetched_and_reported() {
     let server = serve(Some(b"not a database")).await;
-    let rig = Rig::new();
+    let rig = Rig::new().await;
     std::fs::write(
         rig.home.path().join("config.yaml"),
         format!(
@@ -347,7 +350,7 @@ fn memory() -> Option<(f64, f64)> {
 async fn update_peak(kind: &str, key: &str, name: &str, rule: &str, body: &'static [u8]) {
     let server = serve(Some(body)).await;
     for changed in [false, true] {
-        let rig = Rig::new();
+        let rig = Rig::new().await;
         let mut old = body.to_vec();
         if changed {
             let letter = (old.len() / 2..old.len())

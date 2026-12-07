@@ -116,7 +116,7 @@ impl Lifetime {
         })
     }
 
-    fn still(&self, ticket: LifeTicket) -> Result<(), Failure> {
+    pub(super) fn still(&self, ticket: LifeTicket) -> Result<(), Failure> {
         if ticket.engine != self.engine {
             return Err(Failure::core("the ticket belongs to another engine"));
         }
@@ -144,10 +144,6 @@ impl Lifetime {
             }
         });
         refused.map_or(Ok(()), Err)
-    }
-
-    pub(super) fn reopen_now(&self) -> Result<(), Failure> {
-        self.reopen().or_else(Stage::admits)
     }
 
     pub(super) async fn reopen_once_ended(&self) -> Result<(), Failure> {

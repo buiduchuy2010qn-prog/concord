@@ -40,7 +40,7 @@ impl Front {
     pub(super) fn build(
         security: &TcpSecurity,
         carriers: &HttpCarriersDef,
-        env: &ServerEnv<'_>,
+        env: &mut ServerEnv<'_>,
     ) -> Result<Self, ServerError> {
         let xhttp = carriers.xhttp.clone().map(XhttpServer::new);
         let carriers = HttpCarriers {
@@ -58,13 +58,9 @@ impl Front {
                     _cert_watches: setup.watches,
                 }
             }
-            TcpSecurity::Wrapped(Security::Reality(reality)) => {
-                FrontSecurity::Wrap(Wrap::Reality(RealityFront::new(
-                    reality,
-                    env.carried.of(env.keep).reality.clone(),
-                    env.clock.clone(),
-                )?))
-            }
+            TcpSecurity::Wrapped(Security::Reality(reality)) => FrontSecurity::Wrap(Wrap::Reality(
+                RealityFront::new(reality, env.kept().reality.clone(), env.clock.clone())?,
+            )),
             TcpSecurity::Wrapped(Security::WithUser(security)) => {
                 FrontSecurity::Wrap(Wrap::WithUser(AuthFront::new(security, env)?))
             }
@@ -87,12 +83,13 @@ pub(super) enum AuthFront {
 }
 
 impl AuthFront {
-    pub(super) fn new(security: &UserSecurity, env: &ServerEnv<'_>) -> Result<Self, ServerError> {
+    pub(super) fn new(
+        security: &UserSecurity,
+        env: &mut ServerEnv<'_>,
+    ) -> Result<Self, ServerError> {
         Ok(match security {
             UserSecurity::ShadowTls(shadow) => Self::ShadowTls(ShadowFront::new(shadow)),
-            UserSecurity::Jls(jls) => {
-                Self::Jls(JlsFront::new(jls, env.carried.of(env.keep).jls.clone())?)
-            }
+            UserSecurity::Jls(jls) => Self::Jls(JlsFront::new(jls, env.kept().jls.clone())?),
         })
     }
 

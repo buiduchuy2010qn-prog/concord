@@ -216,8 +216,8 @@ async fn a_setup_whose_caller_goes_away_still_hands_its_callback_the_installed_l
         let engine = engine.clone();
         async move {
             let on_committed: OnCommitted = Box::new(move |outcome| {
-                if let Outcome::Installed { log_level } = outcome {
-                    let _ = level_tx.send(log_level);
+                if let Outcome::Installed { general } = outcome {
+                    let _ = level_tx.send(general.log_level);
                 }
             });
             let ticket = engine.life_ticket()?;
@@ -261,8 +261,8 @@ async fn an_update_whose_caller_goes_away_still_moves_the_listener() {
     drop(free);
     let (level_tx, level_rx) = oneshot::channel();
     let on_committed: OnCommitted = Box::new(move |outcome| {
-        if let Outcome::Installed { log_level } = outcome {
-            let _ = level_tx.send(log_level);
+        if let Outcome::Installed { general } = outcome {
+            let _ = level_tx.send(general.log_level);
         }
     });
     let request = UpdateRequest {
@@ -306,11 +306,6 @@ async fn an_init_waits_for_the_commit_holding_the_config_and_then_switches_home(
     })
     .await;
 
-    let busy = engine.init(home_b.path().to_str().unwrap(), 1);
-    assert!(
-        matches!(busy, Err(Failure::EngineBusy("config_apply"))),
-        "a sync init must refuse while a commit holds the config: {busy:?}"
-    );
     let init = init_behind_commit(&engine, home_b.path(), 1).await;
     assert_eq!(engine.home().unwrap().root(), home_a.path());
 

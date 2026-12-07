@@ -283,3 +283,113 @@ fn run_without_a_profile_file_reads_the_working_copy_and_leaves_it_as_it_was() {
     );
     assert_eq!(after.mode() & 0o777, 0o600);
 }
+
+/// The status the controller answers `GET /version` with, or `None` when nothing answered.
+fn status(port: u16, secret: &str) -> Option<u16> {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    write!(
+        stream,
+        "GET /version HTTP/1.1\r\nHost: a\r\nConnection: close\r\nAuthorization: Bearer {secret}\r\n\r\n"
+    )
+    .ok()?;
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).ok()?;
+    reply.get(9..12)?.parse().ok()
+}
+
+/// A core that is killed and reaped when dropped, also when an assertion unwinds past it.
+struct Reaped(Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Fills the fake-IP pool through the core's DNS listener, one question at a time.
+fn fill_fake_ips(dns: u16, names: usize) {
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let mut buf = [0u8; 512];
+    for n in 0..names {
+        let mut query = (n as u16).to_be_bytes().to_vec();
+        query.extend_from_slice(&[1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        for label in [format!("filler{n}"), "example".into(), "com".into()] {
+            query.push(u8::try_from(label.len()).unwrap());
+            query.extend_from_slice(label.as_bytes());
+        }
+        query.extend_from_slice(&[0, 0, 1, 0, 1]);
+        let answered = (0..50).any(|_| {
+            socket.send_to(&query, (Ipv4Addr::LOCALHOST, dns)).unwrap();
+            socket
+                .recv_from(&mut buf)
+                .is_ok_and(|(_, _)| buf[..2] == query[..2])
+        });
+        assert!(answered, "the DNS listener never answered filler{n}");
+    }
+}
+
+#[test]
+fn a_sighup_that_changes_the_secret_refuses_the_old_one_before_the_old_saver_has_written() {
+    let (mixed, api, dns) = (
+        port_to_bind_later(),
+        port_to_bind_later(),
+        port_to_bind_later(),
+    );
+    let profiles = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let config = profiles.path().join("profile.yaml");
+    let profile = |secret: &str| {
+        format!(
+            "mixed-port: {mixed}\nexternal-controller: '127.0.0.1:{api}'\nsecret: {secret}\n\
+             dns:\n  enable: true\n  listen: 127.0.0.1:{dns}\n  enhanced-mode: fake-ip\n  \
+             fake-ip-range: 198.18.0.1/16\n  nameserver: ['127.0.0.1:1']\n\
+             profile:\n  store-fake-ip: true\nrules:\n  - MATCH,DIRECT\n"
+        )
+    };
+    std::fs::write(&config, profile("old")).unwrap();
+    let mut core = Reaped(spawn_run(&config, home.path()));
+    drop(connect_within(api, &mut core.0, Duration::from_secs(20)));
+    fill_fake_ips(dns, 60_000);
+    let cache = home.path().join("fake-ip.cache");
+    let len = || std::fs::metadata(&cache).ok().map(|meta| meta.len());
+    let before = len();
+    assert_eq!(status(api, "old"), Some(200));
+    let watching = {
+        let cache = cache.clone();
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while status(api, "old") != Some(401) {
+                assert!(
+                    Instant::now() < deadline,
+                    "the old secret was never refused"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::fs::metadata(&cache).ok().map(|meta| meta.len())
+        })
+    };
+
+    std::fs::write(&config, profile("new")).unwrap();
+    // SAFETY: the pid is of a child this test spawned and has not reaped.
+    #[allow(unsafe_code, reason = "kill has no safe std wrapper")]
+    let signalled = unsafe { libc::kill(core.0.id() as libc::pid_t, libc::SIGHUP) };
+    assert_eq!(signalled, 0);
+    let at_switch = watching.join().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while len() == before && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let after = (len(), status(api, "new"), status(api, "old"));
+    drop(core);
+    assert_eq!(
+        at_switch, before,
+        "the old secret was still admitted after the old saver had written"
+    );
+    assert_ne!(after.0, before, "the old saver never wrote");
+    assert_eq!((after.1, after.2), (Some(200), Some(401)));
+}

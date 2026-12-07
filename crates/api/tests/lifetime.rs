@@ -110,6 +110,51 @@ async fn a_reload_that_read_its_profile_before_a_restart_is_refused_in_the_next_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_started_profile_read_before_the_home_switched_is_refused() {
+    let (a, b, outside) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let (control, _engine) = standalone();
+    init(&control, a.path()).await;
+    let fifo = outside.path().join("profile.yaml");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    control.set_profile_source(fifo.clone());
+    let reload = tokio::spawn({
+        let control = control.clone();
+        async move {
+            control
+                .reload_profile_as(Origin::Controller, Reload::Started)
+                .await
+        }
+    });
+    let mut writer = tokio::task::spawn_blocking({
+        let fifo = fifo.clone();
+        move || std::fs::OpenOptions::new().write(true).open(fifo).unwrap()
+    })
+    .await
+    .unwrap();
+
+    init(&control, b.path()).await;
+    writer.write_all(b"rules:\n  - MATCH,DIRECT\n").unwrap();
+    drop(writer);
+
+    let error = timeout(PATIENCE, reload)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(error.message.contains("the home changed"), "{error:?}");
+    assert!(!b.path().join("config.yaml").exists());
+    control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_reload_from_the_last_lifetime_leaves_the_next_one_as_it_is() {
     let (a, b, outside) = (
         tempfile::tempdir().unwrap(),

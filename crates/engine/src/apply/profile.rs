@@ -1,3 +1,4 @@
+use std::io;
 use std::sync::Arc;
 
 use concord_config::mitm::modules::{ModuleTexts, Unreadable};
@@ -5,16 +6,22 @@ use concord_config::{ConfigError, LoadOptions, Profile, RawConfig};
 use concord_platform::{HomeDir, ReplaceError};
 
 use super::{ApplyError, Shared, capabilities};
-use crate::engine::ProfileSource;
 use crate::error::Failure;
 use crate::ops::{LoadContext, on_parse_stack};
 
-struct StagedProfile {
-    profile: Profile,
-    save: Option<Vec<u8>>,
-}
-
 type Staged = Result<(RawConfig, Option<Vec<u8>>), ApplyError>;
+
+/// A [`ProfileSource`](crate::ProfileSource) once every file its caller names has been read.
+pub(crate) enum Source {
+    Working,
+    Started,
+    Merged {
+        path: String,
+        read: io::Result<Vec<u8>>,
+        overlay: String,
+    },
+    Replacement(Vec<u8>),
+}
 
 /// A profile that replaces the working one must read and parse, or the apply changes nothing.
 fn replacement(bytes: &[u8]) -> Result<RawConfig, Failure> {
@@ -26,11 +33,8 @@ fn replacement(bytes: &[u8]) -> Result<RawConfig, Failure> {
     concord_config::parse_raw(bytes).map_err(Failure::Config)
 }
 
-fn merged(home: &HomeDir, source: String, overlay: &str) -> Staged {
-    let source_bytes = home.read_caller(&source).map_err(|err| ApplyError::Open {
-        path: source,
-        source: err,
-    })?;
+fn merged(path: String, read: io::Result<Vec<u8>>, overlay: &str) -> Staged {
+    let source_bytes = read.map_err(|source| ApplyError::Open { path, source })?;
     let merged = concord_config::merge_document(&source_bytes, overlay, None)?;
     drop(source_bytes);
     let raw = RawConfig::from_document(merged)?;
@@ -46,21 +50,27 @@ fn working(home: &HomeDir, path: &std::path::Path) -> Staged {
     Ok((concord_config::parse_raw(&bytes)?, None))
 }
 
-async fn load_profile_staged(
+/// The profile and the text to save as the working profile once it is installed. A profile that
+/// replaces the working one and does not load is a `Failure`; the built-in default may stand in
+/// for one rejected with an `ApplyError`.
+pub(crate) async fn read_profile(
     shared: &Shared,
     home: &Arc<HomeDir>,
-    source: ProfileSource,
-) -> Result<Result<StagedProfile, ApplyError>, Failure> {
+    source: Source,
+) -> Result<Result<(Profile, Option<Vec<u8>>), ApplyError>, Failure> {
     let android = shared.android;
     let home = home.clone();
     on_parse_stack(move || {
         let path = home.join("config.yaml");
         let (staged, replaces) = match source {
-            ProfileSource::Working => (working(&home, &path), false),
-            ProfileSource::Merged { path, overlay } => (merged(&home, path, &overlay), false),
-            ProfileSource::Text(bytes) => (Ok((replacement(&bytes)?, Some(bytes))), true),
-            ProfileSource::File(file) => (Ok((replacement(&file.bytes)?, Some(file.bytes))), true),
-            ProfileSource::Started => {
+            Source::Working => (working(&home, &path), false),
+            Source::Merged {
+                path,
+                read,
+                overlay,
+            } => (merged(path, read, &overlay), false),
+            Source::Replacement(bytes) => (Ok((replacement(&bytes)?, Some(bytes))), true),
+            Source::Started => {
                 let bytes = home.read(&path).map_err(|source| Failure::Open {
                     path: path.display().to_string(),
                     source,
@@ -77,7 +87,7 @@ async fn load_profile_staged(
             android,
         };
         match load(raw, &context) {
-            Ok(profile) => Ok(Ok(StagedProfile { profile, save })),
+            Ok(profile) => Ok(Ok((profile, save))),
             Err(err) if replaces => Err(Failure::Config(err)),
             Err(err) => Ok(Err(ApplyError::from(err))),
         }
@@ -116,22 +126,6 @@ pub(crate) async fn save_profile(home: &Arc<HomeDir>, bytes: Vec<u8>) -> Result<
         }
     })
     .await?
-}
-
-/// The profile, what `validate_mitm` made of its MITM section, and the text to save as the
-/// working profile once the profile is installed.
-pub(crate) async fn load_profile_checked<L>(
-    shared: &Shared,
-    home: &Arc<HomeDir>,
-    source: ProfileSource,
-    validate_mitm: impl FnOnce(&concord_config::MitmDef) -> Result<L, Failure>,
-) -> Result<Result<(Profile, L, Option<Vec<u8>>), ApplyError>, Failure> {
-    let staged = match load_profile_staged(shared, home, source).await? {
-        Ok(staged) => staged,
-        Err(err) => return Ok(Err(err)),
-    };
-    let resolved = validate_mitm(&staged.profile.mitm)?;
-    Ok(Ok((staged.profile, resolved, staged.save)))
 }
 
 /// The text of each module the `mitm` section names by a path in the MITM directory, or why

@@ -173,7 +173,6 @@ async fn load(control: &Control, options: &Options, home: &Path) -> Result<(), S
     for warning in applied.warnings {
         eprintln!("[WARNING] {}: {}", warning.path, warning.message);
     }
-    control.adopt_profile_controller().await;
     Ok(())
 }
 

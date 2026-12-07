@@ -668,6 +668,36 @@ fn first_a(message: &Message) -> Option<IpAddr> {
 }
 
 #[test]
+fn a_replacing_resolver_shares_a_pool_only_where_it_allocates_alike() {
+    let cfg = fake_ip_config("udp://127.0.0.1:53".to_string());
+    let (old, sink) = build(&cfg);
+    let replace = |cfg: &concord_config::dns::DnsConfig, stored: bool| {
+        let mut deps = deps(&sink);
+        deps.store_fake_ip = stored;
+        let new =
+            crate::Resolver::replacing(cfg, &HostsConfig::default(), deps, Some(&old)).unwrap();
+        let cold = new.patch_from(&old).len();
+        (new, cold)
+    };
+    let pool = |resolver: &Arc<crate::Resolver>| {
+        let (_, pool) = resolver.fake_ip_pools().next().unwrap();
+        std::ptr::from_ref(pool)
+    };
+
+    let (same, same_cold) = replace(&cfg, false);
+    let (larger, larger_cold) = replace(&cfg, true);
+    let mut moved = cfg.clone();
+    moved.fake_ip_range = IpCidr::parse("198.19.0.1/16");
+    let (moved, moved_cold) = replace(&moved, false);
+
+    assert_eq!(pool(&same), pool(&old));
+    assert_ne!(pool(&larger), pool(&old));
+    assert_ne!(pool(&moved), pool(&old));
+    // An empty pool shared is not one to read back; an empty one copied is.
+    assert_eq!((same_cold, larger_cold, moved_cold), (0, 1, 1));
+}
+
+#[test]
 fn a_disabled_dns_hands_out_no_fake_ips() {
     let mut cfg = fake_ip_config("udp://127.0.0.1:53".to_string());
     cfg.enable = false;

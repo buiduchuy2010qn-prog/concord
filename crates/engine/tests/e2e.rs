@@ -370,7 +370,8 @@ impl Rig {
             android: false,
             platform,
         });
-        engine.init(home.path().to_str().unwrap(), 0).unwrap();
+        let init = engine.init_async(home.path().to_str().unwrap(), 0);
+        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(init)).unwrap();
         Rig {
             engine,
             events,
@@ -1377,7 +1378,8 @@ async fn a_core_that_shut_down_can_start_over() {
     );
 
     rig.engine
-        .init(rig.home.path().to_str().unwrap(), 0)
+        .init_async(rig.home.path().to_str().unwrap(), 0)
+        .await
         .unwrap();
     rig.apply("rules:\n  - MATCH,DIRECT\n").await.unwrap();
     rig.engine.start_listeners().await;

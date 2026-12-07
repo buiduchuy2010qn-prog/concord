@@ -29,7 +29,7 @@ mod vless;
 mod vmess;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use concord_common::serve::{HANDSHAKE_TIMEOUT, OnUdp, Protocol, StreamService};
 use concord_common::{BoxStream, ClockOffset, HostResolver, InboundKind, Tasks};
@@ -44,7 +44,6 @@ use self::certs::TlsSetup;
 use self::front::{AuthFront, Front, Fronted};
 use self::mux::MuxServe;
 use crate::BuildError;
-use crate::util::lock;
 
 /// Why a listener's server could not be built; the listener stays closed.
 #[derive(Debug, thiserror::Error)]
@@ -69,11 +68,20 @@ pub struct ServerEnv<'a> {
     pub home: &'a Arc<HomeDir>,
     pub tasks: &'a Tasks,
     pub keep: &'a Keep,
-    pub carried: &'a Carried,
+    /// The table of the config in force, only read.
+    pub installed: &'a Carried,
+    /// The table of the config being built.
+    pub carried: &'a mut Carried,
     /// The engine's clock, NTP corrected, as mihomo hands `ntp.Now` to its services.
     pub clock: &'a Arc<ClockOffset>,
     pub resolver: Option<&'a Arc<dyn HostResolver>>,
     pub trust: Option<&'a Arc<TrustStore>>,
+}
+
+impl ServerEnv<'_> {
+    fn kept(&mut self) -> Arc<Kept> {
+        self.carried.slot(self.keep).kept.clone()
+    }
 }
 
 /// What a listener is kept under across reloads: its name, or the top-level key of a
@@ -85,9 +93,16 @@ pub enum Keep {
 }
 
 /// What each listener's server hands on to the one a reload builds in its place: the
-/// requests and datagrams it has seen, so a reload reopens no replay.
+/// requests and datagrams it has seen, so a reload reopens no replay, and a realm's sessions.
+/// A config builds into a table of its own, which counts only once the config is installed.
 #[derive(Default)]
-pub struct Carried(Mutex<HashMap<Keep, Arc<Kept>>>);
+pub struct Carried(HashMap<Keep, Slot>);
+
+#[derive(Default)]
+struct Slot {
+    kept: Arc<Kept>,
+    realm: realm::Kept,
+}
 
 #[derive(Default)]
 struct Kept {
@@ -95,7 +110,6 @@ struct Kept {
     ss: Arc<ss::Kept>,
     snell_salts: Arc<salt::SaltFilter>,
     trojan_salts: Arc<salt::SaltFilter>,
-    realm: realm::Kept,
     mieru: Arc<mieru::Replays>,
     self_signed: certs::SelfSigned,
     reality: Arc<RealityReplays>,
@@ -103,21 +117,55 @@ struct Kept {
 }
 
 impl Carried {
-    fn of(&self, keep: &Keep) -> Arc<Kept> {
-        lock(&self.0).entry(keep.clone()).or_default().clone()
+    fn slot(&mut self, keep: &Keep) -> &mut Slot {
+        self.0.entry(keep.clone()).or_default()
     }
 
-    pub fn retain(&self, wanted: impl Fn(&Keep) -> bool) {
-        lock(&self.0).retain(|keep, _| wanted(keep));
+    /// Brings in the replays `installed` holds for a listener the config declares, which
+    /// outlive a server that cannot be built for it.
+    pub fn declare(&mut self, installed: &Carried, keep: &Keep) {
+        if let Some(slot) = installed.0.get(keep) {
+            self.slot(keep).kept = slot.kept.clone();
+        }
+    }
+
+    /// A slot that may take over the realm core `keep` serves here.
+    fn realm(&self, keep: &Keep) -> realm::Kept {
+        self.0
+            .get(keep)
+            .map(|slot| slot.realm.clone())
+            .unwrap_or_default()
+    }
+
+    /// Ends the realm sessions held here that `next`, the table replacing this one, does not
+    /// take over.
+    pub fn retire_untaken(&self, next: &Carried) {
+        for (keep, old) in &self.0 {
+            old.realm
+                .retire_unless(next.0.get(keep).map(|slot| &slot.realm));
+        }
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn replays(&self, keep: &Keep) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        Some(self.0.get(keep)?.kept.clone())
+    }
+
+    #[cfg(test)]
+    fn of(&mut self, keep: &Keep) -> Arc<Kept> {
+        self.slot(keep).kept.clone()
     }
 }
 
 /// The server for a listener this crate serves, `None` for one it does not.
-pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol>, ServerError> {
+pub fn build(
+    kind: &ListenerKind,
+    env: &mut ServerEnv<'_>,
+) -> Result<Option<Protocol>, ServerError> {
     let (kind, stream) = match kind {
         ListenerKind::Trojan(server) => {
             let front = Front::build(&server.security, &server.carriers, env)?;
-            let kept = env.carried.of(env.keep);
+            let kept = env.kept();
             let conn = trojan::Trojan::new(&server.users)
                 .with_ss(server.ss.as_ref(), &kept.trojan_salts)?
                 .with_mux(MuxServe::new(&server.mux));
@@ -139,16 +187,13 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
         }
         ListenerKind::Vmess(server) => {
             let front = Front::build(&server.security, &server.carriers, env)?;
-            let conn = vmess::Vmess::new(
-                &server.users,
-                env.carried.of(env.keep).vmess.clone(),
-                env.clock.clone(),
-            )
-            .with_mux(MuxServe::new(&server.mux));
+            let conn =
+                vmess::Vmess::new(&server.users, env.kept().vmess.clone(), env.clock.clone())
+                    .with_mux(MuxServe::new(&server.mux));
             (InboundKind::Vmess, Fronted::service(front, conn))
         }
         ListenerKind::Shadowsocks(server) => {
-            let kept = env.carried.of(env.keep);
+            let kept = env.kept();
             let service = ss::build(server, &kept.ss, env.clock)?;
             let udp = server
                 .udp
@@ -169,7 +214,7 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
             }));
         }
         ListenerKind::Snell(server) => {
-            let kept = env.carried.of(env.keep);
+            let kept = env.kept();
             let front = server
                 .security
                 .as_ref()
@@ -179,7 +224,7 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
             (InboundKind::Snell, service)
         }
         ListenerKind::Tuic(server) => {
-            let kept = env.carried.of(env.keep);
+            let kept = env.kept();
             let tls = TlsSetup::new(&server.tls, &kept.self_signed, env)?;
             return Ok(Some(quic_protocol(
                 InboundKind::Tuic,
@@ -187,7 +232,7 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
             )));
         }
         ListenerKind::Hysteria2(server) => {
-            let kept = env.carried.of(env.keep);
+            let kept = env.kept();
             let tls = TlsSetup::new(&server.tls, &kept.self_signed, env)?;
             return Ok(Some(quic_protocol(
                 InboundKind::Hysteria2,
@@ -195,16 +240,17 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
             )));
         }
         ListenerKind::Hysteria2Realm(server) => {
-            let kept = env.carried.of(env.keep);
-            let service: Arc<dyn StreamService> = realm::Realm::new(server, &kept.realm, env)?;
+            let mut realm = env.installed.realm(env.keep);
+            let service: Arc<dyn StreamService> = realm::Realm::new(server, &mut realm, env)?;
+            env.carried.slot(env.keep).realm = realm;
             (InboundKind::Hysteria2Realm, service)
         }
         ListenerKind::Mieru(server) => {
-            let kept = env.carried.of(env.keep);
+            let kept = env.kept();
             return Ok(Some(mieru::build(server, &kept.mieru)?));
         }
         ListenerKind::ShadowQuic(server) => {
-            let kept = env.carried.of(env.keep);
+            let kept = env.kept();
             let service = shadowquic::ShadowQuic::new(server, kept.jls.clone())?;
             return Ok(Some(quic_protocol(InboundKind::ShadowQuic, service)));
         }
@@ -255,4 +301,36 @@ async fn bounded<T>(work: impl std::future::Future<Output = Option<T>>) -> Optio
         .await
         .ok()
         .flatten()
+}
+
+#[cfg(test)]
+mod carried_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_installed_config_adds_or_drops_a_listener_name() {
+        let named = |name: &str| Keep::Named(name.into());
+        let mut installed = Carried::default();
+        let mut first = Carried::default();
+        first.of(&named("a"));
+        let replays = first.of(&named("b"));
+        installed.retire_untaken(&first);
+        installed = first;
+
+        let mut dropped = Carried::default();
+        dropped.of(&named("c"));
+        drop(dropped);
+        assert!(installed.replays(&named("c")).is_none());
+        assert!(installed.replays(&named("a")).is_some());
+
+        let mut renamed = Carried::default();
+        renamed.declare(&installed, &named("b"));
+        renamed.declare(&installed, &named("d"));
+        installed.retire_untaken(&renamed);
+        installed = renamed;
+
+        assert!(installed.replays(&named("a")).is_none());
+        assert!(installed.replays(&named("d")).is_none());
+        assert!(Arc::ptr_eq(&installed.of(&named("b")), &replays));
+    }
 }

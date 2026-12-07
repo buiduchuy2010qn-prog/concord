@@ -30,8 +30,8 @@ type Mapping = LruCache<IpAddr, (String, Option<u64>)>;
 /// address-to-name memory the tunnel reads, and the filter.
 pub(crate) struct Enhancer {
     pub mode: DnsMode,
-    pub pool4: Option<FakeIpPool>,
-    pub pool6: Option<FakeIpPool>,
+    pub pool4: Option<Arc<FakeIpPool>>,
+    pub pool6: Option<Arc<FakeIpPool>>,
     pub skipper: Option<Skipper>,
     pub fake_ttl: u32,
     pub mapping: Option<Mutex<Mapping>>,
@@ -69,10 +69,11 @@ impl Enhancer {
     }
 
     pub(crate) fn pools(&self) -> impl Iterator<Item = &FakeIpPool> {
-        self.pool4.iter().chain(self.pool6.iter())
+        self.pool4.iter().chain(self.pool6.iter()).map(Arc::as_ref)
     }
 
-    pub(crate) fn patch_from(&self, old: &Enhancer) {
+    /// Returns the pools of this one that `old` handed nothing to.
+    pub(crate) fn patch_from(&self, old: &Enhancer) -> Vec<&FakeIpPool> {
         if let (Some(mine), Some(theirs)) = (&self.mapping, &old.mapping)
             && !std::ptr::eq(mine, theirs)
         {
@@ -82,12 +83,14 @@ impl Enhancer {
                 mine.insert(ip, entry.clone());
             }
         }
-        if let (Some(mine), Some(theirs)) = (&self.pool4, &old.pool4) {
-            mine.adopt(theirs);
-        }
-        if let (Some(mine), Some(theirs)) = (&self.pool6, &old.pool6) {
-            mine.adopt(theirs);
-        }
+        [(&self.pool4, &old.pool4), (&self.pool6, &old.pool6)]
+            .into_iter()
+            .filter_map(|(mine, theirs)| {
+                let mine = mine.as_deref()?;
+                let took = theirs.as_deref().is_some_and(|theirs| mine.adopt(theirs));
+                (!took).then_some(mine)
+            })
+            .collect()
     }
 }
 

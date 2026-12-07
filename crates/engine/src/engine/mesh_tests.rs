@@ -328,7 +328,10 @@ async fn production_mesh_follows_engine_lifecycle_and_wires_tailscale_builtin() 
     };
     std::fs::write(dir.path().join("config.yaml"), cfg("")).unwrap();
     let engine = Engine::new(quiet_config());
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
 
     assert!(engine.shared.mesh.configured());
@@ -513,7 +516,10 @@ async fn live_reload_keeps_old_runtime_claims_intact_and_stages_new_profile_clai
     );
     std::fs::write(dir.path().join("config.yaml"), cfg1).unwrap();
     let engine = Engine::new(quiet_config());
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     let rt1 = engine.runtime().unwrap();
 
@@ -576,7 +582,10 @@ async fn failed_mesh_same_config_reload_settles_without_hanging() {
     );
     std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
     let engine = Engine::new(quiet_config());
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
 
@@ -755,7 +764,10 @@ async fn exit_node_filtered_split_route_hands_back_to_concord_dns() {
     .unwrap();
 
     let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
 
@@ -931,7 +943,10 @@ async fn start_mesh_dns_listener<T>(
     for port in ports.take(8) {
         std::fs::write(dir.join("config.yaml"), config(port)).unwrap();
         let (candidate, fixture) = prepare();
-        candidate.init(dir.to_str().unwrap(), 0).unwrap();
+        candidate
+            .init_async(dir.to_str().unwrap(), 0)
+            .await
+            .unwrap();
         candidate.setup(setup_request()).await.unwrap();
         candidate.start_listeners().await;
         if candidate.dns_server.lock().await.is_some() {
@@ -1270,7 +1285,10 @@ async fn go_async_failed_same_config_reload_keeps_remembered_suffix_waiting_unti
     );
     std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
     let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
 
@@ -1441,7 +1459,10 @@ async fn retired_unsettled_generation_unblocks_dns_wait_with_not_connected_and_z
     };
     std::fs::write(dir.path().join("config.yaml"), cfg_for("ts-a")).unwrap();
     let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
 
@@ -1563,7 +1584,10 @@ async fn go_async_failed_between_stage_and_reconcile_keeps_remembered_suffix_wai
     );
     std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
     let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
 
@@ -1700,7 +1724,10 @@ async fn reconcile_stalled_past_dns_deadline_fails_without_upstream_leak() {
     );
     std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
     let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
 
@@ -1821,7 +1848,10 @@ async fn starter_sync_error_and_early_go_failed_across_stage_never_leak_and_alwa
         );
         std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
         let engine = engine_with_mesh_starter(quiet_config(), starter);
-        engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+        engine
+            .init_async(dir.path().to_str().unwrap(), 0)
+            .await
+            .unwrap();
         engine.setup(setup_request()).await.unwrap();
         engine.start_listeners().await;
 
@@ -1961,7 +1991,10 @@ async fn starter_sync_error_and_early_go_failed_across_stage_never_leak_and_alwa
         );
         std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
         let engine = engine_with_mesh_starter(quiet_config(), starter);
-        engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+        engine
+            .init_async(dir.path().to_str().unwrap(), 0)
+            .await
+            .unwrap();
         engine.setup(setup_request()).await.unwrap();
         engine.start_listeners().await;
 
@@ -2254,7 +2287,10 @@ async fn go_failed_between_bridge_publishes_restarts_and_seals_late_starting_dig
         );
         std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
         let engine = engine_with_mesh_starter(quiet_config(), starter);
-        engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+        engine
+            .init_async(dir.path().to_str().unwrap(), 0)
+            .await
+            .unwrap();
         engine.setup(setup_request()).await.unwrap();
         engine.start_listeners().await;
 
@@ -2354,7 +2390,10 @@ async fn go_failed_between_bridge_publishes_restarts_and_seals_late_starting_dig
         );
         std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
         let engine = engine_with_mesh_starter(quiet_config(), starter);
-        engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+        engine
+            .init_async(dir.path().to_str().unwrap(), 0)
+            .await
+            .unwrap();
         engine.setup(setup_request()).await.unwrap();
         engine.start_listeners().await;
 
@@ -2466,7 +2505,10 @@ async fn ephemeral_in_memory_suffixes_survive_same_slot_restart_without_upstream
     );
     std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
     let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
 
@@ -2666,7 +2708,10 @@ async fn register_launch_rejection_blocks_second_starter_until_old_node_drop_com
     );
     std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
     let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
 
@@ -2897,7 +2942,10 @@ async fn retired_in_flight_query_paused_before_recheck_absorbs_late_callbacks() 
     };
     std::fs::write(dir.path().join("config.yaml"), cfg_for("ts-a")).unwrap();
     let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
 
@@ -3302,7 +3350,10 @@ async fn ephemeral_failed_before_stage_then_same_config_reload_waits_without_ups
     );
     std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
     let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
 
@@ -3444,7 +3495,10 @@ async fn slot_rebuild_with_pending_suffix_write_keeps_profile_upstream_dns_at_ze
     );
     std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
     let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
 
@@ -3653,7 +3707,10 @@ async fn same_dir_identity_change_waits_for_old_node_stop_and_keeps_profile_upst
     };
     std::fs::write(dir.path().join("config.yaml"), cfg_for("node-a")).unwrap();
     let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
 
@@ -3865,7 +3922,10 @@ async fn reader_between_mesh_reconcile_and_install_and_frozen_subnet_routing_v5_
     };
     std::fs::write(dir.path().join("config.yaml"), cfg_for("node-a", "ts-a")).unwrap();
     let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -4027,7 +4087,7 @@ async fn reader_between_mesh_reconcile_and_install_and_frozen_subnet_routing_v5_
 
 /// §13.7 ⑤.7 (a)-(f) (T1, T2, T3):
 /// - Node A's `cts_stop` stalls past `STOP_TIMEOUT` (10 s) when same-dir Node B is applied:
-///   `setup(B)` returns `Ok(())` immediately without `built_or_default`.
+///   `setup(B)` returns `Ok(())` immediately, without falling back to the default.
 /// - (a) B's admission times out -> B enters `Sealed { StopTimedOut }` with 0 Go starts.
 /// - (b)(c) A's Go exits; `stop_listeners` is a no-op on `Sealed` and `drained()` returns.
 /// - (d) `start_listeners` (`StartCurrent`) is rejected by `Sealed` (0 starts); A's peer IP and
@@ -4121,7 +4181,10 @@ async fn same_dir_timeout_handover_seals_and_blocks_start_current_until_reapply_
     };
     std::fs::write(dir.path().join("config.yaml"), cfg_for("node-a", "ts-same")).unwrap();
     let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -4279,7 +4342,10 @@ async fn waited_handover_name_withdrawn_on_confirm_fails_without_profile_dns_or_
     };
     std::fs::write(dir.path().join("config.yaml"), cfg_for("node-a")).unwrap();
     let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
 
@@ -4445,7 +4511,10 @@ async fn a_stale_mesh_candidate_is_refused_before_the_commit_has_any_effect() {
     )
     .unwrap();
     let engine = Engine::new(quiet_config());
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     let runtime = engine.runtime().unwrap();
     let seq = *engine.intent.lock().await;
@@ -4505,7 +4574,10 @@ async fn the_faults_name_a_mesh_node_that_failed_until_a_config_without_it() {
     )
     .unwrap();
     let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
     let mesh = |engine: &Engine| {
@@ -4683,7 +4755,7 @@ async fn the_cores_own_datagrams_to_a_fake_address_go_where_its_name_was_prepare
         let free = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         free.local_addr().unwrap()
     };
-    let (engine, _, _home) = running(&format!(
+    let (engine, mixed, _home) = running(&format!(
         "ipv6: false\ndns:\n  enable: true\n  listen: {listen}\n  ipv6: false\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  nameserver: ['udp://127.0.0.1:{dns}']\nrules:\n  - MATCH,DIRECT\n"
     ))
     .await;
@@ -4697,7 +4769,12 @@ async fn the_cores_own_datagrams_to_a_fake_address_go_where_its_name_was_prepare
     let mut answer = [0u8; 512];
     let (len, _) = tokio::time::timeout(Duration::from_secs(5), asking.recv_from(&mut answer))
         .await
-        .unwrap()
+        .unwrap_or_else(|_| {
+            panic!(
+                "no answer from the DNS listener at {listen} (mixed port {mixed}); faults: {:?}",
+                engine.faults()
+            )
+        })
         .unwrap();
     let fake = IpAddr::from(<[u8; 4]>::try_from(&answer[len - 4..len]).unwrap());
     assert_eq!(

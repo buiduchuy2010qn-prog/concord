@@ -261,7 +261,10 @@ async fn start_concord_engine(
         android: false,
         platform: Arc::new(NativePlatform::new()),
     });
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine
         .setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,
@@ -409,7 +412,8 @@ async fn run_concord_shadowquic_client(
         platform: Arc::new(NativePlatform::new()),
     });
     engine
-        .init(dir.path().to_str().unwrap(), 0)
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
         .map_err(|e| format!("{e:?}"))?;
     engine
         .setup(SetupRequest {

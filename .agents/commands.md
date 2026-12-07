@@ -70,7 +70,7 @@ drops `/EHsc`.
 
 ## Test Scope
 
-Size every run to the change, and keep the full gate for the two cases below.
+Size every run to the change; no review round runs the full gate.
 
 - While editing, run `cargo test -p <crate>` for the crates you changed, narrowed with `--test <file>` or a test name
   where that covers the change; never `--workspace`.
@@ -79,12 +79,11 @@ Size every run to the change, and keep the full gate for the two cases below.
   change touches: `schema --check` for config or the API, `check-layers` and `cargo deny check` for a `Cargo.toml`.
   A crate with default features (the loop in The Full Gate lists them) also runs both with `--no-default-features`:
   the workspace build turns those features on, so only a crate built alone shows what they gate.
-- Run the full gate only when the change touches a shared base, or in a branch's last review round; no other round
-  runs it. The shared bases are the root `Cargo.toml` and `Cargo.lock`, `rust-toolchain.toml`, `vendor/`,
-  `crates/common`, `crates/platform` and `crates/test-support`. Most of the workspace depends on those three crates,
-  so `-p` would name it anyway.
-- Keep the last round's full gate: CI runs only on `main` and pull requests, and in a private repository only when
-  started by hand, so nothing else runs it before a branch lands.
+- No review round runs the full gate, the last one included, not even for a change to a shared base: the root
+  `Cargo.toml` and `Cargo.lock`, `rust-toolchain.toml`, `vendor/`, `crates/common`, `crates/platform` and
+  `crates/test-support`. Most of the workspace depends on those three crates, so `-p` names it anyway.
+- The full gate guards `main`, not `dev`. The maintainer runs it on `dev`'s head from time to time and on the
+  commit `main` is about to take, and a failure is repaired by a further change.
 - Run a test that only runs on another platform (a `cfg(target_os = ...)` test, the Windows tests) on a machine of
   that platform; on the host, run only that platform's clippy.
 - When a Linux container or VM gets the tree as an archive made on macOS, create it with `COPYFILE_DISABLE=1 tar` and
@@ -93,7 +92,7 @@ Size every run to the change, and keep the full gate for the two cases below.
 
 ## The Full Gate
 
-A branch is done when all of these pass; Test Scope says which rounds run them. `.github/workflows/ci.yaml` runs all
+`main` takes a commit only when these pass; Test Scope says what a review round runs. `.github/workflows/ci.yaml` runs all
 but `check-go` on Linux with `--locked`, split into parallel jobs, and fails if they changed a tracked file; it also
 runs clippy and the tests on macOS, clippy for the three Android ABIs FlClash ships and for Windows (the Windows job
 does not fail the run yet), the arm64-v8a release `libconcord.so` against its size budget, and the interop tests that

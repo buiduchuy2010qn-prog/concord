@@ -195,18 +195,19 @@ mod tests {
         let flows = Arc::new(Flows::default());
         flows.forward();
         let home = tempfile::tempdir().unwrap();
-        let carried = Carried::default();
-        let env = ServerEnv {
+        let mut carried = Carried::default();
+        let mut env = ServerEnv {
             home: &Arc::new(concord_platform::HomeDir::new(home.path())),
             tasks: &crate::testing::test_tasks(),
             keep: &Keep::Named("in".into()),
-            carried: &carried,
+            installed: &Carried::default(),
+            carried: &mut carried,
             clock: &Arc::new(ClockOffset::default()),
             resolver: None,
             trust: None,
         };
         let kind = vless(def(dest.local_addr().unwrap().to_string()));
-        let service = build(&kind, &env).unwrap().unwrap().stream.unwrap();
+        let service = build(&kind, &mut env).unwrap().unwrap().stream.unwrap();
         let (mut client, served) = tcp_pair().await;
         let peer = Peer {
             src: served.peer_addr().unwrap(),
@@ -252,20 +253,21 @@ mod tests {
     #[test]
     fn a_listener_built_again_shares_the_hellos_its_name_kept() {
         let dir = tempfile::tempdir().unwrap();
-        let carried = Carried::default();
+        let mut carried = Carried::default();
         let keep = Keep::Named("in".into());
-        let env = ServerEnv {
+        let mut env = ServerEnv {
             home: &Arc::new(concord_platform::HomeDir::new(dir.path())),
             tasks: &crate::testing::test_tasks(),
             keep: &keep,
-            carried: &carried,
+            installed: &Carried::default(),
+            carried: &mut carried,
             clock: &Arc::new(ClockOffset::default()),
             resolver: None,
             trust: None,
         };
         let kind = vless(def("a.test:443".into()));
-        let first = build(&kind, &env).unwrap();
-        let again = build(&kind, &env).unwrap();
+        let first = build(&kind, &mut env).unwrap();
+        let again = build(&kind, &mut env).unwrap();
         assert!(first.is_some() && again.is_some());
         assert_eq!(Arc::strong_count(&carried.of(&keep).reality), 3);
     }
