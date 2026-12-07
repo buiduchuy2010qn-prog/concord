@@ -12,6 +12,8 @@ cfg_net! {
 
 use super::hires_timer::HiResTimer;
 use super::iocp::{CompletionPort, CompletionStatus};
+use super::overlapped::{AFD_KEY, CALLBACK_KEY, KEY_MASK, PIPE_TAG};
+use super::Overlapped;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::io;
@@ -310,6 +312,51 @@ fn from_overlapped(ptr: *mut OVERLAPPED) -> Pin<Arc<Mutex<SockState>>> {
     unsafe { Pin::new_unchecked(Arc::from_raw(sock_ptr)) }
 }
 
+// Concord: the low two bits of a key name the class of a file association, which every I/O on a
+// handle to the same file object carries, ours or not. The callback in a packet's `OVERLAPPED` is
+// read only when the packet passes its class's own proof; any other packet is dropped unread:
+// - `00`, a `ConnectEx`: the key is the address of its `Op`, which is also its `OVERLAPPED`. The
+//   source closes the socket before it lets go of the `Op`, but another handle to the socket
+//   (`from_raw_socket` of an imported socket that was duplicated) keeps the association, and I/O
+//   started through it carries the freed `Op`'s key. Equality of key and `lpOverlapped` then
+//   does not prove the pointer is ours: a packet is read as ours if a foreign `OVERLAPPED` sits at
+//   the address the allocator gave out again, which takes all three of that imported and
+//   duplicated socket, that address, and a packet that reaches this port. Concord creates every
+//   `ConnectEx` socket inside tokio and duplicates none, so this is accepted, not guarded
+//   (`vendor/PATCHES.md`).
+// - `01`, `CALLBACK_KEY`: the timer's wait packet and a pipe's self-posted event. We submit both
+//   ourselves, on a port nobody else posts to, and no handle is associated under this key.
+// - `11`, a pipe: the key is its `Inner` address plus the tag, `lpOverlapped` is one of that
+//   `Inner`'s connect, read or write slots (`named_pipe::owns`), and the `Inner` leaves the port
+//   before it is freed, or is never freed.
+// - `10`, `AFD_KEY`, is handled by the caller.
+fn dispatch(status: &CompletionStatus, events: Option<&mut Vec<Event>>) {
+    let key = status.token();
+    let overlapped = status.overlapped();
+    let ours = match key & KEY_MASK {
+        0 => key == overlapped as usize,
+        1 => key == CALLBACK_KEY,
+        3 => owns_pipe_packet(key - PIPE_TAG, overlapped),
+        _ => false,
+    };
+    if ours {
+        // SAFETY: the key above says `overlapped` starts an `Overlapped` of ours; for a `ConnectEx`
+        // key that holds except in the case written down above.
+        let callback = unsafe { (*(overlapped as *mut Overlapped)).callback };
+        callback(status.entry(), events);
+    }
+}
+
+#[cfg(feature = "os-ext")]
+fn owns_pipe_packet(inner: usize, overlapped: *const OVERLAPPED) -> bool {
+    super::named_pipe::owns(inner, overlapped)
+}
+
+#[cfg(not(feature = "os-ext"))]
+fn owns_pipe_packet(_: usize, _: *const OVERLAPPED) -> bool {
+    false
+}
+
 /// Each Selector has a globally unique(ish) ID associated with it. This ID
 /// gets tracked by `TcpStream`, `TcpListener`, etc... when they are first
 /// registered with the `Selector`. If a type that is previously associated with
@@ -363,29 +410,6 @@ impl Selector {
     pub(super) fn clone_port(&self) -> Arc<CompletionPort> {
         self.inner.cp.clone()
     }
-
-    #[cfg(feature = "os-ext")]
-    pub(super) fn same_port(&self, other: &Arc<CompletionPort>) -> bool {
-        Arc::ptr_eq(&self.inner.cp, other)
-    }
-
-    // Concord: initiate an overlapped `ConnectEx` on this selector's completion port.
-    #[cfg(feature = "net")]
-    pub(crate) fn connect_ex(
-        &self,
-        socket: std::os::windows::io::OwnedSocket,
-        addr: std::net::SocketAddr,
-    ) -> io::Result<super::connect_ex::ConnectExStart> {
-        super::connect_ex::start(&self.inner.cp, &self.inner.connect_ops, socket, addr)
-    }
-
-    // Concord: close `ConnectEx` admission when `Poll` (the sole active IOCP consumer) is dropped,
-    // cancelling/closing already-taken in-flight sockets, sealing any non-empty table via
-    // `ManuallyDrop`, and waking waiters outside locks.
-    #[cfg(feature = "net")]
-    pub(crate) fn close_connect_ex(&self) {
-        self.inner.connect_ops.close_and_forget();
-    }
 }
 
 cfg_io_source! {
@@ -426,9 +450,6 @@ pub struct SelectorInner {
     is_polling: AtomicBool,
     // Concord: wakes timed waits on time; see `hires_timer`.
     timer: Option<HiResTimer>,
-    // Concord: tracks in-flight `ConnectEx` operations and `Poll::drop` closure; see `connect_ex`.
-    #[cfg(feature = "net")]
-    pub(super) connect_ops: super::connect_ex::ConnectExTable,
 }
 
 // We have ensured thread safety by introducing lock manually.
@@ -446,8 +467,6 @@ impl SelectorInner {
                 afd_group: AfdGroup::new(cp_afd),
                 is_polling: AtomicBool::new(false),
                 timer: HiResTimer::new(),
-                #[cfg(feature = "net")]
-                connect_ops: super::connect_ex::ConnectExTable::new(),
             }
         })
     }
@@ -539,143 +558,32 @@ impl SelectorInner {
         iocp_events: &[CompletionStatus],
     ) -> usize {
         let mut n = 0;
-        let mut wakers = Vec::new();
-        {
-            let mut update_queue = self.update_queue.lock().unwrap();
-            for iocp_event in iocp_events.iter() {
-                // SAFETY: this entry was dequeued from `self.cp` and is classified once
-                // using that port's packet layout and ConnectEx table.
-                let packet = classify_iocp_packet(
-                    #[cfg(feature = "net")]
-                    &self.connect_ops,
-                    iocp_event,
-                );
-                match packet {
-                    IocpPacket::UserEvent(status) => {
-                        events.push(Event::from_completion_status(status));
-                        n += 1;
-                    }
-                    #[cfg(feature = "net")]
-                    IocpPacket::ConnectEx(waker) => {
-                        if let Some(waker) = waker {
-                            wakers.push(waker);
-                        }
-                        n += 1;
-                    }
-                    #[cfg(feature = "net")]
-                    IocpPacket::Ignored => {}
-                    IocpPacket::OverlappedCallback { callback, entry } => {
-                        let len = events.len();
-                        callback(entry, Some(events));
-                        n += events.len() - len;
-                    }
-                    IocpPacket::Afd(sock_state) => {
-                        let mut sock_guard = sock_state.lock().unwrap();
-                        if let Some(e) = sock_guard.feed_event() {
-                            events.push(e);
-                            n += 1;
-                        }
-                        if !sock_guard.is_pending_deletion() {
-                            update_queue.push_back(sock_state.clone());
-                        }
-                    }
-                }
+        let mut update_queue = self.update_queue.lock().unwrap();
+        for iocp_event in iocp_events.iter() {
+            if iocp_event.overlapped().is_null() {
+                events.push(Event::from_completion_status(iocp_event));
+                n += 1;
+                continue;
+            } else if iocp_event.token() != AFD_KEY {
+                let len = events.len();
+                dispatch(iocp_event, Some(events));
+                n += events.len() - len;
+                continue;
             }
-            self.afd_group.release_unused_afd();
+
+            let sock_state = from_overlapped(iocp_event.overlapped());
+            let mut sock_guard = sock_state.lock().unwrap();
+            if let Some(e) = sock_guard.feed_event() {
+                events.push(e);
+                n += 1;
+            }
+
+            if !sock_guard.is_pending_deletion() {
+                update_queue.push_back(sock_state.clone());
+            }
         }
-        // Concord: wake and drop `ConnectEx` wakers strictly outside `update_queue`,
-        // `connect_ops`, and `op.state` locks so a reentrant `Wake::wake` or `Wake::drop` cannot
-        // deadlock. Any panic unwinds normally, matching upstream tokio/mio semantics.
-        for waker in wakers {
-            waker.wake();
-        }
+        self.afd_group.release_unused_afd();
         n
-    }
-}
-
-// Concord: classified IOCP completion packet shared by live `feed_events` and the sole terminal
-// drain in `SelectorInner::drop`.
-enum IocpPacket<'a> {
-    UserEvent(&'a CompletionStatus),
-    #[cfg(feature = "net")]
-    ConnectEx(Option<std::task::Waker>),
-    #[cfg(feature = "net")]
-    Ignored,
-    OverlappedCallback {
-        callback: fn(&windows_sys::Win32::System::IO::OVERLAPPED_ENTRY, Option<&mut Vec<Event>>),
-        entry: &'a windows_sys::Win32::System::IO::OVERLAPPED_ENTRY,
-    },
-    Afd(Pin<Arc<Mutex<SockState>>>),
-}
-
-/// # Safety
-///
-/// `iocp_event` must have been dequeued from the completion port owned by `SelectorInner` and
-/// associated with `connect_ops`, and must be classified at most once:
-/// - `lpOverlapped == null`: `UserEvent` (no pointer dereference);
-/// - `CONNECT_EX_KEY` (0, with `net`): looked up by address in `connect_ops` without
-///   dereferencing an untracked or post-close pointer;
-/// - odd keys: a live `super::Overlapped` carrying a callback. `HiResTimer` keeps its timer
-///   callback alive; the kernel and self-posted `NamedPipe` callbacks each reclaim one
-///   `Arc<Inner>` reference from the corresponding embedded field;
-/// - remaining even keys: AFD completions where `lpOverlapped` carries an `Arc<Mutex<SockState>>`
-///   from `SockState::update`.
-unsafe fn classify_iocp_packet<'a>(
-    #[cfg(feature = "net")] connect_ops: &super::connect_ex::ConnectExTable,
-    iocp_event: &'a CompletionStatus,
-) -> IocpPacket<'a> {
-    if iocp_event.overlapped().is_null() {
-        return IocpPacket::UserEvent(iocp_event);
-    }
-
-    #[cfg(feature = "net")]
-    if iocp_event.token() == super::CONNECT_EX_KEY {
-        return match connect_ops.complete_packet(iocp_event.overlapped()) {
-            super::connect_ex::ConnectExCompletion::Matched(waker) => IocpPacket::ConnectEx(waker),
-            super::connect_ex::ConnectExCompletion::Foreign => IocpPacket::Ignored,
-        };
-    }
-
-    if iocp_event.token() % 2 == 1 {
-        // SAFETY: every non-null odd-key entry points to a live `super::Overlapped`
-        // whose Win32 `OVERLAPPED` is its first field.
-        let callback = (*(iocp_event.overlapped() as *mut super::Overlapped)).callback;
-        return IocpPacket::OverlappedCallback {
-            callback,
-            entry: iocp_event.entry(),
-        };
-    }
-
-    // SAFETY: the remaining even keys on this completion port belong to AFD `IOCTL_AFD_POLL`
-    // requests issued by `SockState::update`, which passed `into_overlapped(self_arc.clone())`
-    // (`Arc::into_raw` of `Mutex<SockState>`) as `NtDeviceIoControlFile`'s `ApcContext` (while
-    // `iosb` was passed separately); `from_overlapped` reclaims that exact `Arc` reference once.
-    IocpPacket::Afd(from_overlapped(iocp_event.overlapped()))
-}
-
-/// Concord: reclaim a single completion packet during `SelectorInner::drop`'s terminal drain.
-///
-/// # Safety
-///
-/// Same preconditions as `classify_iocp_packet`.
-unsafe fn drain_iocp_packet(
-    #[cfg(feature = "net")] connect_ops: &super::connect_ex::ConnectExTable,
-    iocp_event: &CompletionStatus,
-) {
-    match classify_iocp_packet(
-        #[cfg(feature = "net")]
-        connect_ops,
-        iocp_event,
-    ) {
-        IocpPacket::UserEvent(_) => {}
-        #[cfg(feature = "net")]
-        IocpPacket::ConnectEx(_) | IocpPacket::Ignored => {}
-        IocpPacket::OverlappedCallback { callback, entry } => {
-            callback(entry, None);
-        }
-        IocpPacket::Afd(sock_state) => {
-            drop(sock_state);
-        }
     }
 }
 
@@ -840,12 +748,6 @@ cfg_io_source! {
 
 impl Drop for SelectorInner {
     fn drop(&mut self) {
-        // Concord: closing `connect_ops` belongs exclusively to `Poll::drop` (the sole active
-        // consumer); `SelectorInner::drop` only runs when the last `Arc<SelectorInner>` drops
-        // after `Poll` has permanently exited, and acts as the sole terminal drain phase for
-        // already-queued AFD/`NamedPipe`/`HiResTimer` packets (`CONNECT_EX_KEY` packets see
-        // `TableState::Closed` and return `IocpPacket::Ignored`).
-
         loop {
             let events_num: usize;
             let mut statuses: [CompletionStatus; 1024] = [CompletionStatus::zero(); 1024];
@@ -857,24 +759,25 @@ impl Drop for SelectorInner {
                 Ok(iocp_events) => {
                     events_num = iocp_events.iter().len();
                     for iocp_event in iocp_events.iter() {
-                        // SAFETY: every queued entry belongs to `self.cp` and is reclaimed once
-                        // through the shared IOCP packet classifier.
-                        unsafe {
-                            drain_iocp_packet(
-                                #[cfg(feature = "net")]
-                                &self.connect_ops,
-                                iocp_event,
-                            );
+                        if iocp_event.overlapped().is_null() {
+                            // Custom event
+                        } else if iocp_event.token() != AFD_KEY {
+                            // Dispatch the event so it can release resources
+                            dispatch(iocp_event, None);
+                        } else {
+                            // drain sock state to release memory of Arc reference
+                            let _sock_state = from_overlapped(iocp_event.overlapped());
                         }
                     }
                 }
+
                 Err(_) => {
                     break;
                 }
             }
 
             if events_num == 0 {
-                // continue looping until all immediately queued completion statuses are drained
+                // continue looping until all completion statuses have been drained
                 break;
             }
         }

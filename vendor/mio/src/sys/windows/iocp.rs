@@ -15,6 +15,41 @@ use windows_sys::Win32::System::IO::{
     OVERLAPPED_ENTRY,
 };
 
+/// Concord: removes `handle`'s completion port association, as Go 1.27.3
+/// `internal/poll/fd_windows.go:514-541`. It fails while an I/O on the file is in progress, even
+/// one started through another handle to it. The owner of the memory a key points to calls this
+/// before freeing it, so that no later I/O queues a packet under that key.
+#[cfg(any(feature = "net", feature = "os-ext"))]
+pub(crate) fn leave_port(handle: HANDLE) -> io::Result<()> {
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FileReplaceCompletionInformation, NtSetInformationFile, FILE_COMPLETION_INFORMATION,
+    };
+    use windows_sys::Win32::Foundation::{RtlNtStatusToDosError, STATUS_SUCCESS};
+
+    let info = FILE_COMPLETION_INFORMATION {
+        Port: null_mut(),
+        Key: null_mut(),
+    };
+    // SAFETY: `IO_STATUS_BLOCK` is plain data.
+    let mut status_block = unsafe { mem::zeroed() };
+    // SAFETY: `handle` is open and `info` matches the information class and length.
+    let status = unsafe {
+        NtSetInformationFile(
+            handle,
+            &mut status_block,
+            (&info as *const FILE_COMPLETION_INFORMATION).cast(),
+            mem::size_of_val(&info) as u32,
+            FileReplaceCompletionInformation,
+        )
+    };
+    if status != STATUS_SUCCESS {
+        // SAFETY: converts a status code.
+        let code = unsafe { RtlNtStatusToDosError(status) };
+        return Err(io::Error::from_raw_os_error(code as i32));
+    }
+    Ok(())
+}
+
 /// A handle to an Windows I/O Completion Port.
 #[derive(Debug)]
 pub(crate) struct CompletionPort {

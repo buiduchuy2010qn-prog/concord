@@ -18,7 +18,8 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::System::IO::OVERLAPPED_ENTRY;
 
 use super::iocp::{CompletionPort, CompletionStatus};
-use super::{Event, Overlapped, TIMER_KEY};
+use super::overlapped::CALLBACK_KEY;
+use super::{Event, Overlapped};
 
 windows_link::link!("ntdll.dll" "system" fn NtCreateWaitCompletionPacket(
     handle: *mut HANDLE,
@@ -111,7 +112,7 @@ impl HiResTimer {
                 self.packet,
                 port.as_raw_handle() as HANDLE,
                 self.timer,
-                TIMER_KEY as *const c_void,
+                CALLBACK_KEY as *const c_void,
                 self.overlapped.as_ptr().cast(),
                 STATUS_SUCCESS,
                 0,

@@ -48,9 +48,11 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | h2 | `SendStream::send_reset_padded` | None | None planned: only the NaiveProxy outbound's fingerprint uses it |
 | h2 | `SendStream::reset_handle` | None as of 0.4.20 | Propose to hyperium/h2 with the h2mux open-deadline tests: a request's owner cancels it while the body writer holds the `SendStream` |
 | mio | High-resolution timed waits on Windows | None | PR to tokio-rs/mio, citing Go's default poller path |
-| mio | Overlapped `ConnectEx` over `mio`'s IOCP on Windows | None | PR to tokio-rs/mio, citing Go 1.27.3 `net/fd_windows.go:122-139,167-180` |
+| mio | Overlapped `ConnectEx` over `mio`'s IOCP on Windows | None | PR to tokio-rs/mio, citing Go 1.27.3 `net/fd_windows.go:122-185` |
 | mio | Avoid double `Arc::forget` on immediate `NamedPipe` continuation writes | None as of 1.2.4 | Bug-fix PR to tokio-rs/mio |
 | mio | Pass `&mut [MaybeUninit<u8>]` spare capacity to `NamedPipe` `read_overlapped` | None as of 1.2.4 | Bug-fix PR to tokio-rs/mio |
+| mio | Completion keys carry their source, a stranger's packet on a handle mio holds is dropped unread, and the owner of a key's memory leaves the port before freeing it | None as of 1.2.4 | Bug-fix PR to tokio-rs/mio |
+| mio | `NamedPipe` counts as registered only once the port took the handle, owns its connect packet by what the call returned, posts readiness only to a live selector, and gives the next client nothing of the one `disconnect` ended | None as of 1.2.4 | Bug-fix PR to tokio-rs/mio |
 | mio | Nanosecond timed waits through `epoll_pwait2` on Linux | None | PR to tokio-rs/mio |
 | quinn | `MAX_TRANSMIT_DATAGRAMS` 80 (`MAX_TRANSMIT_SEGMENTS` stays at upstream's 10) | n0-computer/noq#636 (noq) | Propose raising the driver pass limit to quinn-rs/quinn with the bulk-upload yield and context-switch measurement |
 | quinn | Stamp each received batch with its own read time | None; quinn `main` `8fe66c3` passes one `now` | PR with `crates/proxy/tests/quinn_recv_time.rs` as the regression |
@@ -90,7 +92,7 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | tokio | Check pending queues in `transition_worker_from_searching` before waking a parked worker | None | Bug-fix PR |
 | tokio | Notify peer workers on `yield_now` only when `should_notify_others()` is true | None | Bug-fix PR |
 | tokio | Fire traditional wheel timers at their nanosecond deadline instead of rounding up to the next millisecond | None | Propose to tokio-rs/tokio |
-| tokio | Use `mio`'s overlapped `ConnectEx` for Windows TCP connects | None | Propose to tokio-rs/tokio alongside the `mio` `ConnectEx` hook, citing Go 1.27.3 `net/fd_windows.go:122-139,167-180` |
+| tokio | Use `mio`'s overlapped `ConnectEx` for Windows TCP connects | None | Propose to tokio-rs/tokio alongside the `mio` `ConnectEx` hook, citing Go 1.27.3 `net/fd_windows.go:122-185` |
 | tun-rs | `AsyncDevice::into_sync` keeps the owned device | None | PR to tun-rs |
 
 ## boring 5.4.0
@@ -240,8 +242,8 @@ wire order byte-for-byte). `test-h2` skips only known intentional divergences an
   each M gets the timer and packet whenever `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` and
   `NtCreateWaitCompletionPacket` exist (`runtime/os_windows.go:871-878`), and `timeBeginPeriod` is only the
   fallback without them (`osRelax`, `:380-386`). One timer per selector suffices because one thread polls at a time.
-  The packet carries an odd key and an `Overlapped` whose callback adds no event, so it only ends the wait and never
-  reaches the caller as a token. Re-arming first cancels the previous association with
+  The packet carries `CALLBACK_KEY` and an `Overlapped` whose callback adds no event, so it only ends the wait and
+  never reaches the caller as a token. Re-arming first cancels the previous association with
   `NtCancelWaitCompletionPacket(.., TRUE)`, which also drops a packet already queued for it; only when that cancel
   returns `STATUS_PENDING` (the packet is being delivered) can a late packet end a later wait early, with no event,
   and the caller then sees an early timeout and waits again for its own deadline. An untimed wait cancels the
@@ -252,49 +254,126 @@ wire order byte-for-byte). `test-h2` skips only known intentional divergences an
   (`clw_hrt_c2b` direct and ss-aes128, `clw_hrt_c1` hysteria2-brutal). Without the high-resolution flag (before Windows
   10 1803) the selector waits as the release does. `windows-link` declares the three ntdll calls, which
   `windows-sys` does not; `Overlapped::new` is built without `os-ext`.
-- `src/sys/windows/connect_ex.rs`, `selector.rs`, `named_pipe.rs`, `afd.rs`, `hires_timer.rs`, `mod.rs`, `src/poll.rs`, `src/lib.rs`:
-  on Windows (`#[cfg(windows)]` only; non-Windows targets are unchanged), `Registry::concord_connect_ex`
-  takes ownership of an `OwnedSocket`, queries `LPFN_CONNECTEX` per socket via `WSAIoctl(WSAID_CONNECTEX)`, verifies
-  provider IFS capability via `getsockopt(SO_PROTOCOL_INFOA)`, associates the socket with the selector's existing IOCP
-  under key `CONNECT_EX_KEY = 0`. Null-overlapped user events are classified before the key, every AFD helper uses
-  key 2 (upstream counts up by 2 per helper, which wraps to 0 on 32-bit), and timer and named-pipe packets use odd
-  keys. `NamedPipe` retains upstream's embedded
-  `Overlapped` and odd-key encoding for self-posted readiness, so the IOCP key loses the user's top token bit on
-  that path. Each self-posted packet holds one `Arc<Inner>` reclaimed by `event_done` during live dispatch or
-  terminal drain, or by the sender if posting fails. `NamedPipe` records the port and `Weak<SelectorInner>` together
-  after successful handle association, keeping the selector alive across the post and dropping that strong reference
-  outside the pipe lock. On IFS handles, the synchronous return skips the packet only if setting
-  `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` succeeds. After irreversible IOCP association it otherwise waits for
-  the completion packet. Wakers are cloned and dropped without `ConnectOp::state` locked. If `ConnectEx`
-  is unavailable, `SO_PROTOCOL_INFOA` fails, or `CreateIoCompletionPort` fails with `ERROR_INVALID_PARAMETER` (external
-  IOCP or non-overlapped handle), a single `fallback` exit runs the same `Open`/`Closed` admission check before
-  returning `ConnectExStart::Fallback(OwnedSocket)`.
-  Non-blocking `ws2_32!connect()` routes through `mswsock!WSPConnect` and `mswsock!SockAsyncThread`, which stalled
-  concurrent short-lived TCP connects when combined with `IOCTL_AFD_POLL` across >=2 CPUs in the Windows VM
-  micro-reproducer and proxy deciding benchmark. Upstream `mio` 1.2.4 has no `ConnectEx` path; this follows Go 1.27.3's
-  default Windows dialer (`net/fd_windows.go:122-139,167-180`), binding unbound sockets (`getsockname` returning
-  `WSAEINVAL`, preserving other errors and explicit local bindings/socket options) to `0.0.0.0:0` / `[::]:0`, issuing
-  `ConnectEx` outside locks, and calling shared `SO_UPDATE_CONNECT_CONTEXT` on completion (`Sync` skips
-  `WSAGetOverlappedResult`; `ReadyAsync` maps completion errors solely from `WSAGetOverlappedResult` +
-  `WSAGetLastError`, matching Go `internal/poll/fd_windows.go:303-338`). `ConnectExTable` holds `TableState::Open`
-  (`HashMap<usize, Arc<ConnectOp>>` keyed by `overlapped.get() as usize`) vs `Closed` without holding locks across any
-  syscall or nesting `table.inner` with `op.state`; `cancel_reservation` solely arbitrates no-packet returns against
-  `Poll::drop`, and foreign/post-close packets on `CONNECT_EX_KEY` return `IocpPacket::Ignored` without dereferencing.
-  `Poll::poll` is the sole active IOCP consumer; `Poll::drop` exclusively transitions `ConnectExTable` to `Closed` and,
-  when non-empty, immediately seals the old map with `ManuallyDrop` (intentional shutdown leak of those in-flight
-  `ConnectOp` allocations—a few hundred bytes each—trading a rare shutdown-with-in-flight-connect leak for removing any
-  reaper thread or late-packet protocol), cancels and closes taken sockets outside locks, and wakes waiting futures
-  outside locks. Any panic inside a user `Waker::wake`/`drop` unwinds normally without `catch_unwind` (matching
-  upstream tokio/mio; sibling waiters in the same batch may not be notified, while `OVERLAPPED` memory safety is
-  already guaranteed by sealing the map before waking). `SelectorInner::drop` runs only after `Poll` has exited and
-  acts as the sole terminal zero-timeout drain phase for AFD/`NamedPipe`/`HiResTimer` packets.
-  For loopback targets (`127.0.0.0/8` and native `::1`), `configure_loopback_rto` checks Windows version once via
-  `ntdll!RtlGetVersion` (Windows 10 build 16299+, matching Go 1.27.3 `net/fd_windows.go:141-165` and
-  `internal/syscall/windows/version_windows.go:109-115`) to select `TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS as u8`
-  (`0xFE`) or `1`, then issues a single `WSAIoctl(SIO_TCP_INITIAL_RTO)` with `Rtt = u16::MAX` and ignores failure.
-  Observable behavior change: when supported and the ioctl succeeds, shortens `ConnectEx`'s default SYN retransmission
-  wait on closed loopback ports; non-loopback targets keep the system default SYN retransmission schedule. Contracts:
+- `src/sys/windows/overlapped.rs`, `selector.rs`, `iocp.rs`, `afd.rs`, `hires_timer.rs`: the low two bits of a
+  completion key say who submitted the packet, and `selector::dispatch` checks each kind against its own proof before
+  it reads `lpOverlapped`. `00` is a `ConnectEx` under the address of its operation, which must equal `lpOverlapped`;
+  `01` is `CALLBACK_KEY`, which only the timer's wait packet and a pipe's self-posted event carry (we submit both
+  ourselves on a port nobody else posts to, and no handle is associated under that key); `11` is a pipe, the address
+  of its `Inner` plus `PIPE_TAG`, whose `lpOverlapped` must be one of that `Inner`'s connect, read or write slots
+  (`named_pipe::owns`, arithmetic only); `10` is `AFD_KEY` (`lpOverlapped` is a socket state) and is handled before
+  `dispatch`. The kinds are never tried against each other's proof. Any other packet is another party's I/O on a handle
+  mio holds, such as an operation on a duplicate of an imported pipe or of a connected socket, and is dropped unread by
+  both `feed_events` and the drain in `SelectorInner::drop`. A key is only as good as the memory it names. A pipe's `Inner` removes its handle from the port before it is freed
+  (`iocp::leave_port`, Go 1.27.3 `internal/poll/fd_windows.go:514-541`), reached only when no packet of ours is owed,
+  since each owes one reference. Removal fails while I/O is in progress on the file, even through another handle; then
+  the allocation is kept for good (its contents are dropped, and only a `Weak` held by the object itself can keep a
+  block whose strong count is zero), so the old key names memory that is ours and never reused, and no foreign
+  `OVERLAPPED` can be inside it. That costs one `Inner` block per such pipe, and nothing bounds their number. A
+  `ConnectEx`'s socket belongs to its source, which closes it without leaving the port; closing the last handle ends the
+  association, and the packet's reference keeps the operation allocated until the driver takes the packet. One case is
+  left: a handle to the same socket made elsewhere (`from_raw_socket` of an imported socket that was duplicated)
+  keeps the association after the source closes its own, so I/O started through it queues a packet under the freed
+  operation's key, and `dispatch` reads that packet as ours if its `OVERLAPPED` sits exactly at the address the
+  allocator gave out again. Accepted, not guarded: it takes an imported and duplicated socket, a foreign `OVERLAPPED`
+  at that address and a packet that reaches this port, and every socket Concord connects is created inside tokio and
+  duplicated by no one. Upstream `mio` 1.2.4 dispatches every odd key to the callback it reads from `lpOverlapped`, so such a
+  completion would be called as one of ours; it also draws a fresh key per AFD helper and per pipe, which nothing
+  reads. Go checks an operation's identity before it hands a completion to the runtime and keeps the `pollDesc` its
+  key names alive (`runtime/netpoll_windows.go:65-83`, `:208-223`; `internal/poll/fd_windows.go:485-492`).
+- `src/sys/windows/connect_ex.rs`, `mod.rs`, `src/lib.rs`: on Windows, `mio::ConnectEx` is an `event::Source`
+  whose interest must include `WRITABLE` and which reports only that, and it owns a TCP socket. `register` queries `ConnectEx` per socket (`WSAID_CONNECTEX`),
+  associates the socket with the selector's completion port under its operation's key, binds it if unbound and
+  submits. The completion packet owns one `Arc` of the operation and its callback takes it back, so dropping the
+  source frees nothing the kernel can still write, and dropping a source whose connect is pending cancels it and closes the socket; `SelectorInner::drop` hands queued packets to the same callback,
+  and an operation whose packet is not queued by then stays allocated, as upstream's AFD and named-pipe operations do.
+  The token gets one writable event and a deregistered one gets none. `finish` takes the source by value and hands
+  the socket out in only two states: untouched after `is_fallback` (no extension function, already on a port or not
+  overlapped), or connected. For that it takes the error from `WSAGetOverlappedResult` and `WSAGetLastError` (Go
+  1.27.3 `internal/poll/fd_windows.go:303-338`) once the writable event has come, or at once when `ConnectEx`
+  succeeded at submission (`is_pending` is false), sets `SO_UPDATE_CONNECT_CONTEXT` and removes the port association
+  with `FileReplaceCompletionInformation` (`fd_windows.go:514-541`), so a connected socket is as `connect()` leaves
+  it. The source owns the socket until `finish` hands it out, so an error from `finish`, a `register` that
+  failed after the socket joined (`finish` on that source returns `NotConnected`) and a dropped source or connect all
+  end the same way: when the failed source is consumed or dropped, it cancels what is still pending (`CancelIoEx`)
+  and closes the socket at once, not when the driver takes the packet, and closing the last handle ends the port association. The packet's reference keeps only
+  the operation, which is freed when the driver takes the packet (for a cancelled connect, the cancelled completion); a
+  selector that is gone before then leaves that one block allocated, with no socket in it. An imported socket that already has `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` gets no packet when `ConnectEx` succeeds at
+  once, so that operation's `Arc` is never reclaimed. For loopback targets `SIO_TCP_INITIAL_RTO` shortens the SYN
+  retransmission wait on a closed port, with `TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS` from Windows 10 build 16299 and
+  one retransmission before it, ignoring failure (`net/fd_windows.go:141-165`,
+  `internal/syscall/windows/version_windows.go:109-115`). Why: non-blocking `ws2_32!connect()` goes through
+  `mswsock!SockAsyncThread`, which stalled concurrent short-lived TCP connects when combined with `IOCTL_AFD_POLL`
+  across two or more CPUs in the Windows VM reproducer and the proxy deciding benchmark. Upstream `mio` 1.2.4 has no
+  `ConnectEx` path; this follows Go 1.27.3's Windows dialer (`net/fd_windows.go:122-185`). Contracts:
   `mio::sys::windows::connect_ex::concord_tests` and `crates/platform/tests/windows_connect_ex.rs`.
+- `src/sys/windows/named_pipe.rs`: a pipe registers its handle under the address of its `Inner` plus `PIPE_TAG` and
+  counts as registered only once the system took the handle (upstream publishes the port first, so a refused handle
+  looks registered on the next attempt). `register` refuses a handle that skips its completion packet on success
+  (`FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`, read with `FileIoCompletionNotificationInformation`), because connect, read
+  and write each count on a packet for every call that does not fail; Go 1.27.3 reads the same flag and follows it
+  (`internal/poll/fd_windows.go:469-483`, `waitOnSuccess`), which mio's three paths would each have to do. `connect`
+  returns `WouldBlock` before submitting anything while the pipe has no token, as its documentation promises (upstream
+  submits first, and a pending `ConnectNamedPipe` then holds an `Arc<Inner>` no selector will return), and holds the
+  pipe's lock through the submission. It keeps a reference for the completion packet whenever the call leaves one (a
+  pending request or a call that succeeded at once) and finishes locally when a client is already connected, where
+  upstream folds both into one result and so reclaims a reference for a packet that never comes or for none. `connecting`
+  lives under the same lock: `connect_done` reads the operation's result, publishes any error and only then frees the
+  `connect` slot. `post_registered` starts nothing once the pipe has no token, so a connect that completes after
+  `deregister` returns its packet's reference and starts no read (upstream starts one that nothing consumes). A write
+  already accepted still finishes. Registering announces what the user can take at that moment (a stored read result or error, a stored write error, a pipe that can be written), not only what changed since the pipe was last announced, so a completion taken while the pipe had no token is reported by the next `register` (upstream skips it when the pipe already holds a result). Every call that starts native I/O (`connect`, the first read, the read after data or
+  an error was taken, a write, the rest of a partial write, and the read after a connect completes) first upgrades the
+  pipe's `Weak` to its selector and keeps that reference until the pipe's lock is released, so a pipe whose selector is
+  gone starts nothing and holds no reference that nobody could return: `connect` and `write` return `WouldBlock`, a read
+  returns what it already holds, the rest of a partial write is reported as `BrokenPipe`, and the drain in
+  `SelectorInner::drop` takes back the packets already queued but starts no I/O. The last strong reference to the
+  selector is never dropped under the pipe's lock, because the selector's drop runs completion callbacks that take
+  it. A completion that arrives after the last drain, for I/O already submitted, is taken by no one. The pipe holds its selector weakly and posts a readiness event only after upgrading
+  that reference, which it keeps until `post` returns and drops outside the pipe's lock; a pipe that outlives its
+  selector posts nothing (upstream keeps the port alive and posts into it, leaking the pipe and the port). The
+  self-posted packet carries the flags and `CALLBACK_KEY`; `event_done` reads the token of the registration at that
+  moment, so a deregistered or re-registered pipe gets no event under its old token and the token loses no bit to a
+  shift. `Inner::drop` removes the handle from the port before it closes (see the completion key entry). Contracts:
+  `mio::sys::windows::named_pipe::concord_tests::a_handle_the_port_refused_is_not_registered`,
+  `a_pipe_that_outlives_its_selector_posts_nothing`, `a_packet_that_is_not_the_pipes_is_dropped_unread`,
+  `a_pipe_that_is_gone_has_left_the_port_for_the_other_handles_to_it`,
+  `a_packet_for_a_pipe_that_could_not_leave_the_port_is_dropped_unread`,
+  `a_pipe_that_skips_its_packet_on_success_is_refused`, `a_connect_to_a_pipe_that_has_its_client_needs_no_packet`,
+  `a_pipe_whose_selector_is_gone_starts_no_io`, `the_last_read_of_a_pipe_whose_selector_is_gone_starts_no_read`,
+  `a_connect_that_completes_as_the_selector_goes_starts_no_read`,
+  `a_completion_drained_as_the_selector_goes_posts_nothing`, `a_read_that_completed_while_unregistered_is_announced_on_register`,
+  `a_write_that_failed_while_unregistered_is_announced_on_register`,
+  `connect_before_register_is_would_block_and_submits_nothing` and
+  `a_completion_after_deregister_starts_no_read`.
+- `src/sys/windows/named_pipe.rs`: a successful `disconnect` ends what the pipe holds for the client that left, under
+  the pipe's lock: a read result (whole or partly taken), a stored read or write error and an untaken connect error are
+  dropped, and a read, write or connect still in flight becomes `Orphaned`, so its packet only returns the slot and its
+  buffer and its result goes to nobody (a write is not continued). While a slot is `Orphaned`, `read` and `write`
+  return `WouldBlock` and start nothing; the returned read slot starts the next client's read if one is connected,
+  and the returned write slot announces the pipe writable so its caller tries again. A `connect` made while the ended
+  request's packet is out returns `WouldBlock` and is kept as `Queued`; that packet then submits it on the same
+  `OVERLAPPED` under the same lock, and only this request's own completion announces the pipe writable or gives
+  `take_error` a result. The connect state and its error are one value, so an error is always the current request's.
+  Observable change for direct mio users: `take_error` returns `WouldBlock` while a request is in flight (upstream
+  returns `Ok(None)`), because a writable event from the read or write slot must not be taken for a connection; Tokio's
+  `NamedPipeServer::connect` retries `connect` on writability and does not use `take_error`. Dropping the pipe ends its connect
+  request the same way `disconnect` does, under the same lock, and clears its token, so a queued request is never
+  submitted and a slot returned later starts no read for a pipe that is gone; a native connect still out is cancelled
+  as upstream does.
+  `ERROR_PIPE_NOT_CONNECTED`, which a read gets between `disconnect` and the next connect, means no client yet, as
+  `ERROR_PIPE_LISTENING` does. Upstream `mio` 1.2.4 only calls `DisconnectNamedPipe`, so the next client of the same
+  instance reads the previous client's prefetched bytes, end of file or error, gets its write error, receives the rest
+  of its write, or sees its failed connect through `take_error`. Go 1.27.3 has no prefetch to carry over: `FD.Read`
+  hands the caller's buffer to `ReadFile` (`internal/poll/fd_windows.go:595-621`). Contracts:
+  `mio::sys::windows::named_pipe::concord_tests::what_the_last_client_left_unread_is_not_the_next_clients`,
+  `a_read_whose_packet_is_queued_at_disconnect_is_not_the_next_clients`,
+  `the_last_clients_end_of_file_is_not_the_next_clients`,
+  `a_read_in_flight_at_disconnect_leaves_nothing_for_the_next_client`,
+  `a_connect_in_flight_at_disconnect_answers_nobody`,
+  `a_connect_made_while_the_ended_one_is_out_goes_out_after_it`,
+  `a_connect_queued_when_the_pipe_is_dropped_never_goes_out`,
+  `a_read_slot_returned_after_the_pipe_is_dropped_starts_no_read`,
+  `a_write_in_flight_at_disconnect_is_not_continued_to_the_next_client` and
+  `the_last_clients_write_error_is_not_the_next_clients`.
 - `src/sys/windows/named_pipe.rs`: `Inner::schedule_write` no longer calls a second `mem::forget(me.clone())` when
   `Inner::maybe_schedule_write` returns `Ok(Some(_))` (immediate completion of a continuation write after a partial
   overlapped write). `maybe_schedule_write` already forgot the single `Arc<Inner>` reclaimed by `write_done` for that
@@ -650,26 +729,12 @@ The package archive checksum is `b52fd3255258d26fac7264ab5a76b53c13367136dc011d3
     directly (`TimerFlavor::Alternative` keeps millisecond ticks). A timer fires only when `deadline <= clock.now()`,
     verified by `runtime::time::tests::concord_tests`, the upstream tokio 1.54.1 `time_*` and `rt_time_start_paused`
     suites, and `crates/platform/tests/timer_deadline.rs`.
-- `src/runtime/io/driver.rs`, `src/runtime/io/scheduled_io.rs`, `src/net/tcp/socket.rs`, `src/net/tcp/stream.rs`: on
-  Windows (`#[cfg(windows)]` only; non-Windows targets are unchanged), `TcpSocket::connect` (whose public docs state
-  the permanent IOCP association and sticky `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` / fallback boundaries for imported
-  handles) and `TcpStream::connect` (`connect_addr` delegates to `TcpSocket::connect`) transfer `OwnedSocket` into
-  `runtime::io::Handle::connect_ex` -> `mio::Registry::concord_connect_ex` instead of calling non-blocking
-  `ws2_32!connect()`. `ConnectExStart::Started(op)` is driven by `ConnectExFuture { op }`, while
-  `ConnectExStart::Fallback(owned)` falls back to `connect()` + `connect_mio` via `connect_fallback_windows`; both
-  branches share safe `owned_socket_to_mio` and pass `mio`'s unified `Open`/`Closed` admission gate before issuing
-  `ConnectEx` or `socket.connect`. On Windows (`feature = "net"`), `Driver` wraps `mio::Poll` in `Option<mio::Poll>`
-  and compiles only `ScheduledIo::prepare_shutdown` (non-Windows keeps `ScheduledIo::shutdown`); `Driver::shutdown`
-  first acquires each `ScheduledIo`'s `waiters` lock, then publishes `SHUTDOWN`, unlinks/marks ready all linked
-  waiters, and extracts their wakers (releasing all `waiters` locks before any callback runs), then drops
-  `self.poll.take()` (triggering `mio::Poll::drop` to close `ConnectExTable`, seal any non-empty table, cancel/close
-  taken sockets, and wake ConnectEx futures even if a cloned `Handle` outlives `Driver::shutdown`), and finally wakes
-  ordinary `ScheduledIo` wakers (panicking wakers unwind normally without `catch_unwind`, matching upstream tokio).
-  `Handle::connect_ex` and `ConnectExFuture` map `mio`'s shutdown error to `RUNTIME_SHUTTING_DOWN_ERROR`. Once
-  `ConnectEx` succeeds, `TcpStream::new_connected` registers the socket and calls `assume_ready(Ready::WRITABLE)`,
-  matching `connect_mio`'s post-condition without an extra `AFD_POLL` round-trip. Upstream `tokio` 1.54.1 uses
-  non-blocking `connect()` on Windows; this matches Go 1.27.3 `net/fd_windows.go:122-139,167-180`. Contracts:
-  `crates/platform/tests/windows_connect_ex.rs`.
+- `src/net/tcp/socket.rs`, `src/net/tcp/stream.rs`: on Windows, `TcpSocket::connect` (and `TcpStream::connect`,
+  which delegates to it) registers a `mio::ConnectEx` as an ordinary I/O source, waits for its writable event unless
+  `ConnectEx` already succeeded, and wraps the connected socket in a new `TcpStream` that is assumed writable. Cancellation drops the source, which
+  closes the socket; runtime shutdown and admission after it are the driver's usual ones. A socket `ConnectEx` cannot
+  use takes upstream's `connect()` path. Upstream `tokio` 1.54.1 uses non-blocking `connect()` on Windows; this
+  follows Go 1.27.3 `net/fd_windows.go:122-185`. Contracts: `crates/platform/tests/windows_connect_ex.rs`.
 - `Cargo.toml`, `tests/`: the `[[test]]` targets are removed with their sources.
 - `.cargo_vcs_info.json`, `Cargo.lock`, `Cargo.toml.orig`: crates.io packaging metadata, omitted.
 

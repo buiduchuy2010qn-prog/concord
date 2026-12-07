@@ -1,1216 +1,608 @@
-//! Concord: overlapped `ConnectEx` over `mio`'s IOCP, matching Go 1.27.3's `net/fd_windows.go`
-//! (`:122-139`, `:167-180`). Avoids calling non-blocking `ws2_32!connect()`, which routes through
-//! `mswsock!WSPConnect` and spawns the process-global `mswsock!SockAsyncThread` helper thread that
-//! stalls across CPUs when combined with `IOCTL_AFD_POLL`.
-//!
-//! Design contract (`DECISIONS 甲` P1–P4, Ruling A):
-//! - Single active IOCP consumer (`mio::Poll::poll`); terminal zero-timeout drain belongs solely
-//!   to `SelectorInner::drop` after `Poll` has exited (no background reaper thread, no public
-//!   `Registry` shutdown hook).
-//! - Closing `ConnectExTable` belongs exclusively to `Poll::drop`: if any operations are still
-//!   registered in the table at that instant, the non-empty map is immediately sealed with
-//!   `ManuallyDrop` (intentionally leaking those few hundred-byte `ConnectOp` allocations so
-//!   late kernel writes to `OVERLAPPED` can never UAF), already-taken sockets are cancelled and
-//!   closed outside locks, and waiters are woken outside locks (panicking wakers unwind normally,
-//!   matching upstream tokio/mio).
+//! Concord: overlapped `ConnectEx` as a `mio` event source, dialling as Go 1.27.3
+//! `net/fd_windows.go:122-185` does; see `vendor/PATCHES.md`.
 
-use std::cell::UnsafeCell;
-use std::collections::HashMap;
-use std::fmt;
 use std::io;
-use std::mem::{self, ManuallyDrop};
-use std::net::SocketAddr;
+use std::mem;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::windows::io::{AsRawHandle, AsRawSocket, OwnedSocket};
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::task::{Context, Poll, Waker};
 
 use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, HANDLE, NTSTATUS, STATUS_SUCCESS};
 use windows_sys::Win32::Networking::WinSock::{
-    bind, getsockname, getsockopt, setsockopt, WSAGetLastError, WSAGetOverlappedResult, WSAIoctl,
-    LPFN_CONNECTEX, SIO_GET_EXTENSION_FUNCTION_POINTER, SIO_TCP_INITIAL_RTO, SOCKADDR_STORAGE,
-    SOCKET, SOCKET_ERROR, SOL_SOCKET, SO_PROTOCOL_INFOA, SO_UPDATE_CONNECT_CONTEXT,
-    TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS, TCP_INITIAL_RTO_PARAMETERS, WSAEINVAL, WSAID_CONNECTEX,
-    WSAPROTOCOL_INFOA, WSA_IO_PENDING, XP1_IFS_HANDLES,
+    bind, setsockopt, WSAGetLastError, WSAGetOverlappedResult, WSAIoctl, LPFN_CONNECTEX,
+    SIO_GET_EXTENSION_FUNCTION_POINTER, SIO_TCP_INITIAL_RTO, SOCKET, SOCKET_ERROR, SOL_SOCKET,
+    SO_UPDATE_CONNECT_CONTEXT, TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS, TCP_INITIAL_RTO_PARAMETERS,
+    WSAEINVAL, WSAID_CONNECTEX, WSA_IO_PENDING,
 };
-use windows_sys::Win32::Storage::FileSystem::SetFileCompletionNotificationModes;
-use windows_sys::Win32::System::WindowsProgramming::FILE_SKIP_COMPLETION_PORT_ON_SUCCESS;
-use windows_sys::Win32::System::IO::{CancelIoEx, CreateIoCompletionPort, OVERLAPPED};
+use windows_sys::Win32::System::IO::{
+    CancelIoEx, CreateIoCompletionPort, OVERLAPPED, OVERLAPPED_ENTRY,
+};
 
-use super::iocp::CompletionPort;
+use super::iocp::leave_port;
 use super::net::socket_addr;
-use super::CONNECT_EX_KEY;
+use super::{afd, Event, Overlapped};
+use crate::{event, Interest, Registry, Token};
 
-/// Concord: result of attempting to initiate an overlapped `ConnectEx` on a `Registry`.
+/// Concord: a `ConnectEx` on the registry's completion port, started by `register`, whose
+/// interest must include `WRITABLE`; it reports nothing else.
+///
+/// `register` leaves the socket as it came (`is_fallback`), or starts the connect: if it is still
+/// pending (`is_pending`) the token gets one writable event when the result is ready, and if not
+/// it has succeeded already. Either way `finish` hands the socket back. Dropping the source
+/// cancels a pending connect and closes the socket.
 #[derive(Debug)]
-pub enum ConnectExStart {
-    /// Overlapped `ConnectEx` was initiated (or completed synchronously when
-    /// `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` is confirmed active); poll `ConnectExOp` to
-    /// completion and receive back the connected `OwnedSocket`.
-    Started(ConnectExOp),
-    /// Compatibility fallback: `ConnectEx` is unavailable on the socket's Winsock provider,
-    /// `SO_PROTOCOL_INFOA` failed, or `socket` is already associated with another completion port
-    /// or lacks `WSA_FLAG_OVERLAPPED`. Returned before any irreversible IOCP association, implicit
-    /// `bind`, or `SIO_TCP_INITIAL_RTO`, after passing the same `Open`/`Closed` admission check as
-    /// native `ConnectEx`.
-    Fallback(OwnedSocket),
+pub struct ConnectEx {
+    // `None` once `finish` has handed it out.
+    socket: Option<OwnedSocket>,
+    stage: Stage,
+    op: Arc<Op>,
 }
 
-/// Concord: stack-local outcome of a single `ConnectEx` submission call, consumed immediately by
-/// `submit_with`.
-enum SubmitResult {
-    /// `ConnectEx` returned `TRUE` with skip-on-success enabled (no IOCP packet).
-    SyncComplete,
-    /// `ConnectEx` returned `WSA_IO_PENDING`, or `TRUE` with skip-on-success disabled
-    /// (one IOCP packet).
+#[derive(Debug)]
+enum Stage {
+    New(SocketAddr),
+    /// No extension function, or already on a completion port: untouched.
+    Fallback,
     Pending,
-    /// `ConnectEx` failed synchronously with a non-`WSA_IO_PENDING` Winsock error (kernel will NOT
-    /// queue an IOCP packet).
-    ImmediateErr(io::Error),
+    /// `ConnectEx` succeeded at once.
+    Connected,
+    /// A step after the socket may have joined our port failed.
+    Failed,
 }
 
-/// Concord: result of looking up a `CONNECT_EX_KEY` IOCP packet in `ConnectExTable`.
-pub(super) enum ConnectExCompletion {
-    /// Packet matched a tracked `ConnectOp` (removed from `Open`); caller must wake/drop the
-    /// optional `Waker` outside selector and `ConnectEx` locks.
-    Matched(Option<Waker>),
-    /// Foreign (untracked) packet or packet observed after `TableState::Closed`: never dereference
-    /// its `lpOverlapped` pointer and never carry a waker.
-    Foreign,
-}
-
-/// Concord: authoritative keep-alive and admission state for `ConnectEx` operations.
-///
-/// Membership in `Open(map)` represents keep-alive ownership (either a pre-syscall reservation or
-/// an in-flight kernel IRP whose `OVERLAPPED` must stay pinned in memory). `Closed` is entered
-/// exclusively from `Poll::drop` after sealing any non-empty map with `ManuallyDrop`.
+/// What the kernel writes to, so it lives until the completion packet is dequeued.
 #[derive(Debug)]
-enum TableState {
-    Open(HashMap<usize, Arc<ConnectOp>>),
-    Closed,
-}
-
-/// Concord: selector-owned registry of active `ConnectEx` reservations/in-flight operations and
-/// unified admission gate for both native `ConnectEx` and compatibility `Fallback`.
-///
-/// Lock order: `SelectorInner::update_queue` -> `ConnectExTable::inner` -> `ConnectOp::state`,
-/// and `ConnectExTable::inner` is NEVER nested with `ConnectOp::state` or held across any syscall
-/// or user `Waker` callback.
-#[derive(Debug)]
-pub(super) struct ConnectExTable {
-    inner: Mutex<TableState>,
-}
-
-impl ConnectExTable {
-    pub(super) fn new() -> Self {
-        Self {
-            inner: Mutex::new(TableState::Open(HashMap::new())),
-        }
-    }
-
-    /// Unified admission check for compatibility fallback before Tokio calls `socket.connect`.
-    fn admit_fallback(&self) -> io::Result<()> {
-        match *self.inner.lock().unwrap_or_else(|e| e.into_inner()) {
-            TableState::Open(_) => Ok(()),
-            TableState::Closed => Err(shutdown_error()),
-        }
-    }
-
-    /// Unified admission + keep-alive reservation before calling `ConnectEx` outside the lock.
-    fn reserve(&self, op: &Arc<ConnectOp>) -> io::Result<()> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        match &mut *guard {
-            TableState::Open(map) => {
-                map.insert(op.overlapped.get() as usize, Arc::clone(op));
-                Ok(())
-            }
-            TableState::Closed => Err(shutdown_error()),
-        }
-    }
-
-    /// Sole arbiter between cancelling a no-packet reservation (`SyncComplete` / `ImmediateErr`)
-    /// and `Poll::drop` closing the table.
-    ///
-    /// Returns `true` if `Open` still held the reservation (removed cleanly, caller wins), or
-    /// `false` if `Poll::drop` already closed and sealed the table (shutdown wins).
-    fn cancel_reservation(&self, key: usize) -> bool {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        match &mut *guard {
-            TableState::Open(map) => {
-                let removed = map.remove(&key);
-                debug_assert!(removed.is_some());
-                true
-            }
-            TableState::Closed => false,
-        }
-    }
-
-    /// Look up and remove a completion packet's `lpOverlapped` pointer from `Open`.
-    ///
-    /// Caller MUST wake or drop any returned `Waker` strictly outside `update_queue`,
-    /// `ConnectExTable::inner`, and `ConnectOp::state`.
-    pub(super) fn complete_packet(&self, overlapped: *mut OVERLAPPED) -> ConnectExCompletion {
-        let key = overlapped as usize;
-        let op = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            match &mut *guard {
-                TableState::Open(map) => map.remove(&key),
-                TableState::Closed => None,
-            }
-        };
-        let Some(op) = op else {
-            // Foreign OVERLAPPED on CONNECT_EX_KEY or post-close packet: never dereference.
-            return ConnectExCompletion::Foreign;
-        };
-
-        let waker = {
-            let mut state = op.state.lock().unwrap_or_else(|e| e.into_inner());
-            match mem::replace(&mut *state, ConnectState::Finished) {
-                ConnectState::Submitting => {
-                    // Fast IOCP packet arrived before `ConnectEx` returned to `start()`.
-                    *state = ConnectState::CompletedBeforeSubmitReturned;
-                    None
-                }
-                ConnectState::InFlight { socket, waker } => {
-                    *state = ConnectState::ReadyAsync(socket);
-                    waker
-                }
-                other => {
-                    // Waiter already finished (`ConnectExOp::drop`) or entered `Shutdown`.
-                    *state = other;
-                    None
-                }
-            }
-        };
-        // `op` drops here outside locks, reclaiming the kernel's strong `Arc` reference.
-        ConnectExCompletion::Matched(waker)
-    }
-
-    /// Concord: invoked exclusively from `Poll::drop` (the sole active IOCP consumer).
-    ///
-    /// Transitions `TableState::Open` -> `Closed`. If the taken map is non-empty, immediately
-    /// seals it with `ManuallyDrop` (intentionally leaking those few in-flight `ConnectOp`
-    /// allocations so late kernel writes to `OVERLAPPED` can never UAF even if a user `Waker`
-    /// panics), transitions every entry's waiter state to `Shutdown`, cancels and closes every
-    /// already-taken socket outside all locks, and finally wakes waiting futures outside locks
-    /// (allowing any waker panic to unwind normally, matching upstream tokio/mio).
-    pub(super) fn close_and_forget(&self) {
-        let leaked = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            match mem::replace(&mut *guard, TableState::Closed) {
-                TableState::Open(map) => map,
-                TableState::Closed => return,
-            }
-        };
-        if leaked.is_empty() {
-            return;
-        }
-        // P2: seal the non-empty map FIRST so every kernel-referenced `Arc<ConnectOp>` (and its
-        // `OVERLAPPED`) remains alive for the rest of the process regardless of any subsequent
-        // unwind or waker panic.
-        let leaked = ManuallyDrop::new(leaked);
-        let mut to_cancel: Vec<(OwnedSocket, *const OVERLAPPED)> = Vec::new();
-        let mut to_wake: Vec<Waker> = Vec::new();
-        for op in leaked.values() {
-            let mut state = op.state.lock().unwrap_or_else(|e| e.into_inner());
-            match mem::replace(&mut *state, ConnectState::Shutdown) {
-                ConnectState::Submitting => {
-                    // `start()` still exclusively owns `socket` on its stack; leaving `Shutdown`
-                    // tells `start()` to cancel and close `socket` when `ConnectEx` returns
-                    // `Pending`.
-                }
-                ConnectState::InFlight { socket, waker } => {
-                    to_cancel.push((socket, op.overlapped.get()));
-                    if let Some(w) = waker {
-                        to_wake.push(w);
-                    }
-                }
-                other => {
-                    *state = other;
-                }
-            }
-        }
-        // Cancel/close all taken sockets strictly outside `table.inner` and `op.state`.
-        for (socket, overlapped) in to_cancel {
-            cancel_and_close(socket, overlapped);
-        }
-        // Wake all waiting futures outside all locks; panics unwind normally (upstream semantics).
-        for waker in to_wake {
-            waker.wake();
-        }
-    }
-}
-
-fn shutdown_error() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::BrokenPipe,
-        "mio selector is shutting down during ConnectEx",
-    )
-}
-
-/// Concord: issue best-effort `CancelIoEx` on `socket` for `overlapped`, then close `socket`.
-fn cancel_and_close(socket: OwnedSocket, overlapped: *const OVERLAPPED) {
-    // SAFETY: `socket` owns an open Winsock handle, and `overlapped` points to a live
-    // `ConnectOp.overlapped` kept alive by `ConnectExTable::Open`, `Poll::drop`'s `ManuallyDrop`
-    // seal, OR the caller's own `Arc<ConnectOp>` (in `ConnectExOp::drop` / `submit_with`, which
-    // keeps the allocation live even if `complete_packet` already removed the entry from `Open`).
-    let _ = unsafe { CancelIoEx(socket.as_raw_socket() as HANDLE, overlapped) };
-    drop(socket);
-}
-
-/// Concord: refresh socket context after `ConnectEx` (shared by both synchronous and asynchronous
-/// completions) so `getpeername`, `getsockname`, and `shutdown` match `connect()`.
-fn finish_connected_socket(socket: OwnedSocket) -> io::Result<OwnedSocket> {
-    let sock = socket.as_raw_socket() as SOCKET;
-    // SAFETY: `sock` is open and owned by `socket`; MSDN specifies `optval = NULL, optlen = 0`
-    // for `SO_UPDATE_CONNECT_CONTEXT`.
-    if unsafe { setsockopt(sock, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, null(), 0) } == SOCKET_ERROR
-    {
-        // SAFETY: reads thread-local Winsock error immediately following a failed `setsockopt`.
-        let err = unsafe { WSAGetLastError() };
-        return Err(io::Error::from_raw_os_error(err));
-    }
-    Ok(socket)
-}
-
-/// Concord: query the `ConnectEx` extension function pointer directly on `sock` via `WSAIoctl`,
-/// keeping `LPFN_CONNECTEX` typed without integer-to-function-pointer casts or cross-provider
-/// caching.
-fn load_connect_ex(sock: SOCKET) -> LPFN_CONNECTEX {
-    let mut guid = WSAID_CONNECTEX;
-    let mut fn_ptr: LPFN_CONNECTEX = None;
-    let mut bytes_returned = 0u32;
-    // SAFETY: `sock` is an open Winsock socket owned by the caller; `guid`, `fn_ptr`, and
-    // `bytes_returned` are valid stack objects whose exact byte sizes are passed to `WSAIoctl`.
-    let rc = unsafe {
-        WSAIoctl(
-            sock,
-            SIO_GET_EXTENSION_FUNCTION_POINTER,
-            (&mut guid as *mut windows_sys::core::GUID).cast(),
-            mem::size_of_val(&guid) as u32,
-            (&mut fn_ptr as *mut LPFN_CONNECTEX).cast(),
-            mem::size_of::<LPFN_CONNECTEX>() as u32,
-            &mut bytes_returned,
-            null_mut(),
-            None,
-        )
-    };
-    if rc == SOCKET_ERROR {
-        return None;
-    }
-    fn_ptr
-}
-
-/// Concord: query whether `sock` is backed by an IFS Winsock provider (`XP1_IFS_HANDLES`).
-/// Returns `None` if `getsockopt(SO_PROTOCOL_INFOA)` fails before any irreversible handle mutation.
-fn query_is_ifs_handle(sock: SOCKET) -> Option<bool> {
-    // SAFETY: `WSAPROTOCOL_INFOA` is a plain C struct where all-zero is a valid initial state.
-    let mut info: WSAPROTOCOL_INFOA = unsafe { mem::zeroed() };
-    let mut len = mem::size_of::<WSAPROTOCOL_INFOA>() as i32;
-    // SAFETY: `sock` is an open Winsock socket owned by the caller; `info` and `len` match
-    // `SO_PROTOCOL_INFOA`.
-    let rc = unsafe {
-        getsockopt(
-            sock,
-            SOL_SOCKET,
-            SO_PROTOCOL_INFOA,
-            (&mut info as *mut WSAPROTOCOL_INFOA).cast(),
-            &mut len,
-        )
-    };
-    if rc == SOCKET_ERROR {
-        return None;
-    }
-    Some((info.dwServiceFlags1 & XP1_IFS_HANDLES) != 0)
-}
-
-/// Concord: `ConnectEx` requires a previously bound socket. Preserve any explicit local binding
-/// (and already-set socket options such as `IP_UNICAST_IF`, `IPV6_UNICAST_IF`, `TCP_NODELAY`) by
-/// checking `getsockname()` first; bind the unspecified address only when `getsockname` reports
-/// `WSAEINVAL` (unbound).
-fn ensure_bound(sock: SOCKET, addr: SocketAddr) -> io::Result<()> {
-    // SAFETY: `SOCKADDR_STORAGE` is a plain C struct where all-zero is a valid initial state.
-    let mut storage: SOCKADDR_STORAGE = unsafe { mem::zeroed() };
-    let mut len = mem::size_of::<SOCKADDR_STORAGE>() as i32;
-    // SAFETY: `sock` is an open Winsock socket owned by the caller; `storage` is large enough for
-    // any Winsock address and `len` carries its byte size.
-    if unsafe {
-        getsockname(
-            sock,
-            (&mut storage as *mut SOCKADDR_STORAGE).cast(),
-            &mut len,
-        )
-    } == 0
-    {
-        return Ok(());
-    }
-    // SAFETY: reads thread-local Winsock error immediately following a failed `getsockname`.
-    let err = unsafe { WSAGetLastError() };
-    if err != WSAEINVAL {
-        return Err(io::Error::from_raw_os_error(err));
-    }
-
-    let unspecified = match addr {
-        SocketAddr::V4(_) => SocketAddr::from(([0u8, 0, 0, 0], 0)),
-        SocketAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),
-    };
-    let (raw_addr, raw_len) = socket_addr(&unspecified);
-    // SAFETY: `sock` is a live, unbound Winsock socket owned by the caller, and `raw_addr` points
-    // to a valid `SOCKADDR` of `raw_len` bytes produced by `socket_addr`.
-    syscall!(
-        bind(sock, raw_addr.as_ptr(), raw_len),
-        PartialEq::eq,
-        SOCKET_ERROR
-    )?;
-    Ok(())
-}
-
 #[repr(C)]
-struct OsVersionInfoW {
-    dw_os_version_info_size: u32,
-    dw_major_version: u32,
-    dw_minor_version: u32,
-    dw_build_number: u32,
-    dw_platform_id: u32,
-    sz_csd_version: [u16; 128],
+struct Op {
+    // First, so the packet's `lpOverlapped` is also the `Op`.
+    overlapped: Overlapped,
+    token: Mutex<Option<Token>>,
 }
 
-windows_link::link!("ntdll.dll" "system" fn RtlGetVersion(info: *mut OsVersionInfoW) -> NTSTATUS);
-
-fn supports_no_syn_retransmissions_for_version(major: u32, build: u32) -> bool {
-    major > 10 || (major == 10 && build >= 16299)
-}
-
-/// Concord: returns true on Windows 10 1709 (build 16299) and later, which support
-/// `TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS`, matching Go 1.27.3
-/// `internal/syscall/windows/version_windows.go:30-46,109-115`.
-fn supports_no_syn_retransmissions() -> bool {
-    static SUPPORTED: OnceLock<bool> = OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
-        let mut info = OsVersionInfoW {
-            dw_os_version_info_size: mem::size_of::<OsVersionInfoW>() as u32,
-            dw_major_version: 0,
-            dw_minor_version: 0,
-            dw_build_number: 0,
-            dw_platform_id: 0,
-            sz_csd_version: [0; 128],
-        };
-        // SAFETY: `info` matches `RTL_OSVERSIONINFOW` with `dwOSVersionInfoSize` set to its exact
-        // byte size; `ntdll!RtlGetVersion` is always present on Windows.
-        let status = unsafe { RtlGetVersion(&mut info) };
-        status == STATUS_SUCCESS
-            && supports_no_syn_retransmissions_for_version(
-                info.dw_major_version,
-                info.dw_build_number,
-            )
-    })
-}
-
-/// Concord: on loopback targets (`127.0.0.0/8` or native `::1`), select the `SIO_TCP_INITIAL_RTO`
-/// retry count once by Windows 10 build 16299 capability and issue a single `WSAIoctl` (ignoring
-/// failure), matching Go 1.27.3 `net/fd_windows.go:141-165`. When supported and accepted by the
-/// provider, this shortens `ConnectEx`'s default SYN retransmission wait on closed loopback ports.
-fn configure_loopback_rto(sock: SOCKET, addr: SocketAddr) {
-    if !addr.ip().is_loopback() {
-        return;
+fn connect_done(entry: &OVERLAPPED_ENTRY, events: Option<&mut Vec<Event>>) {
+    // SAFETY: the selector calls this for a packet keyed by the address of the `Op` it starts,
+    // and `submit` gave that packet one reference.
+    let op = unsafe { Arc::from_raw(entry.lpOverlapped as *const Op) };
+    let token = *op.token.lock().unwrap();
+    if let (Some(events), Some(token)) = (events, token) {
+        let mut event = Event::new(token);
+        event.flags = afd::POLL_SEND;
+        events.push(event);
     }
-    // `TCP_INITIAL_RTO_UNSPECIFIED_RTT` = `u16::MAX` (keep default/admin RTT).
-    // `TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS` = `(UCHAR)-2` = `0xFE` (`65534 as u8`).
-    let max_syn_retransmissions = if supports_no_syn_retransmissions() {
-        TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS as u8
+}
+
+fn require_writable(interests: Interest) -> io::Result<()> {
+    if interests.is_writable() {
+        Ok(())
     } else {
-        1
-    };
-    let mut params = TCP_INITIAL_RTO_PARAMETERS {
-        Rtt: u16::MAX,
-        MaxSynRetransmissions: max_syn_retransmissions,
-    };
-    let mut bytes_returned = 0u32;
-    // SAFETY: `sock` is an open Winsock socket; `params` and `bytes_returned` are valid stack
-    // buffers matching `SIO_TCP_INITIAL_RTO`.
-    let _ = unsafe {
-        WSAIoctl(
-            sock,
-            SIO_TCP_INITIAL_RTO,
-            (&mut params as *mut TCP_INITIAL_RTO_PARAMETERS).cast(),
-            mem::size_of::<TCP_INITIAL_RTO_PARAMETERS>() as u32,
-            null_mut(),
-            0,
-            &mut bytes_returned,
-            null_mut(),
-            None,
-        )
-    };
-}
-
-/// Concord: waiter-facing state for an asynchronous `ConnectOp`.
-///
-/// Kernel keep-alive / packet-owed ownership lives solely in `ConnectExTable` (`Open` vs
-/// `Closed` + `ManuallyDrop` seal); `ConnectState` exclusively tracks `socket`/`waker` ownership
-/// and what terminal outcome `ConnectExOp` can observe.
-enum ConnectState {
-    /// Reserved in `ConnectExTable::Open` while `start()` calls `ConnectEx` outside locks;
-    /// `start()` still exclusively owns `OwnedSocket` on its stack.
-    Submitting,
-    /// `complete_packet` arrived and removed the entry from `Open` before `ConnectEx` returned to
-    /// `start()`; `start()` still holds `OwnedSocket` on its stack and will promote to
-    /// `ReadyAsync(socket)` on `SubmitResult::Pending`.
-    CompletedBeforeSubmitReturned,
-    /// `ConnectEx` returned `Pending`; `ConnectOp` owns `socket` and the optional waiter `waker`.
-    InFlight {
-        socket: OwnedSocket,
-        waker: Option<Waker>,
-    },
-    /// Kernel posted the IOCP packet and `complete_packet` removed the entry from `Open`;
-    /// `poll_complete` reads `WSAGetOverlappedResult` and calls `SO_UPDATE_CONNECT_CONTEXT`.
-    ReadyAsync(OwnedSocket),
-    /// `Poll::drop` closed the table (and sealed any non-empty map); waiter observes
-    /// `shutdown_error()` on its next poll.
-    Shutdown,
-    /// Terminal waiter state (result consumed by `poll_complete` or cancelled/dropped by
-    /// `ConnectExOp::drop`). May coexist with an in-flight kernel packet whose `Arc<ConnectOp>`
-    /// keep-alive is owned by `ConnectExTable::Open` or sealed by `Poll::drop`.
-    Finished,
-}
-
-/// Concord: shared overlapped state kept alive by `ConnectExOp` and, while reserved or awaiting a
-/// kernel IOCP packet, by a strong `Arc<ConnectOp>` stored in `ConnectExTable::Open` (or sealed in
-/// `ManuallyDrop` by `Poll::drop`).
-struct ConnectOp {
-    overlapped: UnsafeCell<OVERLAPPED>,
-    state: Mutex<ConnectState>,
-}
-
-// SAFETY: `state` is protected by a `Mutex`. Whenever the Windows kernel may write `overlapped`
-// (any time the op is in `ConnectExTable::Open` or after `Poll::drop` has sealed the non-empty map
-// in `ManuallyDrop`), the `Arc<ConnectOp>` stays alive at its heap address regardless of whether
-// `state` is `Submitting`, `InFlight`, `Shutdown`, or `Finished`, and Rust code only passes
-// `overlapped.get()` to `ConnectEx` or `CancelIoEx` without reading or writing the struct fields.
-// Rust code reads `overlapped` (via `WSAGetOverlappedResult`) ONLY in `ConnectState::ReadyAsync`,
-// which is exclusively reachable after `complete_packet` has removed the entry from
-// `ConnectExTable::Open` (proving the kernel has finished writing `overlapped`).
-unsafe impl Send for ConnectOp {}
-unsafe impl Sync for ConnectOp {}
-
-// Concord: opaque `Debug` implementation for `ConnectOp` so `ConnectExTable` derives `Debug`.
-impl fmt::Debug for ConnectOp {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ConnectOp").finish_non_exhaustive()
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a `ConnectEx` source needs `Interest::WRITABLE`",
+        ))
     }
 }
 
-impl ConnectOp {
-    fn new_submitting() -> Self {
-        Self {
-            // SAFETY: `OVERLAPPED` is a plain C struct where all-zero is a valid initial state.
-            overlapped: UnsafeCell::new(unsafe { mem::zeroed() }),
-            state: Mutex::new(ConnectState::Submitting),
-        }
-    }
-}
-
-/// Concord: internal representation of `ConnectExOp`, separating lock-free synchronous completions
-/// from asynchronous overlapped operations without any mirror boolean.
-enum ConnectExOpInner {
-    /// `ConnectEx` returned `TRUE` with no packet owed and `cancel_reservation` won;
-    /// `None` once consumed by `poll_complete` or dropped.
-    Sync(Option<OwnedSocket>),
-    /// Asynchronous overlapped operation shared with `ConnectExTable` until `complete_packet`.
-    Async(Arc<ConnectOp>),
-}
-
-/// Concord: an in-flight (or synchronously ready) Windows `ConnectEx` operation driven by `mio`'s
-/// completion port.
-///
-/// Owns the connecting `OwnedSocket` until `poll_complete` finishes and yields it back on success.
-/// Dropping `ConnectExOp` before completion cancels the overlapped I/O via `CancelIoEx`, closes
-/// the socket, drops any registered `Waker` outside locks, and leaves the kernel's `Arc<ConnectOp>`
-/// owned by `ConnectExTable` until the completion packet arrives (or `Poll::drop` seals it).
-pub struct ConnectExOp {
-    inner: ConnectExOpInner,
-}
-
-impl fmt::Debug for ConnectExOp {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ConnectExOp").finish_non_exhaustive()
-    }
-}
-
-impl ConnectExOp {
-    fn from_sync(socket: OwnedSocket) -> Self {
-        Self {
-            inner: ConnectExOpInner::Sync(Some(socket)),
+impl ConnectEx {
+    /// A connect of `socket`, a TCP socket that is not yet connected, to `addr`.
+    pub fn new(socket: OwnedSocket, addr: SocketAddr) -> ConnectEx {
+        ConnectEx {
+            socket: Some(socket),
+            stage: Stage::New(addr),
+            op: Arc::new(Op {
+                overlapped: Overlapped::new(connect_done),
+                token: Mutex::new(None),
+            }),
         }
     }
 
-    fn from_async(op: Arc<ConnectOp>) -> Self {
-        Self {
-            inner: ConnectExOpInner::Async(op),
-        }
+    /// Whether `register` found that the socket cannot use `ConnectEx` and left it untouched for
+    /// `connect()`: no extension function, already on a completion port, or not overlapped.
+    pub fn is_fallback(&self) -> bool {
+        matches!(self.stage, Stage::Fallback)
     }
 
-    /// Poll the `ConnectEx` operation to completion.
-    ///
-    /// The pending state owns the registered waker. Wakers are cloned and dropped outside
-    /// `op.state` so those callbacks may reenter the driver.
-    pub fn poll_complete(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<OwnedSocket>> {
-        let op = match &mut self.inner {
-            ConnectExOpInner::Sync(slot) => {
-                return match slot.take() {
-                    Some(socket) => Poll::Ready(finish_connected_socket(socket)),
-                    None => Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "ConnectExOp polled after completion",
-                    ))),
-                };
+    /// Whether `finish` has to wait for the writable event.
+    pub fn is_pending(&self) -> bool {
+        matches!(self.stage, Stage::Pending)
+    }
+
+    /// The socket: connected and off the completion port, or, after `is_fallback`, as it came.
+    /// An error closes it; so does consuming or dropping a source whose `register` failed.
+    pub fn finish(mut self) -> io::Result<OwnedSocket> {
+        let socket = self.raw();
+        match self.stage {
+            Stage::Fallback => {
+                return Ok(self.socket.take().expect("a fallback socket never joined"));
             }
-            ConnectExOpInner::Async(op) => op,
-        };
-
-        let candidate = cx.waker().clone();
-        let mut state = op.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let ConnectState::InFlight { waker, .. } = &mut *state {
-            let displaced = waker.replace(candidate);
-            drop(state);
-            drop(displaced);
-            return Poll::Pending;
-        }
-        let ready = mem::replace(&mut *state, ConnectState::Finished);
-        drop(state);
-        drop(candidate);
-
-        match ready {
-            ConnectState::ReadyAsync(socket) => {
-                let sock = socket.as_raw_socket() as SOCKET;
-                let mut transferred = 0u32;
-                let mut flags = 0u32;
-                // SAFETY: `ConnectState::ReadyAsync` guarantees `complete_packet` already removed
-                // this op from `ConnectExTable::Open` and the kernel has finished writing
-                // `op.overlapped`, while `socket` is owned locally and still open.
+            Stage::Pending => {
+                let (mut transferred, mut flags) = (0, 0);
+                // SAFETY: the source and its packet's reference keep the `OVERLAPPED` valid, and the
+                // query does not wait: while the operation is incomplete it fails with
+                // `WSA_IO_INCOMPLETE`.
                 let ok = unsafe {
                     WSAGetOverlappedResult(
-                        sock,
-                        op.overlapped.get(),
+                        socket,
+                        self.op.overlapped.as_ptr() as *mut OVERLAPPED,
                         &mut transferred,
                         0,
                         &mut flags,
                     )
                 };
                 if ok == 0 {
-                    // SAFETY: reads thread-local Winsock error immediately following a failed
-                    // `WSAGetOverlappedResult`.
-                    let err = unsafe { WSAGetLastError() };
-                    return Poll::Ready(Err(io::Error::from_raw_os_error(err)));
+                    return Err(last_wsa_error());
                 }
-                Poll::Ready(finish_connected_socket(socket))
             }
-            ConnectState::Shutdown => Poll::Ready(Err(shutdown_error())),
-            ConnectState::Finished
-            | ConnectState::Submitting
-            | ConnectState::CompletedBeforeSubmitReturned
-            | ConnectState::InFlight { .. } => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "ConnectExOp polled after completion",
-            ))),
+            Stage::Connected => {}
+            Stage::New(_) | Stage::Failed => return Err(io::ErrorKind::NotConnected.into()),
         }
-    }
-}
-
-impl Drop for ConnectExOp {
-    fn drop(&mut self) {
-        // Concord: single moved disposal outcome so `Drop` never carries three independent slots.
-        enum Disposal {
-            Cancel {
-                socket: OwnedSocket,
-                waker: Option<Waker>,
-            },
-            DropSocket(OwnedSocket),
-            None,
+        // SAFETY: the socket is open; this option takes no value.
+        let rc = unsafe { setsockopt(socket, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, null(), 0) };
+        if rc == SOCKET_ERROR {
+            return Err(last_wsa_error());
         }
-
-        let op = match &mut self.inner {
-            ConnectExOpInner::Sync(slot) => {
-                drop(slot.take());
-                return;
-            }
-            ConnectExOpInner::Async(op) => op,
-        };
-
-        let disposal = {
-            let mut state = op.state.lock().unwrap_or_else(|e| e.into_inner());
-            match mem::replace(&mut *state, ConnectState::Finished) {
-                ConnectState::InFlight { socket, waker } => Disposal::Cancel { socket, waker },
-                ConnectState::ReadyAsync(socket) => Disposal::DropSocket(socket),
-                ConnectState::Shutdown
-                | ConnectState::Finished
-                | ConnectState::Submitting
-                | ConnectState::CompletedBeforeSubmitReturned => Disposal::None,
-            }
-        };
-        // Cancel/close socket and drop any stored waker strictly outside `op.state`.
-        // `op` (`&mut Arc<ConnectOp>`) stays alive across `cancel_and_close` even if
-        // `complete_packet` concurrently removed the entry from `ConnectExTable::Open`.
-        match disposal {
-            Disposal::Cancel { socket, waker } => {
-                cancel_and_close(socket, op.overlapped.get());
-                drop(waker);
-            }
-            Disposal::DropSocket(socket) => drop(socket),
-            Disposal::None => {}
-        }
-    }
-}
-
-/// Concord: associate `socket` with `cp` and issue an overlapped `ConnectEx` to `addr`.
-///
-/// Compatibility probes run before any irreversible handle mutation (`CreateIoCompletionPort`,
-/// `SetFileCompletionNotificationModes`, `ensure_bound`, `SIO_TCP_INITIAL_RTO`), and both fallback
-/// and native paths pass through `ConnectExTable`'s single `Open`/`Closed` admission gate.
-pub(super) fn start(
-    cp: &CompletionPort,
-    table: &ConnectExTable,
-    socket: OwnedSocket,
-    addr: SocketAddr,
-) -> io::Result<ConnectExStart> {
-    // Concord: single fallback exit enforcing unified `Open`/`Closed` admission before returning
-    // the untouched socket to compatibility `connect()`.
-    let fallback = |socket: OwnedSocket| -> io::Result<ConnectExStart> {
-        table.admit_fallback()?;
-        Ok(ConnectExStart::Fallback(socket))
-    };
-
-    let sock = socket.as_raw_socket() as SOCKET;
-    let Some(connect_ex) = load_connect_ex(sock) else {
-        return fallback(socket);
-    };
-
-    let Some(is_ifs) = query_is_ifs_handle(sock) else {
-        return fallback(socket);
-    };
-
-    // Associate the socket with mio's IOCP under reserved `CONNECT_EX_KEY` BEFORE
-    // `SetFileCompletionNotificationModes`, `ensure_bound`, or `configure_loopback_rto` so
-    // already-associated or non-overlapped imported sockets fall back untouched.
-    // SAFETY: `sock` is an open handle owned by `socket`, and `cp` is this selector's live IOCP.
-    let iocp = unsafe {
-        CreateIoCompletionPort(
-            sock as HANDLE,
-            cp.as_raw_handle() as HANDLE,
-            CONNECT_EX_KEY,
-            0,
-        )
-    };
-    if iocp.is_null() {
-        let err = io::Error::last_os_error();
-        // `load_connect_ex` already proved `sock` is a live Winsock handle and `cp` is our live
-        // IOCP, so `ERROR_INVALID_PARAMETER` means `sock` is already associated with an IOCP or
-        // was opened without `WSA_FLAG_OVERLAPPED` — both require compatibility fallback.
-        if err.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
-            return fallback(socket);
-        }
-        return Err(err);
+        leave_port(socket as HANDLE)?;
+        Ok(self.socket.take().expect("`finish` takes the socket once"))
     }
 
-    // P4: the port association is already permanent. If the mode cannot be set,
-    // continue with ConnectEx and expect a packet even on synchronous success.
-    let skip_on_success = is_ifs
-        // SAFETY: `sock` is an open IFS socket associated with our IOCP. Setting the
-        // notification mode is idempotent and permanent for the lifetime of the handle.
-        && unsafe {
-            SetFileCompletionNotificationModes(
-                sock as HANDLE,
-                FILE_SKIP_COMPLETION_PORT_ON_SUCCESS as u8,
-            ) != 0
+    /// Only until `finish` hands the socket out.
+    fn raw(&self) -> SOCKET {
+        let socket = self.socket.as_ref().expect("the socket is still ours");
+        socket.as_raw_socket() as SOCKET
+    }
+
+    fn submit(&mut self, registry: &Registry, addr: SocketAddr) -> io::Result<Stage> {
+        let socket = self.raw();
+        let Some(connect_ex) = load_connect_ex(socket) else {
+            return Ok(Stage::Fallback);
         };
+        let port = registry.selector().inner.cp.as_raw_handle();
+        // The key is the `Op`'s address, which the selector checks against each packet's
+        // `OVERLAPPED` before it reads that as ours. Associate before touching the socket, so
+        // one that refuses falls back unchanged.
+        let key = Arc::as_ptr(&self.op) as usize;
+        // SAFETY: both handles are open.
+        if unsafe { CreateIoCompletionPort(socket as HANDLE, port as HANDLE, key, 0) }.is_null() {
+            let err = io::Error::last_os_error();
+            // Already on a completion port, or opened without `WSA_FLAG_OVERLAPPED`.
+            if err.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                return Ok(Stage::Fallback);
+            }
+            return Err(err);
+        }
+        ensure_bound(socket, addr)?;
+        configure_loopback_rto(socket, addr);
 
-    ensure_bound(sock, addr)?;
-    configure_loopback_rto(sock, addr);
-
-    let (raw_addr, raw_len) = socket_addr(&addr);
-    submit_with(table, socket, |submit_sock, overlapped_ptr| {
-        let mut bytes_sent = 0u32;
-        // SAFETY: `submit_sock` is owned on the caller's stack for the entire duration of this
-        // call, `raw_addr` is valid for `raw_len` bytes, and `overlapped_ptr` points to
-        // `ConnectOp.overlapped` kept alive by the pre-inserted `ConnectExTable::Open` reservation
-        // (or sealed by `Poll::drop` if shutdown races with this call).
+        let (raw_addr, raw_len) = socket_addr(&addr);
+        let mut sent = 0;
+        // The completion packet owns this reference until `connect_done` takes it back.
+        let packet = Arc::into_raw(Arc::clone(&self.op));
+        // SAFETY: the socket and address are valid, and the reference above keeps the
+        // `OVERLAPPED` alive for as long as the kernel may write it.
         let ok = unsafe {
             connect_ex(
-                submit_sock,
+                socket,
                 raw_addr.as_ptr(),
                 raw_len,
                 null(),
                 0,
-                &mut bytes_sent,
-                overlapped_ptr,
+                &mut sent,
+                self.op.overlapped.as_ptr() as *mut OVERLAPPED,
             )
         };
-        if ok != 0 {
-            return if skip_on_success {
-                SubmitResult::SyncComplete
-            } else {
-                SubmitResult::Pending
-            };
-        }
-
-        // SAFETY: reads thread-local Winsock error immediately following a failed ConnectEx.
-        let err = unsafe { WSAGetLastError() };
-        if err == WSA_IO_PENDING {
-            SubmitResult::Pending
+        // SAFETY: reads the thread's Winsock error.
+        let err = if ok != 0 {
+            0
         } else {
-            SubmitResult::ImmediateErr(io::Error::from_raw_os_error(err))
+            unsafe { WSAGetLastError() }
+        };
+        let stage = after_submit(ok != 0, err);
+        if stage.is_err() {
+            // SAFETY: a failed submission queues no packet, so the reference is still ours.
+            drop(unsafe { Arc::from_raw(packet) });
         }
-    })
-    .map(ConnectExStart::Started)
+        stage
+    }
 }
 
-/// Concord: lock-free-across-syscall submission protocol.
-///
-/// 1. Under a short `table.inner` lock, reserve `(overlapped_ptr, Arc<ConnectOp>)` in
-///    `TableState::Open` (or reject immediately on `Closed`).
-/// 2. Release `table.inner` and invoke `submit` while exclusively owning `socket` on the stack.
-/// 3. For no-packet outcomes (`SyncComplete` / `ImmediateErr`), `table.cancel_reservation` is the
-///    sole arbiter against a racing `Poll::drop`. For `Pending`, transition `op.state` from
-///    `Submitting` -> `InFlight`, `CompletedBeforeSubmitReturned` -> `ReadyAsync`, or on
-///    `Shutdown` cancel and close `socket` outside locks.
-fn submit_with<F>(table: &ConnectExTable, socket: OwnedSocket, submit: F) -> io::Result<ConnectExOp>
-where
-    F: FnOnce(SOCKET, *mut OVERLAPPED) -> SubmitResult,
-{
-    let op = Arc::new(ConnectOp::new_submitting());
-    let overlapped_ptr = op.overlapped.get();
-    let key = overlapped_ptr as usize;
-    table.reserve(&op)?;
+/// A `ConnectEx` that returned true is done; its packet, unless the socket skips it on success,
+/// still arrives and returns its reference.
+fn after_submit(ok: bool, err: i32) -> io::Result<Stage> {
+    match (ok, err) {
+        (true, _) => Ok(Stage::Connected),
+        (false, WSA_IO_PENDING) => Ok(Stage::Pending),
+        (false, err) => Err(io::Error::from_raw_os_error(err)),
+    }
+}
 
-    let submit_sock = socket.as_raw_socket() as SOCKET;
-    match submit(submit_sock, overlapped_ptr) {
-        SubmitResult::SyncComplete => {
-            if table.cancel_reservation(key) {
-                Ok(ConnectExOp::from_sync(socket))
-            } else {
-                // `Poll::drop` won `table.inner` and sealed `op`; never return `Sync(socket)`.
-                drop(socket);
-                Err(shutdown_error())
-            }
-        }
-        SubmitResult::ImmediateErr(err) => {
-            let _ = table.cancel_reservation(key);
-            drop(socket);
-            Err(err)
-        }
-        SubmitResult::Pending => {
-            let mut cancel_now = None;
-            {
-                let mut state = op.state.lock().unwrap_or_else(|e| e.into_inner());
-                match mem::replace(&mut *state, ConnectState::Finished) {
-                    ConnectState::Submitting => {
-                        *state = ConnectState::InFlight {
-                            socket,
-                            waker: None,
-                        };
-                    }
-                    ConnectState::CompletedBeforeSubmitReturned => {
-                        // Fast completion packet already arrived and removed `op` from `Open`
-                        // before `ConnectEx` returned; caller owns the ready result even if
-                        // `Poll` has since exited.
-                        *state = ConnectState::ReadyAsync(socket);
-                    }
-                    ConnectState::Shutdown => {
-                        *state = ConnectState::Shutdown;
-                        cancel_now = Some(socket);
-                    }
-                    other => {
-                        *state = other;
-                        unreachable!("unexpected ConnectState during Pending commit");
-                    }
-                }
-            }
-            if let Some(socket) = cancel_now {
-                cancel_and_close(socket, overlapped_ptr);
-                return Err(shutdown_error());
-            }
-            Ok(ConnectExOp::from_async(op))
+impl Drop for ConnectEx {
+    fn drop(&mut self) {
+        if let (Some(socket), Stage::Pending) = (&self.socket, &self.stage) {
+            // SAFETY: the socket is still ours, so open, and the `Op` is alive through `self`.
+            unsafe {
+                CancelIoEx(
+                    socket.as_raw_socket() as HANDLE,
+                    self.op.overlapped.as_ptr(),
+                )
+            };
         }
     }
+}
+
+impl event::Source for ConnectEx {
+    fn register(
+        &mut self,
+        registry: &Registry,
+        token: Token,
+        interests: Interest,
+    ) -> io::Result<()> {
+        let Stage::New(addr) = self.stage else {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        };
+        require_writable(interests)?;
+        *self.op.token.lock().unwrap() = Some(token);
+        self.stage = Stage::Failed;
+        self.stage = self.submit(registry, addr)?;
+        Ok(())
+    }
+
+    fn reregister(
+        &mut self,
+        _registry: &Registry,
+        token: Token,
+        interests: Interest,
+    ) -> io::Result<()> {
+        require_writable(interests)?;
+        *self.op.token.lock().unwrap() = Some(token);
+        Ok(())
+    }
+
+    fn deregister(&mut self, _registry: &Registry) -> io::Result<()> {
+        *self.op.token.lock().unwrap() = None;
+        Ok(())
+    }
+}
+
+fn last_wsa_error() -> io::Error {
+    // SAFETY: reads the thread's Winsock error.
+    io::Error::from_raw_os_error(unsafe { WSAGetLastError() })
+}
+
+fn load_connect_ex(socket: SOCKET) -> LPFN_CONNECTEX {
+    let mut guid = WSAID_CONNECTEX;
+    let mut connect_ex: LPFN_CONNECTEX = None;
+    let mut returned = 0;
+    // SAFETY: the socket is open, and each buffer is passed with its own size.
+    let rc = unsafe {
+        WSAIoctl(
+            socket,
+            SIO_GET_EXTENSION_FUNCTION_POINTER,
+            (&mut guid as *mut windows_sys::core::GUID).cast(),
+            mem::size_of_val(&guid) as u32,
+            (&mut connect_ex as *mut LPFN_CONNECTEX).cast(),
+            mem::size_of::<LPFN_CONNECTEX>() as u32,
+            &mut returned,
+            null_mut(),
+            None,
+        )
+    };
+    if rc == SOCKET_ERROR {
+        return None;
+    }
+    connect_ex
+}
+
+/// `ConnectEx` needs a bound socket. `WSAEINVAL` from `bind` means the caller already bound it.
+fn ensure_bound(socket: SOCKET, addr: SocketAddr) -> io::Result<()> {
+    let unspecified: SocketAddr = match addr {
+        SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
+        SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
+    };
+    let (raw_addr, raw_len) = socket_addr(&unspecified);
+    // SAFETY: the socket is open and `raw_addr` is `raw_len` bytes long.
+    if unsafe { bind(socket, raw_addr.as_ptr(), raw_len) } == SOCKET_ERROR {
+        let err = last_wsa_error();
+        if err.raw_os_error() != Some(WSAEINVAL) {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+#[repr(C)]
+struct OsVersionInfoW {
+    size: u32,
+    major: u32,
+    minor: u32,
+    build: u32,
+    platform: u32,
+    service_pack: [u16; 128],
+}
+
+windows_link::link!("ntdll.dll" "system" fn RtlGetVersion(info: *mut OsVersionInfoW) -> NTSTATUS);
+
+/// Go 1.27.3 `internal/syscall/windows/version_windows.go:109-115`.
+fn supports_no_syn_retransmissions_for_version(major: u32, build: u32) -> bool {
+    major > 10 || (major == 10 && build >= 16299)
+}
+
+fn supports_no_syn_retransmissions() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        // SAFETY: `OsVersionInfoW` is plain data.
+        let mut info: OsVersionInfoW = unsafe { mem::zeroed() };
+        info.size = mem::size_of::<OsVersionInfoW>() as u32;
+        // SAFETY: `info` is `RTL_OSVERSIONINFOW` with its size set.
+        let status = unsafe { RtlGetVersion(&mut info) };
+        status == STATUS_SUCCESS
+            && supports_no_syn_retransmissions_for_version(info.major, info.build)
+    })
+}
+
+/// A refused loopback connect otherwise takes about two seconds of SYN retries
+/// (Go 1.27.3 `net/fd_windows.go:141-165`). Only an optimization, so a failure is ignored.
+fn configure_loopback_rto(socket: SOCKET, addr: SocketAddr) {
+    if !addr.ip().is_loopback() {
+        return;
+    }
+    let mut params = TCP_INITIAL_RTO_PARAMETERS {
+        // `TCP_INITIAL_RTO_UNSPECIFIED_RTT`.
+        Rtt: u16::MAX,
+        MaxSynRetransmissions: if supports_no_syn_retransmissions() {
+            TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS as u8
+        } else {
+            1
+        },
+    };
+    let mut returned = 0;
+    // SAFETY: the socket is open and `params` is passed with its own size.
+    let _ = unsafe {
+        WSAIoctl(
+            socket,
+            SIO_TCP_INITIAL_RTO,
+            (&mut params as *mut TCP_INITIAL_RTO_PARAMETERS).cast(),
+            mem::size_of_val(&params) as u32,
+            null_mut(),
+            0,
+            &mut returned,
+            null_mut(),
+            None,
+        )
+    };
 }
 
 #[cfg(test)]
 mod concord_tests {
+    use super::super::iocp::CompletionStatus;
+    use super::super::net::new_socket;
     use super::*;
-    use std::net::TcpListener;
-    use std::panic::{catch_unwind, AssertUnwindSafe};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::task::{RawWaker, RawWakerVTable, Wake};
-    use std::time::Duration;
+    use crate::{Events, Poll};
+    use std::net::{TcpListener, TcpStream};
+    use std::os::windows::io::FromRawSocket;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, SOCK_STREAM, WSAEADDRNOTAVAIL, WSAECONNREFUSED,
+    };
 
-    struct CountWaker(AtomicUsize);
-    impl Wake for CountWaker {
-        fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
+    fn socket() -> OwnedSocket {
+        let socket = new_socket(AF_INET.into(), SOCK_STREAM).unwrap();
+        // SAFETY: `new_socket` returns a socket nothing else owns.
+        unsafe { OwnedSocket::from_raw_socket(socket as _) }
     }
 
-    struct PanicOnWake {
-        woken: AtomicUsize,
-    }
-    impl Wake for PanicOnWake {
-        fn wake(self: Arc<Self>) {
-            self.woken.fetch_add(1, Ordering::SeqCst);
-            panic!("intentional waker panic during Poll::drop");
-        }
-    }
-
-    fn dummy_socket() -> OwnedSocket {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        OwnedSocket::from(listener)
-    }
-
-    type PollSlot = Mutex<Option<crate::Poll>>;
-
-    // The data pointer of every waker on this table is one strong `Arc<PollSlot>`.
-    static DROPS_POLL_ON_CLONE: RawWakerVTable =
-        RawWakerVTable::new(clone_dropping_poll, release_slot, |_| {}, release_slot);
-
-    unsafe fn clone_dropping_poll(data: *const ()) -> RawWaker {
-        let slot = data.cast::<PollSlot>();
-        let poll = (*slot).lock().unwrap().take();
-        drop(poll);
-        Arc::increment_strong_count(slot);
-        RawWaker::new(data, &DROPS_POLL_ON_CLONE)
-    }
-
-    unsafe fn release_slot(data: *const ()) {
-        drop(Arc::from_raw(data.cast::<PollSlot>()));
-    }
-
-    #[test]
-    fn waker_clone_may_drop_the_poll() {
-        let (done, result) = std::sync::mpsc::channel();
-        // A separate thread turns a self-deadlock into a timeout.
-        std::thread::spawn(move || {
-            let poll = crate::Poll::new().unwrap();
-            let selector = Arc::clone(&poll.registry().selector().inner);
-            let mut op = submit_with(&selector.connect_ops, dummy_socket(), |_, _| {
-                SubmitResult::Pending
-            })
-            .unwrap();
-            let slot: Arc<PollSlot> = Arc::new(Mutex::new(Some(poll)));
-            let raw = RawWaker::new(Arc::into_raw(slot).cast(), &DROPS_POLL_ON_CLONE);
-            // SAFETY: `raw` owns one strong `Arc<PollSlot>`, as the vtable requires, and
-            // `PollSlot` is `Send + Sync`.
-            let waker = unsafe { Waker::from_raw(raw) };
-            let kind = match op.poll_complete(&mut Context::from_waker(&waker)) {
-                Poll::Ready(Err(err)) => Some(err.kind()),
-                _ => None,
-            };
-            done.send(kind).unwrap();
-        });
-        assert_eq!(
-            result.recv_timeout(Duration::from_secs(5)),
-            Ok(Some(io::ErrorKind::BrokenPipe))
-        );
-    }
-
-    #[test]
-    fn poll_drop_seals_in_flight_table_even_when_waker_panics() {
-        let table = ConnectExTable::new();
-        let mut op = submit_with(&table, dummy_socket(), |_, _| SubmitResult::Pending).unwrap();
-
-        let weak_op = match &op.inner {
-            ConnectExOpInner::Async(arc) => Arc::downgrade(arc),
-            ConnectExOpInner::Sync(_) => panic!("expected Async op"),
-        };
-
-        let panic_waker = Arc::new(PanicOnWake {
-            woken: AtomicUsize::new(0),
-        });
-        let waker = Waker::from(Arc::clone(&panic_waker));
-        let mut cx = Context::from_waker(&waker);
-        assert!(matches!(op.poll_complete(&mut cx), Poll::Pending));
-        // Strong count: 1 in `ConnectExOp` + 1 in `ConnectExTable::Open`.
-        assert_eq!(weak_op.strong_count(), 2);
-
-        let panicked = catch_unwind(AssertUnwindSafe(|| {
-            table.close_and_forget();
-        }));
-        assert!(panicked.is_err(), "waker panic must unwind normally");
-        assert_eq!(panic_waker.woken.load(Ordering::SeqCst), 1);
-        assert!(matches!(*table.inner.lock().unwrap(), TableState::Closed));
-
-        // Drop the caller's handle; the `ManuallyDrop`-sealed map MUST still keep `ConnectOp`
-        // (and its `OVERLAPPED`) alive so any late kernel write cannot UAF.
-        drop(op);
-        assert_eq!(
-            weak_op.strong_count(),
-            1,
-            "sealed table must preserve kernel's Arc<ConnectOp> across waker panic unwind"
-        );
-    }
-
-    #[test]
-    fn empty_table_close_does_not_leak_and_rejects_both_native_and_fallback() {
-        let table = ConnectExTable::new();
-        table.close_and_forget();
-        assert!(matches!(*table.inner.lock().unwrap(), TableState::Closed));
-
-        // Unified admission: both `admit_fallback` and `reserve` reject after `Closed`.
-        let err = table.admit_fallback().unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
-
-        let err = submit_with(&table, dummy_socket(), |_, _| {
-            unreachable!("submit closure must not run after table is Closed")
-        })
-        .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
-    }
-
-    #[test]
-    fn fast_packet_before_submit_returns_survives_poll_drop_and_delivers_result() {
-        let table = ConnectExTable::new();
-        let op = submit_with(&table, dummy_socket(), |_, ov| {
-            // 1. Fast completion packet arrives while `ConnectEx` is still executing.
-            assert!(matches!(
-                table.complete_packet(ov),
-                ConnectExCompletion::Matched(None)
-            ));
-            // 2. `Poll::drop` closes the table before `ConnectEx` returns.
-            table.close_and_forget();
-            // 3. `ConnectEx` finally returns `Pending`.
-            SubmitResult::Pending
-        })
-        .unwrap();
-
-        // Caller owns `ReadyAsync(socket)` (NOT `Shutdown`!), and `op` was already removed from
-        // `Open` so `Poll::drop` did not leak it.
-        let weak_op = match &op.inner {
-            ConnectExOpInner::Async(arc) => Arc::downgrade(arc),
-            ConnectExOpInner::Sync(_) => panic!("expected Async op"),
-        };
-        assert_eq!(weak_op.strong_count(), 1);
-        let state_is_ready_async = match &op.inner {
-            ConnectExOpInner::Async(arc) => {
-                matches!(*arc.state.lock().unwrap(), ConnectState::ReadyAsync(_))
-            }
-            ConnectExOpInner::Sync(_) => false,
-        };
-        assert!(state_is_ready_async);
-
-        // Drop cleans up without leaking.
-        drop(op);
-        assert_eq!(weak_op.strong_count(), 0);
-    }
-
-    #[test]
-    fn close_racing_sync_complete_and_immediate_err_decided_by_cancel_reservation() {
-        // 1. `Poll::drop` closes the table before `SyncComplete` calls `cancel_reservation`:
-        //    `cancel_reservation` returns `false`, so `SyncComplete` must NOT hand back `Sync`.
-        let table = ConnectExTable::new();
-        let err = submit_with(&table, dummy_socket(), |_, _| {
-            table.close_and_forget();
-            SubmitResult::SyncComplete
-        })
-        .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
-
-        // 2. `SyncComplete` wins `cancel_reservation` while table is `Open`: returns lock-free
-        //    `Sync(Some(socket))` and leaves table empty.
-        let table_open = ConnectExTable::new();
-        let op = submit_with(&table_open, dummy_socket(), |_, _| {
-            SubmitResult::SyncComplete
-        })
-        .unwrap();
-        assert!(matches!(op.inner, ConnectExOpInner::Sync(Some(_))));
-        drop(op);
-
-        // 3. `ImmediateErr` racing `Poll::drop`: returns original OS error cleanly.
-        let table_err = ConnectExTable::new();
-        let err = submit_with(&table_err, dummy_socket(), |_, _| {
-            table_err.close_and_forget();
-            SubmitResult::ImmediateErr(io::Error::from_raw_os_error(10061))
-        })
-        .unwrap_err();
-        assert_eq!(err.raw_os_error(), Some(10061));
-    }
-
-    #[test]
-    fn close_racing_pending_both_orderings_converge() {
-        // Ordering A: `close_and_forget` finishes setting `Shutdown` before `submit` returns
-        // `Pending` -> `submit_with` cancels/closes `socket` and returns `shutdown_error`.
-        let table = ConnectExTable::new();
-        let err = submit_with(&table, dummy_socket(), |_, _| {
-            table.close_and_forget();
-            SubmitResult::Pending
-        })
-        .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
-
-        // Ordering B: `Pending` publishes `InFlight` before `close_and_forget` visits `op.state`
-        // -> `close_and_forget` takes `(socket, waker)`, sets `Shutdown`, and wakes caller.
-        let table2 = ConnectExTable::new();
-        let mut op = submit_with(&table2, dummy_socket(), |_, _| SubmitResult::Pending).unwrap();
-        let counter = Arc::new(CountWaker(AtomicUsize::new(0)));
-        let waker = Waker::from(Arc::clone(&counter));
-        let mut cx = Context::from_waker(&waker);
-        assert!(matches!(op.poll_complete(&mut cx), Poll::Pending));
-        table2.close_and_forget();
-        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
-        let err = match op.poll_complete(&mut cx) {
-            Poll::Ready(Err(err)) => err,
-            other => panic!("expected shutdown error, got {other:?}"),
-        };
-        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
-        // Second poll after `Shutdown` returns `InvalidInput` (state moved to `Finished`).
-        let err2 = match op.poll_complete(&mut cx) {
-            Poll::Ready(Err(err)) => err,
-            other => panic!("expected InvalidInput on repoll, got {other:?}"),
-        };
-        assert_eq!(err2.kind(), io::ErrorKind::InvalidInput);
-    }
-
-    #[test]
-    fn foreign_overlapped_on_connect_ex_key_is_ignored_without_deref() {
-        let table = ConnectExTable::new();
-        let mut poll = crate::Poll::new().unwrap();
-        let mut events = crate::Events::with_capacity(8);
-        let bogus_overlapped = 0x1000usize as *mut OVERLAPPED;
-        assert!(matches!(
-            table.complete_packet(bogus_overlapped),
-            ConnectExCompletion::Foreign
-        ));
-
-        // Post a foreign packet directly onto `poll`'s IOCP under `CONNECT_EX_KEY` and verify
-        // `poll.poll()` ignores it cleanly without dereferencing `0x1000` or waking spuriously.
+    fn registered(poll: &Poll, listener: &TcpListener, token: Token) -> ConnectEx {
+        let mut connect = ConnectEx::new(socket(), listener.local_addr().unwrap());
         poll.registry()
-            .selector()
-            .clone_port()
-            .post(super::super::iocp::CompletionStatus::new(
-                0,
-                CONNECT_EX_KEY,
-                bogus_overlapped.cast::<super::super::Overlapped>(),
-            ))
+            .register(&mut connect, token, Interest::WRITABLE)
             .unwrap();
-        poll.poll(&mut events, Some(Duration::from_millis(20)))
-            .unwrap();
-        assert!(events.is_empty());
+        assert!(!connect.is_fallback());
+        connect
+    }
 
-        // A user event with the same key has no OVERLAPPED and must still be delivered.
-        let user_token = crate::Token(0);
-        let waker = crate::Waker::new(poll.registry(), user_token).unwrap();
-        waker.wake().unwrap();
-        poll.poll(&mut events, Some(Duration::from_millis(20)))
-            .unwrap();
+    fn wait_for(poll: &mut Poll, token: Token) {
+        let mut events = Events::with_capacity(4);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !events.iter().any(|event| event.token() == token) {
+            assert!(Instant::now() < deadline, "no completion event");
+            poll.poll(&mut events, Some(Duration::from_millis(50)))
+                .unwrap();
+        }
+    }
+
+    fn assert_free_of_ports(stream: &TcpStream) {
+        let other = Poll::new().unwrap();
+        let port = other.registry().selector().inner.cp.as_raw_handle();
+        // SAFETY: both handles are open.
+        let associated = unsafe {
+            CreateIoCompletionPort(stream.as_raw_socket() as HANDLE, port as HANDLE, 2, 0)
+        };
+        assert!(!associated.is_null(), "{}", io::Error::last_os_error());
+    }
+
+    #[test]
+    fn finish_succeeds_after_the_event_and_leaves_the_port() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut poll = Poll::new().unwrap();
+        let connect = registered(&poll, &listener, Token(7));
+        wait_for(&mut poll, Token(7));
+        let stream = TcpStream::from(connect.finish().unwrap());
+        assert_eq!(stream.peer_addr().unwrap(), listener.local_addr().unwrap());
+        assert_free_of_ports(&stream);
+    }
+
+    #[test]
+    fn a_connect_that_succeeded_at_submission_is_taken_without_waiting() {
+        assert!(matches!(after_submit(true, 0), Ok(Stage::Connected)));
+        assert!(matches!(
+            after_submit(false, WSA_IO_PENDING),
+            Ok(Stage::Pending)
+        ));
         assert_eq!(
-            events
-                .iter()
-                .map(crate::event::Event::token)
-                .collect::<Vec<_>>(),
-            [user_token]
+            after_submit(false, WSAECONNREFUSED)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(WSAECONNREFUSED)
         );
+
+        // Loopback never returns true here, so finish the one that did by hand: the event has
+        // come, and the stage is the one `after_submit` names.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut poll = Poll::new().unwrap();
+        let mut connect = registered(&poll, &listener, Token(7));
+        wait_for(&mut poll, Token(7));
+        connect.stage = Stage::Connected;
+        let stream = TcpStream::from(connect.finish().unwrap());
+        assert_eq!(stream.peer_addr().unwrap(), listener.local_addr().unwrap());
+        assert_free_of_ports(&stream);
+    }
+
+    #[test]
+    fn a_deregistered_token_gets_no_event_and_the_packet_returns_its_reference() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut poll = Poll::new().unwrap();
+        let mut connect = registered(&poll, &listener, Token(7));
+        let op = Arc::downgrade(&connect.op);
+        // Nothing has polled, so the packet is still owed whether or not the connect has ended.
+        poll.registry().deregister(&mut connect).unwrap();
+        drop(connect);
+        assert!(op.upgrade().is_some(), "the packet holds the operation");
+
+        let mut events = Events::with_capacity(4);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while op.upgrade().is_some() {
+            assert!(Instant::now() < deadline, "the operation leaked");
+            poll.poll(&mut events, Some(Duration::from_millis(50)))
+                .unwrap();
+            assert!(events.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_queued_packet_returns_its_reference_when_the_selector_drops() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let poll = Poll::new().unwrap();
+        let connect = registered(&poll, &listener, Token(7));
+        let op = Arc::downgrade(&connect.op);
+        drop(connect);
+        // The drain takes only what is already queued; closing the socket queues it at once.
+        std::thread::sleep(Duration::from_millis(100));
+        drop(poll);
+        assert!(op.upgrade().is_none());
+    }
+
+    #[test]
+    fn a_connect_refused_at_submission_keeps_no_reference_and_hands_out_no_socket() {
+        let poll = Poll::new().unwrap();
+        // Nothing can be dialled at port 0, so `ConnectEx` itself fails and queues no packet.
+        let mut connect = ConnectEx::new(socket(), (Ipv4Addr::LOCALHOST, 0).into());
+        let op = Arc::downgrade(&connect.op);
+        let err = poll
+            .registry()
+            .register(&mut connect, Token(7), Interest::WRITABLE)
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(WSAEADDRNOTAVAIL), "{err}");
+        // The socket is on our port by now: asking again must not read that as "nothing was
+        // touched", and it is never handed out.
+        poll.registry()
+            .register(&mut connect, Token(7), Interest::WRITABLE)
+            .unwrap_err();
+        assert!(connect.finish().is_err());
+        assert!(op.upgrade().is_none());
+    }
+
+    #[test]
+    fn a_dropped_connect_closes_its_socket_before_its_packet_is_taken() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut poll = Poll::new().unwrap();
+        let connect = registered(&poll, &listener, Token(7));
+        let (mut server, _) = listener.accept().unwrap();
+        let op = Arc::downgrade(&connect.op);
+        drop(connect);
+        assert!(op.upgrade().is_some(), "the packet holds the operation");
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        match io::Read::read(&mut server, &mut [0u8; 1]) {
+            Ok(0) => {}
+            Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {}
+            other => panic!("the dropped connect left its socket open: {other:?}"),
+        }
+
+        let mut events = Events::with_capacity(4);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while op.upgrade().is_some() {
+            assert!(Instant::now() < deadline, "the operation leaked");
+            poll.poll(&mut events, Some(Duration::from_millis(50)))
+                .unwrap();
+        }
+    }
+
+    #[cfg(feature = "os-ext")]
+    #[test]
+    fn a_connect_exs_key_is_not_taken_for_a_pipes() {
+        static CALLED: AtomicBool = AtomicBool::new(false);
+        fn called(_: &OVERLAPPED_ENTRY, _: Option<&mut Vec<Event>>) {
+            CALLED.store(true, Ordering::SeqCst);
+        }
+
+        // Three slots, laid out as a pipe lays out its own; only the key says whose they are.
+        let slots: Box<[Overlapped; 3]> =
+            Box::new(std::array::from_fn(|_| Overlapped::new(called)));
+        let key = slots.as_ptr() as usize;
+        let status =
+            CompletionStatus::new(0, key, &slots[2] as *const Overlapped as *mut Overlapped);
+        let mut poll = Poll::new().unwrap();
+        poll.registry().selector().inner.cp.post(status).unwrap();
+        poll.poll(
+            &mut Events::with_capacity(4),
+            Some(Duration::from_millis(100)),
+        )
+        .unwrap();
+        assert!(!CALLED.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_packet_that_is_not_this_operations_is_dropped_unread() {
+        static CALLED: AtomicBool = AtomicBool::new(false);
+        fn called(_: &OVERLAPPED_ENTRY, _: Option<&mut Vec<Event>>) {
+            CALLED.store(true, Ordering::SeqCst);
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut poll = Poll::new().unwrap();
+        let connect = registered(&poll, &listener, Token(7));
+        // Other I/O on the socket completes under the same key, with another `OVERLAPPED`.
+        let other = Box::new(Overlapped::new(called));
+        let key = Arc::as_ptr(&connect.op) as usize;
+        let status = CompletionStatus::new(0, key, &*other as *const Overlapped as *mut Overlapped);
+        poll.registry().selector().inner.cp.post(status).unwrap();
+        wait_for(&mut poll, Token(7));
+        poll.poll(
+            &mut Events::with_capacity(4),
+            Some(Duration::from_millis(100)),
+        )
+        .unwrap();
+        assert!(!CALLED.load(Ordering::SeqCst));
+        connect.finish().unwrap();
+    }
+
+    #[test]
+    fn a_source_that_is_not_writable_is_refused() {
+        let poll = Poll::new().unwrap();
+        let mut connect = ConnectEx::new(socket(), (Ipv4Addr::LOCALHOST, 9).into());
+        let err = poll
+            .registry()
+            .register(&mut connect, Token(7), Interest::READABLE)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]
     fn loopback_rto_version_threshold_matches_win10_16299() {
-        assert!(!supports_no_syn_retransmissions_for_version(6, 9600));
-        assert!(!supports_no_syn_retransmissions_for_version(10, 15063));
         assert!(!supports_no_syn_retransmissions_for_version(10, 16298));
         assert!(supports_no_syn_retransmissions_for_version(10, 16299));
-        assert!(supports_no_syn_retransmissions_for_version(10, 22621));
-    }
-
-    #[cfg(all(feature = "os-poll", feature = "os-ext"))]
-    #[test]
-    fn named_pipe_reregister_preserves_queued_tokens() {
-        use crate::event::Source;
-        use crate::windows::NamedPipe;
-        use crate::{Events, Interest, Poll, Token};
-        use std::fs::OpenOptions;
-        use std::io::{Read, Write};
-
-        let pipe_name = format!(
-            r"\\.\pipe\concord-mio-connectex-collision-{}",
-            std::process::id()
-        );
-        let mut server = NamedPipe::new(&pipe_name).unwrap();
-        let mut poll = Poll::new().unwrap();
-        let mut events = Events::with_capacity(16);
-
-        // Token(2) posts under key 5, the old ConnectEx key. The second token uses every bit
-        // available in the pointer-width odd-key encoding.
-        let token_before = Token(2);
-        let token_after = Token(usize::MAX >> 1);
-
-        server
-            .register(
-                poll.registry(),
-                token_before,
-                Interest::READABLE | Interest::WRITABLE,
-            )
-            .unwrap();
-
-        let mut client = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&pipe_name)
-            .unwrap();
-
-        // Queue both writable events before polling. Each must carry its token at post time.
-        server
-            .reregister(
-                poll.registry(),
-                token_before,
-                Interest::READABLE | Interest::WRITABLE,
-            )
-            .unwrap();
-        server
-            .reregister(
-                poll.registry(),
-                token_after,
-                Interest::READABLE | Interest::WRITABLE,
-            )
-            .unwrap();
-
-        let mut seen_before = false;
-        let mut seen_after = false;
-        for _ in 0..8 {
-            poll.poll(&mut events, Some(Duration::from_millis(50)))
-                .unwrap();
-            for ev in events.iter().filter(|event| event.is_writable()) {
-                seen_before |= ev.token() == token_before;
-                seen_after |= ev.token() == token_after;
-            }
-            if seen_before && seen_after {
-                break;
-            }
-        }
-        assert!(seen_before, "pipe token 2 must survive reregistration");
-        assert!(
-            seen_after,
-            "pipe must deliver the new token after reregistration"
-        );
-
-        // Verify live data transfer and post-drop Weak<SelectorInner> guard (read on broken pipe
-        // after Poll + SelectorInner are dropped must not post or panic).
-        client.write_all(b"ok").unwrap();
-        let mut buf = [0u8; 4];
-        let mut got = 0;
-        for _ in 0..8 {
-            match server.read(&mut buf[got..]) {
-                Ok(n) => {
-                    got += n;
-                    if got == 2 {
-                        break;
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    poll.poll(&mut events, Some(Duration::from_millis(50)))
-                        .unwrap();
-                }
-                Err(e) => panic!("unexpected pipe read error: {e:?}"),
-            }
-        }
-        assert_eq!(&buf[..got], b"ok");
-        drop(client);
-        drop(poll);
-        // SelectorInner has dropped; reading the broken pipe must safely skip self-posting.
-        let _ = server.read(&mut buf);
+        assert!(!supports_no_syn_retransmissions_for_version(6, 20000));
+        assert!(supports_no_syn_retransmissions_for_version(11, 0));
     }
 }

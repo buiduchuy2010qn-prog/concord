@@ -127,6 +127,9 @@ cfg_io_source! {
     use windows_sys::Win32::System::WindowsProgramming::FILE_SKIP_SET_EVENT_ON_HANDLE;
 
     use super::iocp::CompletionPort;
+    // Concord: one fixed key for every helper; the selector finds the `SockState` through the
+    // packet's pointer (`selector::dispatch`).
+    use super::overlapped::AFD_KEY;
 
     const AFD_HELPER_ATTRIBUTES: OBJECT_ATTRIBUTES = OBJECT_ATTRIBUTES {
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
@@ -160,10 +163,6 @@ cfg_io_source! {
         'i' as _,
         'o' as _
     ];
-
-    // Concord: one fixed key, even and non-zero: the selector reserves 0 for `ConnectEx` and
-    // odd keys for callbacks, and finds the `SockState` through the packet's pointer.
-    const AFD_KEY: usize = 2;
 
     impl AfdPollInfo {
         pub fn zeroed() -> AfdPollInfo {
@@ -203,6 +202,7 @@ cfg_io_source! {
                 }
                 let fd = File::from_raw_handle(afd_helper_handle as RawHandle);
                 let afd = Afd { fd };
+                // Concord: see `AFD_KEY`.
                 cp.add_handle(AFD_KEY, &afd.fd)?;
                 match SetFileCompletionNotificationModes(
                     afd_helper_handle,
