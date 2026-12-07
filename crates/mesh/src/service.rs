@@ -235,17 +235,34 @@ impl Mesh {
     }
 
     /// Sole commit point advancing `current.epoch`, updating `current.spec`, and publishing
-    /// `inner.active` under the `current` lock (shared by candidate commits and `Clear`).
+    /// `inner.active` under the `current` lock; then, off it, runs `deferreds` in order and
+    /// drops the replaced spec.
     fn commit_active(
         &self,
-        current: &mut CurrentState,
+        mut current: CurrentGuard<'_>,
         spec: Option<TailscaleSpec>,
-        slot: TailnetSlot,
+        deferreds: impl IntoIterator<Item = SlotDeferred>,
     ) {
+        let slot = spec.as_ref().map_or_else(
+            || {
+                TailnetSlot::stopped(
+                    Tailnet::ephemeral(),
+                    self.inner.receipts.clone(),
+                    self.tasks.clone(),
+                    self.inner.changes.clone(),
+                )
+            },
+            |spec| spec.slot().clone(),
+        );
         current.epoch = current.epoch.wrapping_add(1);
-        current.spec = spec;
+        let replaced = std::mem::replace(&mut current.spec, spec);
         self.inner.active.store(Arc::new(slot));
         bump_watch(&self.inner.changes);
+        drop(current);
+        for deferred in deferreds {
+            deferred.run();
+        }
+        drop(replaced);
     }
 
     fn finish_current_teardown(&self, slot: TailnetSlot, attempt: Attempt) {
@@ -271,39 +288,22 @@ impl Mesh {
         if let Some(attempt) = to_revoke {
             attempt.revoke();
         }
-        let (replaced, deferred) = {
-            let mut current = self.lock_current();
-            let prev_spec = current.spec.clone();
-            let deferred = prev_spec.as_ref().map(|prev| {
-                // Retire first so the slot cannot plan new suffix writes, then transition
-                // persistent `dirs[dir]` to `Draining` or `Vacant` with a fresh `ver` (§13.7 ③.5).
-                let deferred = prev.slot().retire_deferred().1;
-                let store = prev.slot().suffix_store();
-                current
-                    .dirs
-                    .clear_persistent(&prev.token.canonical_dir, &store);
-                deferred
-            });
-            let empty = TailnetSlot::stopped(
-                Tailnet::ephemeral(),
-                self.inner.receipts.clone(),
-                self.tasks.clone(),
-                self.inner.changes.clone(),
-            );
-            self.commit_active(&mut current, None, empty);
-            (prev_spec, deferred)
-        };
-        // Step (iv): execute deferred teardowns and drop replaced spec off `current` lock.
-        if let Some(deferred) = deferred {
-            deferred.run();
-        }
-        drop(replaced);
+        let mut current = self.lock_current();
+        let deferred = current.spec.clone().map(|prev| {
+            // Retire first so the slot cannot plan new suffix writes, then transition
+            // persistent `dirs[dir]` to `Draining` or `Vacant` with a fresh `ver` (§13.7 ③.5).
+            let deferred = prev.slot().retire_deferred().1;
+            let store = prev.slot().suffix_store();
+            current.dirs.clear_persistent(prev.canonical_dir(), &store);
+            deferred
+        });
+        self.commit_active(current, None, deferred);
         Committed::Applied
     }
 
     /// Either reuse the current slot or declare teardown for its active attempt.
     fn prepare_candidate_commit(&self, spec: &TailscaleSpec, target: CommitTarget) -> CommitPrep {
-        let mut current = self.lock_current();
+        let current = self.lock_current();
         let Some(prev) = current.spec.as_ref() else {
             return CommitPrep::KeepSlot(None);
         };
@@ -326,10 +326,7 @@ impl Mesh {
                 unreachable!("only a commit retires a slot, and the plan holds the commit right")
             }
             SameSlotDecision::Kept => {
-                let replaced = current.spec.clone();
-                self.commit_active(&mut current, Some(spec.clone()), spec.slot().clone());
-                drop(current);
-                drop(replaced);
+                self.commit_active(current, Some(spec.clone()), []);
                 CommitPrep::Applied
             }
             SameSlotDecision::AssistTeardown(attempt) => CommitPrep::KeepSlot(Some(attempt)),
@@ -348,8 +345,7 @@ impl Mesh {
             }
         }
 
-        let mut current = self.lock_current();
-        let replaced = current.spec.clone();
+        let current = self.lock_current();
         let mut deferreds = Vec::new();
         if let CommitPrep::RetireSlot { slot, .. } = &prepared {
             let (frozen, deferred) = slot.retire_deferred();
@@ -374,7 +370,7 @@ impl Mesh {
             }
         }
 
-        let outcome = match target {
+        match target {
             CommitTarget::Stopped => {
                 let (res, stop_deferred) = spec.slot().apply_deferred(
                     SlotEvent::ConfigureStopped {
@@ -386,40 +382,27 @@ impl Mesh {
                 if !matches!(res, ApplyResult::Applied) {
                     return self.commit_with_fault(current, spec, deferreds, "stop refused");
                 }
-                let slot = spec.slot().clone();
-                self.commit_active(&mut current, Some(spec), slot);
-                drop(current);
+                self.commit_active(current, Some(spec), deferreds);
                 Committed::Applied
             }
             CommitTarget::Running => {
                 let lease = spec.token.guard.clone();
-                self.spawn_start_locked(current, spec, StartLease::Candidate(lease.active_flag()))
+                let lease = StartLease::Candidate(lease.active_flag());
+                self.spawn_start_locked(current, spec, lease, deferreds)
             }
-        };
-        for d in deferreds {
-            d.run();
         }
-        drop(replaced);
-        outcome
     }
 
     /// Rule M2: once the old slot's authority is revoked, a transition the candidate's slot
     /// refuses still makes the candidate current, in the phase the refusal left its slot.
     fn commit_with_fault(
         &self,
-        mut current: CurrentGuard<'_>,
+        current: CurrentGuard<'_>,
         spec: TailscaleSpec,
         deferreds: Vec<SlotDeferred>,
         reason: &'static str,
     ) -> Committed {
-        let replaced = current.spec.clone();
-        let slot = spec.slot().clone();
-        self.commit_active(&mut current, Some(spec), slot);
-        drop(current);
-        for d in deferreds {
-            d.run();
-        }
-        drop(replaced);
+        self.commit_active(current, Some(spec), deferreds);
         Committed::AppliedWithFault(reason)
     }
 
@@ -441,7 +424,7 @@ impl Mesh {
                     SameSlotDecision::AssistTeardown(attempt) => (spec_ref.slot().clone(), attempt),
                     SameSlotDecision::Ready => {
                         let spec = spec_ref.clone();
-                        return self.spawn_start_locked(current, spec, StartLease::Current);
+                        return self.spawn_start_locked(current, spec, StartLease::Current, []);
                     }
                 }
             };
@@ -449,11 +432,13 @@ impl Mesh {
         }
     }
 
+    /// `deferreds` are the commit's earlier ones, run after the start's own.
     fn spawn_start_locked(
         self: &Arc<Self>,
-        mut current: CurrentGuard<'_>,
+        current: CurrentGuard<'_>,
         spec: TailscaleSpec,
         lease: StartLease<'_>,
+        deferreds: impl IntoIterator<Item = SlotDeferred>,
     ) -> Committed {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let refused = match lease {
@@ -461,7 +446,7 @@ impl Mesh {
             StartLease::Current => None,
         };
         let gen_env = GenerationEnv::new(spec.env.clone(), spec.sock_opts.clone());
-        let (mut attempt, node_tasks, node_tracker) = Attempt::new(
+        let (mut attempt, node_tasks) = Attempt::new(
             id,
             Arc::from(TAILSCALE),
             spec.via_proxy(),
@@ -474,36 +459,28 @@ impl Mesh {
             lease,
         });
         let (start_res, start_deferred) = spec.slot().apply_deferred(start, refused);
+        let deferreds = std::iter::once(start_deferred).chain(deferreds);
         let ApplyResult::Started { generation } = start_res else {
             drop(attempt);
             let Some(why) = refused else {
                 drop(current);
-                start_deferred.run();
+                deferreds.for_each(SlotDeferred::run);
                 return Committed::AppliedWithFault(START_REFUSED);
             };
-            return self.commit_with_fault(current, spec, vec![start_deferred], why);
+            self.commit_active(current, Some(spec), deferreds);
+            return Committed::AppliedWithFault(why);
         };
         attempt.generation = generation;
-        let slot = spec.slot().clone();
-        let replaced = current.spec.clone();
-        self.commit_active(&mut current, Some(spec.clone()), slot);
-        drop(current);
-        start_deferred.run();
-        drop(replaced);
+        self.commit_active(current, Some(spec.clone()), deferreds);
 
         // Construct `AttemptExit` off-lock BEFORE `node_tasks.spawn(run_start(..))` so even if
         // parent `Tasks` drops `run_start` before its first poll, the sole finalizer runs the
-        // 3-step teardown, dispatches the single `CloseTicket`, and closes the attempt tracker.
-        let exit = AttemptExit::for_start(
-            spec.slot().clone(),
-            attempt.clone(),
-            node_tasks.clone(),
-            node_tracker,
-        );
+        // 3-step teardown and dispatches the single `CloseTicket`.
+        let exit = AttemptExit::for_start(spec.slot().clone(), attempt.clone(), node_tasks.clone());
         let platform = self.platform.clone();
         let starter = self.starter.clone();
         let receipts = self.inner.receipts.clone();
-        let canonical_dir = spec.token.canonical_dir.clone();
+        let canonical_dir = spec.canonical_dir().to_path_buf();
         node_tasks.spawn(run_start(StartTask {
             attempt,
             spec,
@@ -612,7 +589,7 @@ impl Mesh {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn active_starting_receipt(&self) -> Option<watch::Receiver<bool>> {
+    pub fn active_starting_receipt(&self) -> Option<tokio_util::task::TaskTracker> {
         self.inner.active.load().starting_receipt()
     }
 }
@@ -2090,7 +2067,7 @@ mod tests {
         assert!(matches!(
             slot.prepare_same_slot_commit(
                 CommitTarget::Running,
-                [crate::slot_view::NodeIdentity::new(&base_config(true), Path::new(""), &[]); 2],
+                [&crate::slot_view::NodeIdentity::new(&base_config(true), Path::new(""), &[]); 2],
                 &live,
                 &test_env(),
                 &SockOpts::default(),
@@ -2368,7 +2345,7 @@ mod tests {
         assert!(matches!(
             slot.prepare_same_slot_commit(
                 CommitTarget::Running,
-                [crate::slot_view::NodeIdentity::new(&base_config(true), Path::new(""), &[]); 2],
+                [&crate::slot_view::NodeIdentity::new(&base_config(true), Path::new(""), &[]); 2],
                 &live,
                 &test_env(),
                 &SockOpts::default(),
@@ -2433,55 +2410,6 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), mesh.stop())
             .await
             .expect("mesh.stop() hung after cancel during Node::start");
-    }
-
-    #[tokio::test]
-    async fn closed_false_receipt_is_evicted_without_spinning() {
-        // 1. Drive `Mesh::stop()` directly (which scans via `all_pending()`) WITHOUT calling
-        // `snapshot()` first, so any regression in `all_pending()` eviction is caught directly.
-        let tracked = crate::testing::Tracked::new();
-        let starter: NodeStarter =
-            Arc::new(|_, _, _| Box::pin(async { Err(io::Error::other("unused")) }));
-        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter);
-        let dir = Path::new("/tmp/ts-closed-false-receipt");
-        let closed_tracker = || {
-            let tracker = tokio_util::task::TaskTracker::new();
-            tracker.close();
-            tracker
-        };
-        let (tx_stop, rx_stop) = watch::channel(false);
-        mesh.inner.receipts.record(
-            dir,
-            crate::slot::LifecycleReceipt::new(rx_stop, closed_tracker()),
-        );
-        drop(tx_stop);
-        tokio::time::timeout(Duration::from_secs(1), mesh.stop())
-            .await
-            .expect("Mesh::stop() spun on closed false receipt via all_pending()");
-        assert!(mesh.inner.receipts.all_pending().is_empty());
-
-        // 2. Separately verify `snapshot()` and `wait_draining()` evict a closed false receipt.
-        let receipts = DirReceipts::default();
-        let (tx, rx) = watch::channel(false);
-        receipts.record(
-            dir,
-            crate::slot::LifecycleReceipt::new(rx.clone(), closed_tracker()),
-        );
-        assert_eq!(receipts.snapshot(dir).len(), 1);
-        drop(tx);
-        assert!(
-            receipts.snapshot(dir).is_empty(),
-            "closed false receipt must be evicted by snapshot()"
-        );
-        receipts.record(
-            dir,
-            crate::slot::LifecycleReceipt::new(rx.clone(), closed_tracker()),
-        );
-        let cancel = CancellationToken::new();
-        let admit_res = tokio::time::timeout(Duration::from_secs(1), receipts.admit(dir, &cancel))
-            .await
-            .expect("DirReceipts::admit spun on closed false receipt");
-        assert_eq!(admit_res, crate::slot_view::AdmitResult::Ready);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2841,9 +2769,9 @@ mod tests {
         let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter);
         let dir = PathBuf::from("/tmp/ts-sync-ffi-cancel-dir");
 
-        // Observe every `watch::Receiver<bool>` channel polled Pending by `wait_stopped`
+        // Observe every receipt `DirReceipts` parks on
         // (covers BOTH same-dir `run_start` admission AND `Mesh::drained()` without timer sleeps).
-        let (wait_rx_tx, wait_rx_rx) = std::sync::mpsc::channel::<watch::Receiver<bool>>();
+        let (wait_rx_tx, wait_rx_rx) = std::sync::mpsc::channel::<tokio_util::task::TaskTracker>();
         let wait_rx_tx = Mutex::new(wait_rx_tx);
         mesh.set_on_wait_draining_hook(Some(Arc::new(move |rx| {
             let _ = lock(&wait_rx_tx).send(rx.clone());
@@ -2880,7 +2808,10 @@ mod tests {
         let polled_start1 = wait_rx_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("slot2 admission did not poll node 1 starting receipt");
-        assert!(polled_start1.same_channel(&start1_rx));
+        assert!(tokio_util::task::TaskTracker::ptr_eq(
+            &polled_start1,
+            &start1_rx
+        ));
 
         // Release `cts_start(1)`: Launch::spawn installs node 1 into the attempt's sole
         // `CloseTicket`, so `start1_rx` stays Pending while `cts_stop(1)` is blocked and
@@ -2889,7 +2820,7 @@ mod tests {
         stop1_entered_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("cancelled node 1 did not enter cts_stop");
-        assert!(!*start1_rx.borrow());
+        assert!(!start1_rx.is_empty());
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert_eq!(
             start_calls.load(Ordering::SeqCst),
@@ -2937,14 +2868,17 @@ mod tests {
         let polled_start3 = wait_rx_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("Mesh::stop() did not poll node 3 starting receipt");
-        assert!(polled_start3.same_channel(&start3_rx));
+        assert!(tokio_util::task::TaskTracker::ptr_eq(
+            &polled_start3,
+            &start3_rx
+        ));
         assert!(!stop_task.is_finished());
 
         let _ = start3_release_tx.send(());
         stop3_entered_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("cancelled node 3 did not enter cts_stop");
-        assert!(!*start3_rx.borrow());
+        assert!(!start3_rx.is_empty());
         assert!(
             !stop_task.is_finished(),
             "Mesh::stop() returned before cancelled sync-start node 3 finished cts_stop"
@@ -2981,7 +2915,7 @@ mod tests {
             tracked.tasks.clone(),
         );
         let gen_env = GenerationEnv::new(test_env(), SockOpts::default());
-        let (mut attempt, node_tasks, node_tracker) = Attempt::new_for_unit(1, &tracked.tasks);
+        let (mut attempt, node_tasks, _) = Attempt::new_for_unit(1, &tracked.tasks);
         let ApplyResult::Started { generation, .. } = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
             gen_env: gen_env.clone(),
@@ -2991,12 +2925,7 @@ mod tests {
         };
         assert_eq!(generation, 1);
         attempt.generation = generation;
-        let exit = AttemptExit::for_start(
-            slot.clone(),
-            attempt.clone(),
-            node_tasks.clone(),
-            node_tracker,
-        );
+        let exit = AttemptExit::for_start(slot.clone(), attempt.clone(), node_tasks.clone());
 
         let start = Start {
             name: Arc::from("Tailscale"),
@@ -3015,7 +2944,7 @@ mod tests {
         };
         let (launch, _bridge) =
             Launch::spawn_with(start, &node_tasks, |_| Ok(stub_node(node))).unwrap();
-        let attempt_rx = attempt.receipt.done.clone();
+        let attempt_rx = attempt.receipt.clone();
 
         // Cancel `attempt.stop` while `slot` is STILL `Starting` and BEFORE `supervise` is polled
         // on this current-thread runtime, then execute `RegisterLaunch`.
@@ -3030,16 +2959,11 @@ mod tests {
             "expected accepted RegisterLaunch while slot is Starting, got {res:?}"
         );
         assert!(slot.is_phase_running());
-        assert!(!*attempt_rx.borrow());
+        assert!(!attempt_rx.is_empty());
 
         // Now yield so `supervise` cancels via `AttemptExit`, records the unified receipt in
-        // `DirReceipts`, and dispatches `CloseTicket`; verify `wait_stopped` polls Pending on
+        // `DirReceipts`, and dispatches `CloseTicket`; verify `wait_stopped` stays Pending on
         // that exact receipt until `TestNode::drop` completes and the node tracker empties.
-        let (wait_rx_tx, wait_rx_rx) = std::sync::mpsc::channel::<watch::Receiver<bool>>();
-        let wait_rx_tx = Mutex::new(wait_rx_tx);
-        receipts.set_on_wait_draining(Some(Arc::new(move |rx| {
-            let _ = lock(&wait_rx_tx).send(rx.clone());
-        })));
         tokio::time::timeout(Duration::from_secs(2), async {
             while !drop_entered.load(Ordering::SeqCst) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -3051,34 +2975,22 @@ mod tests {
         assert!(
             recorded
                 .iter()
-                .any(|r| r.done.same_channel(&attempt_rx) && !*r.done.borrow()),
+                .any(|r| tokio_util::task::TaskTracker::ptr_eq(r, &attempt_rx) && !r.is_empty()),
             "AttemptExit must record the unified attempt receipt while TestNode::drop is pending"
         );
-        let wait_receipts = receipts.clone();
-        let wait_task = tokio::spawn(async move {
-            wait_stopped(wait_receipts.all_pending(), Some(&wait_receipts)).await;
-        });
-
-        let polled = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if let Ok(rx) = wait_rx_rx.try_recv() {
-                    return rx;
-                }
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-        })
-        .await
-        .expect("wait_stopped did not poll Pending on recorded close receipt");
-        assert!(polled.same_channel(&attempt_rx));
-        assert!(!*polled.borrow());
-        assert!(!wait_task.is_finished());
+        let mut wait = std::pin::pin!(wait_stopped(receipts.all_pending()));
+        assert!(
+            poll_fn(|cx| std::task::Poll::Ready(
+                std::future::Future::poll(wait.as_mut(), cx).is_pending()
+            ))
+            .await,
+            "wait_stopped must stay Pending while TestNode::drop is pending"
+        );
 
         let _ = drop_tx.send(());
-        tokio::time::timeout(Duration::from_secs(2), wait_task)
+        tokio::time::timeout(Duration::from_secs(2), wait)
             .await
-            .expect("wait_stopped did not finish after node drop")
-            .unwrap();
-        receipts.set_on_wait_draining(None);
+            .expect("wait_stopped did not finish after node drop");
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
         assert!(tracked.tracker.is_empty());
     }

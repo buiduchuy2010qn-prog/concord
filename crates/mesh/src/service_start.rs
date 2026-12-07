@@ -28,10 +28,7 @@ pub struct StagedToken {
     pub(crate) owner_id: u64,
     pub(crate) epoch: u64,
     pub(crate) identity: NodeIdentity,
-    pub(crate) config: TailscaleMesh,
     pub(crate) state_dir: PathBuf,
-    pub(crate) canonical_dir: PathBuf,
-    pub(crate) custom_root_cas: Vec<Vec<u8>>,
     pub(crate) slot: TailnetSlot,
     pub(crate) guard: Arc<StagedGuard>,
 }
@@ -68,8 +65,8 @@ pub struct TailscaleSpec {
 }
 
 impl TailscaleSpec {
-    pub(crate) fn identity(&self) -> NodeIdentity {
-        self.token.identity
+    pub(crate) fn identity(&self) -> &NodeIdentity {
+        &self.token.identity
     }
 
     pub(crate) fn slot(&self) -> &TailnetSlot {
@@ -77,7 +74,7 @@ impl TailscaleSpec {
     }
 
     pub(crate) fn mesh_config(&self) -> &TailscaleMesh {
-        &self.token.config
+        &self.token.identity.config
     }
 
     pub(crate) fn state_dir(&self) -> &Path {
@@ -85,12 +82,16 @@ impl TailscaleSpec {
     }
 
     pub(crate) fn custom_root_cas(&self) -> &[Vec<u8>] {
-        &self.token.custom_root_cas
+        &self.token.identity.root_cas
+    }
+
+    pub(crate) fn canonical_dir(&self) -> &Path {
+        &self.token.identity.dir
     }
 
     pub(crate) fn via_proxy(&self) -> Option<Arc<str>> {
-        (!self.token.config.dialer_proxy.is_empty())
-            .then(|| Arc::from(self.token.config.dialer_proxy.as_str()))
+        let via = &self.mesh_config().dialer_proxy;
+        (!via.is_empty()).then(|| Arc::from(via.as_str()))
     }
 
     pub(crate) fn same_slot(&self, other: &TailscaleSpec) -> bool {
@@ -105,15 +106,9 @@ impl TailscaleSpec {
         self.token.guard.disarm();
     }
 
-    /// Updates `exit_node` in place and recomputes `NodeIdentity` so a subsequent `config.apply`
-    /// carrying the persisted exit-node change reuses the running node without rebuilding it.
+    /// A later `config.apply` carrying the persisted exit-node change then reuses the running node.
     pub(crate) fn update_exit_node(&mut self, exit_node: &str) {
-        self.token.config.exit_node = exit_node.to_string();
-        self.token.identity = NodeIdentity::new(
-            &self.token.config,
-            &self.token.canonical_dir,
-            &self.token.custom_root_cas,
-        );
+        self.token.identity.config.exit_node = exit_node.to_string();
     }
 }
 

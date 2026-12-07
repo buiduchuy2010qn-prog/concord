@@ -7,9 +7,10 @@ use std::task::{Context, Waker};
 
 use concord_common::{IpVersion, SockOpts, Tasks};
 use concord_proxy::stack::DirectRx;
-use tokio::sync::{Notify, watch};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use super::*;
 use crate::launch::{Attempt, AttemptExit, ManagedNode, NodeSlot};
@@ -37,7 +38,7 @@ impl TailnetSlot {
         matches!(
             lock(&self.0.state).phase,
             SlotPhase::Active {
-                sub: ActiveSub::Running { .. },
+                launch: Some(_),
                 ..
             }
         )
@@ -46,10 +47,7 @@ impl TailnetSlot {
     pub(crate) fn is_phase_starting(&self) -> bool {
         matches!(
             lock(&self.0.state).phase,
-            SlotPhase::Active {
-                sub: ActiveSub::Starting,
-                ..
-            }
+            SlotPhase::Active { launch: None, .. }
         )
     }
 
@@ -173,13 +171,9 @@ impl OutPhase {
         match phase {
             SlotPhase::Staged { .. } => Self::Staged,
             SlotPhase::Stopped { .. } => Self::Stopped,
+            SlotPhase::Active { launch: None, .. } => Self::Starting,
             SlotPhase::Active {
-                sub: ActiveSub::Starting,
-                ..
-            } => Self::Starting,
-            SlotPhase::Active {
-                sub: ActiveSub::Running { .. },
-                ..
+                launch: Some(_), ..
             } => Self::Running,
             SlotPhase::Closing { .. } => Self::Closing,
             SlotPhase::Failed { .. } => Self::Failed,
@@ -414,14 +408,9 @@ fn stub_launch(tasks: &Tasks) -> (Attempt, Arc<Launch>, std::sync::mpsc::Sender<
         DirReceipts::default(),
         tasks.clone(),
     );
-    let (mut attempt, node_tasks, node_tracker) = Attempt::new_for_unit(1, tasks);
+    let (mut attempt, node_tasks, _) = Attempt::new_for_unit(1, tasks);
     attempt.generation = 1;
-    let exit = AttemptExit::for_start(
-        detached.clone(),
-        attempt.clone(),
-        node_tasks.clone(),
-        node_tracker,
-    );
+    let exit = AttemptExit::for_start(detached.clone(), attempt.clone(), node_tasks.clone());
     let start = Start {
         name: Arc::from("TAILSCALE"),
         config: "{}".into(),
@@ -450,14 +439,9 @@ fn stub_tunnel(tasks: &Tasks, stop: &CancellationToken) -> Arc<Tunnel> {
         DirReceipts::default(),
         tasks.clone(),
     );
-    let (mut attempt, node_tasks, node_tracker) = Attempt::new_for_unit(1, tasks);
+    let (mut attempt, node_tasks, _) = Attempt::new_for_unit(1, tasks);
     attempt.generation = 1;
-    let exit = AttemptExit::for_start(
-        detached.clone(),
-        attempt.clone(),
-        node_tasks.clone(),
-        node_tracker,
-    );
+    let exit = AttemptExit::for_start(detached.clone(), attempt.clone(), node_tasks.clone());
     let start = Start {
         name: Arc::from("TAILSCALE"),
         config: "{}".into(),
@@ -492,11 +476,18 @@ fn closed_tracker() -> TaskTracker {
     tracker
 }
 
+/// A receipt that stays pending until the returned token drops.
+fn held_receipt() -> (LifecycleReceipt, TaskTrackerToken) {
+    let tracker = closed_tracker();
+    let token = tracker.token();
+    (tracker, token)
+}
+
 struct SlotFixture {
     slot: TailnetSlot,
     receipts: DirReceipts,
-    prev_rx: Option<watch::Receiver<bool>>,
-    _keep_tx: Option<watch::Sender<bool>>,
+    prev_rx: Option<LifecycleReceipt>,
+    _keep_tx: Option<TaskTrackerToken>,
     _keep_node: Option<Arc<NodeSlot>>,
     _hold_drop: Option<std::sync::mpsc::Sender<()>>,
 }
@@ -518,17 +509,15 @@ fn make_slot(kind: PhaseKind, dir: PathBuf, tasks: &Tasks) -> SlotFixture {
             1,
         ),
         PhaseKind::Stopped => {
-            let (tx, rx) = watch::channel(false);
-            let lr = LifecycleReceipt::new(rx.clone(), closed_tracker());
+            let (lr, tx) = held_receipt();
             receipts.record(&canon_dir, lr.clone());
-            prev_rx = Some(rx);
+            prev_rx = Some(lr.clone());
             keep_tx = Some(tx);
             (
                 1,
                 SlotPhase::Stopped {
                     authority: Authority::Own,
                     claims: LiveClaims::Unsettled,
-                    receipt: Some(lr),
                 },
                 0,
             )
@@ -536,14 +525,14 @@ fn make_slot(kind: PhaseKind, dir: PathBuf, tasks: &Tasks) -> SlotFixture {
         PhaseKind::StartingUnleased | PhaseKind::StartingLeased => {
             let (mut attempt, _node_tasks, _node_tracker) = Attempt::new_for_unit(1, tasks);
             attempt.generation = 1;
-            prev_rx = Some(attempt.receipt.done.clone());
+            prev_rx = Some(attempt.receipt.clone());
             keep_node = Some(attempt.node.clone());
             (
                 1,
                 SlotPhase::Active {
                     authority: Authority::Own,
                     attempt,
-                    sub: ActiveSub::Starting,
+                    launch: None,
                     gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
                     tunnel_ver: 1,
                     tunnel: TunnelState::NeedsLogin("https://starting.login".into()),
@@ -554,7 +543,7 @@ fn make_slot(kind: PhaseKind, dir: PathBuf, tasks: &Tasks) -> SlotFixture {
         }
         PhaseKind::RunningUnleased | PhaseKind::RunningLeased => {
             let (attempt, launch, tx) = stub_launch(tasks);
-            prev_rx = Some(attempt.receipt.done.clone());
+            prev_rx = Some(attempt.receipt.clone());
             hold_drop = Some(tx);
             let _ = tailnet.plan_update(RUNNING_WITH_ROUTE, &[]);
             (
@@ -562,7 +551,7 @@ fn make_slot(kind: PhaseKind, dir: PathBuf, tasks: &Tasks) -> SlotFixture {
                 SlotPhase::Active {
                     authority: Authority::Own,
                     attempt,
-                    sub: ActiveSub::Running { launch },
+                    launch: Some(launch),
                     gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
                     tunnel_ver: 1,
                     tunnel: TunnelState::Starting,
@@ -572,51 +561,45 @@ fn make_slot(kind: PhaseKind, dir: PathBuf, tasks: &Tasks) -> SlotFixture {
             )
         }
         PhaseKind::FailedLeased => {
-            let (tx, rx) = watch::channel(false);
-            let lr = LifecycleReceipt::new(rx.clone(), closed_tracker());
+            let (lr, tx) = held_receipt();
             receipts.record(&canon_dir, lr.clone());
-            prev_rx = Some(rx);
+            prev_rx = Some(lr.clone());
             keep_tx = Some(tx);
             (
                 1,
                 SlotPhase::Failed {
                     authority: Authority::Own,
                     reason: "boom".into(),
-                    receipt: Some(lr),
                     claims: FailedClaims::PendingRestart,
                 },
                 1,
             )
         }
         PhaseKind::FailedUnleased => {
-            let (tx, rx) = watch::channel(false);
-            let lr = LifecycleReceipt::new(rx.clone(), closed_tracker());
+            let (lr, tx) = held_receipt();
             receipts.record(&canon_dir, lr.clone());
-            prev_rx = Some(rx);
+            prev_rx = Some(lr.clone());
             keep_tx = Some(tx);
             (
                 1,
                 SlotPhase::Failed {
                     authority: Authority::Own,
                     reason: "boom".into(),
-                    receipt: Some(lr),
                     claims: FailedClaims::Settled,
                 },
                 0,
             )
         }
         PhaseKind::Retired => {
-            let (tx, rx) = watch::channel(false);
-            let lr = LifecycleReceipt::new(rx.clone(), closed_tracker());
+            let (lr, tx) = held_receipt();
             receipts.record(&canon_dir, lr.clone());
-            prev_rx = Some(rx);
+            prev_rx = Some(lr.clone());
             keep_tx = Some(tx);
             (
                 1,
                 SlotPhase::Stopped {
                     authority: Authority::Own,
                     claims: LiveClaims::Settled,
-                    receipt: Some(lr),
                 },
                 0,
             )
@@ -882,16 +865,12 @@ fn claims_label(claims: ClaimsState) -> &'static str {
     }
 }
 
-fn phase_receipt(phase: &SlotPhase) -> Option<&watch::Receiver<bool>> {
+fn phase_receipt(phase: &SlotPhase) -> Option<&LifecycleReceipt> {
     match phase {
-        SlotPhase::Stopped { receipt, .. }
-        | SlotPhase::Failed { receipt, .. }
-        | SlotPhase::Sealed { receipt, .. }
-        | SlotPhase::Retired { receipt, .. } => receipt.as_ref().map(|r| &r.done),
         SlotPhase::Active { attempt, .. } | SlotPhase::Closing { attempt, .. } => {
-            Some(&attempt.receipt.done)
+            Some(&attempt.receipt)
         }
-        SlotPhase::Staged { .. } => None,
+        _ => None,
     }
 }
 
@@ -899,14 +878,13 @@ struct CellCheck<'a> {
     phase: PhaseKind,
     event: EventKind,
     exp: &'a Expected,
-    res: Option<&'a ApplyResult>,
     view: &'a PublishedView,
     fixture: &'a SlotFixture,
-    recorded_rxs: &'a [watch::Receiver<bool>],
-    stored_receipt: Option<&'a watch::Receiver<bool>>,
+    recorded_rxs: &'a [LifecycleReceipt],
+    stored_receipt: Option<&'a LifecycleReceipt>,
     tunnel_state: &'a TunnelSnapshot,
-    start_rx: &'a watch::Receiver<bool>,
-    ev_launch_rx: Option<&'a watch::Receiver<bool>>,
+    start_rx: &'a LifecycleReceipt,
+    ev_launch_rx: Option<&'a LifecycleReceipt>,
     lease_flag: &'a AtomicBool,
     before_leases: isize,
 }
@@ -916,7 +894,6 @@ fn assert_cell_effects(c: &CellCheck<'_>) {
         phase,
         event,
         exp,
-        res,
         view,
         fixture,
         recorded_rxs,
@@ -1003,7 +980,7 @@ fn assert_cell_effects(c: &CellCheck<'_>) {
     // in `DirReceipts` for `admit()`.
     if event == EventKind::Start && exp.res == ResKind::Started {
         assert!(
-            stored_receipt.is_some_and(|r| r.same_channel(start_rx)),
+            stored_receipt.is_some_and(|r| TaskTracker::ptr_eq(r, start_rx)),
             "Start must store new start_rx on SlotPhase::Starting at {cell:?}"
         );
         assert_eq!(
@@ -1017,7 +994,9 @@ fn assert_cell_effects(c: &CellCheck<'_>) {
         ) {
             let existing = fixture.prev_rx.as_ref().expect("existing fixture receipt");
             assert!(
-                recorded_rxs.iter().any(|r| r.same_channel(existing)),
+                recorded_rxs
+                    .iter()
+                    .any(|r| TaskTracker::ptr_eq(r, existing)),
                 "Start must preserve existing unfinished Stopped/Failed receipt in DirReceipts at {cell:?}"
             );
         }
@@ -1027,7 +1006,7 @@ fn assert_cell_effects(c: &CellCheck<'_>) {
     if event == EventKind::RegisterMatch && exp.res == ResKind::Applied {
         let starting_rx = fixture.prev_rx.as_ref().expect("Starting attempt receipt");
         assert!(
-            stored_receipt.is_some_and(|r| r.same_channel(starting_rx)),
+            stored_receipt.is_some_and(|r| TaskTracker::ptr_eq(r, starting_rx)),
             "RegisterLaunch(match) must preserve Starting attempt receipt on SlotPhase::Running at {cell:?}"
         );
         assert_eq!(
@@ -1037,7 +1016,8 @@ fn assert_cell_effects(c: &CellCheck<'_>) {
         );
     }
 
-    // 6. ConfigureStopped / Retire preserve existing unfinished receipts from Stopped / Failed / Retired.
+    // 6. ConfigureStopped / Retire keep existing unfinished receipts from Stopped / Failed / Retired
+    // in `DirReceipts`.
     if matches!(event, EventKind::StopConfigure | EventKind::Retire)
         && matches!(
             phase,
@@ -1049,31 +1029,26 @@ fn assert_cell_effects(c: &CellCheck<'_>) {
     {
         let existing = fixture.prev_rx.as_ref().expect("existing fixture receipt");
         assert!(
-            stored_receipt.is_some_and(|r| r.same_channel(existing)),
-            "Stop/Retire must preserve existing unfinished receipt at {cell:?}"
+            recorded_rxs
+                .iter()
+                .any(|r| TaskTracker::ptr_eq(r, existing)),
+            "Stop/Retire must keep existing unfinished receipt in DirReceipts at {cell:?}"
         );
     }
 
-    // 7. Exact teardown receipt identity in `DirReceipts` and SlotPhase.
+    // 7. Exact teardown receipt identity in `DirReceipts`.
     if exp.receipts_recorded == 1 {
         let expected_rx = fixture.prev_rx.as_ref().expect("teardown predecessor rx");
         assert!(
-            !*expected_rx.borrow(),
+            !expected_rx.is_empty(),
             "receipt should still be unfinished at {cell:?}"
         );
         assert!(
-            recorded_rxs.iter().any(|r| r.same_channel(expected_rx)),
+            recorded_rxs
+                .iter()
+                .any(|r| TaskTracker::ptr_eq(r, expected_rx)),
             "DirReceipts did not record exact predecessor rx at {cell:?}"
         );
-        match res {
-            Some(ApplyResult::Started { .. } | ApplyResult::Rejected) => {}
-            _ => {
-                assert!(
-                    stored_receipt.is_some_and(|r| r.same_channel(expected_rx)),
-                    "SlotPhase did not store exact predecessor rx at {cell:?}"
-                );
-            }
-        }
     }
     let _ = ev_launch_rx;
 }
@@ -1116,7 +1091,7 @@ async fn slot_phase_by_event_transition_matrix() {
             };
             let (start_attempt, _start_tasks, _start_tracker) =
                 Attempt::new_for_unit(2, &tracked.tasks);
-            let start_rx = start_attempt.receipt.done.clone();
+            let start_rx = start_attempt.receipt.clone();
             let mut _ev_hold_drop = None;
             let mut ev_launch_rx = None;
 
@@ -1125,20 +1100,17 @@ async fn slot_phase_by_event_transition_matrix() {
             tokio::pin!(tunnel_wait);
             tunnel_wait.as_mut().enable();
 
-            let (res_kind, apply_res) = if event == EventKind::PrepareKeep {
-                (
-                    ResKind::of_decision(&slot.prepare_same_slot_commit(
-                        CommitTarget::Running,
-                        [NodeIdentity::new(&Default::default(), std::path::Path::new(""), &[]); 2],
-                        &lease_flag,
-                        &env,
-                        &opts,
-                    )),
-                    None,
-                )
+            let res_kind = if event == EventKind::PrepareKeep {
+                ResKind::of_decision(&slot.prepare_same_slot_commit(
+                    CommitTarget::Running,
+                    [&NodeIdentity::new(&Default::default(), std::path::Path::new(""), &[]); 2],
+                    &lease_flag,
+                    &env,
+                    &opts,
+                ))
             } else if matches!(event, EventKind::Retire) {
                 let _ = slot.retire();
-                (ResKind::Retired, None)
+                ResKind::Retired
             } else {
                 let ev = match event {
                     EventKind::AcquireNew => SlotEvent::Acquire(AcquireKind::NewSlot),
@@ -1152,7 +1124,7 @@ async fn slot_phase_by_event_transition_matrix() {
                     }),
                     EventKind::RegisterMatch => {
                         let (attempt, launch, tx) = stub_launch(&tracked.tasks);
-                        ev_launch_rx = Some(attempt.receipt.done);
+                        ev_launch_rx = Some(attempt.receipt);
                         _ev_hold_drop = Some(tx);
                         SlotEvent::RegisterLaunch {
                             id: 1,
@@ -1162,7 +1134,7 @@ async fn slot_phase_by_event_transition_matrix() {
                     }
                     EventKind::RegisterWrongGen => {
                         let (attempt, launch, tx) = stub_launch(&tracked.tasks);
-                        ev_launch_rx = Some(attempt.receipt.done);
+                        ev_launch_rx = Some(attempt.receipt);
                         _ev_hold_drop = Some(tx);
                         SlotEvent::RegisterLaunch {
                             id: 1,
@@ -1172,7 +1144,7 @@ async fn slot_phase_by_event_transition_matrix() {
                     }
                     EventKind::RegisterWrongId => {
                         let (attempt, launch, tx) = stub_launch(&tracked.tasks);
-                        ev_launch_rx = Some(attempt.receipt.done);
+                        ev_launch_rx = Some(attempt.receipt);
                         _ev_hold_drop = Some(tx);
                         SlotEvent::RegisterLaunch {
                             id: 99,
@@ -1244,20 +1216,14 @@ async fn slot_phase_by_event_transition_matrix() {
                     EventKind::StopConfigure => SlotEvent::ConfigureStopped { lease: &lease_flag },
                     EventKind::Retire => unreachable!(),
                 };
-                let applied = slot.apply(ev);
-                (ResKind::of(&applied), Some(applied))
+                ResKind::of(&slot.apply(ev))
             };
 
             let watch_bumped = watch_rx.has_changed().unwrap();
             let mut cx = Context::from_waker(Waker::noop());
             let tunnel_woke = tunnel_wait.as_mut().poll(&mut cx).is_ready();
             let view = slot.0.view.load_full();
-            let recorded_rxs: Vec<watch::Receiver<bool>> = fixture
-                .receipts
-                .snapshot(&canon_dir)
-                .into_iter()
-                .map(|r| r.done)
-                .collect();
+            let recorded_rxs = fixture.receipts.snapshot(&canon_dir);
 
             let (
                 out_phase,
@@ -1311,7 +1277,6 @@ async fn slot_phase_by_event_transition_matrix() {
                 phase,
                 event,
                 exp: &exp,
-                res: apply_res.as_ref(),
                 view: &view,
                 fixture: &fixture,
                 recorded_rxs: &recorded_rxs,
@@ -1386,8 +1351,7 @@ async fn dir_receipts_admit_enforces_recorded_stop_timeout_and_drained_returns_b
 
     let receipts = DirReceipts::default();
     let dir = PathBuf::from("/tmp/dir-receipts-deadline");
-    let (done_tx, done_rx) = watch::channel(false);
-    let lr = LifecycleReceipt::new(done_rx, closed_tracker());
+    let (lr, done_tx) = held_receipt();
     receipts.record(&dir, lr);
 
     // At t = 9 s (before recorded 10 s deadline), admit stays Pending.
@@ -1400,8 +1364,13 @@ async fn dir_receipts_admit_enforces_recorded_stop_timeout_and_drained_returns_b
     tokio::task::yield_now().await;
     assert!(!admit_handle.is_finished());
 
-    // At t = 10 s (recorded deadline reached), admit returns StopTimedOut!
+    // At t = 10 s (recorded deadline reached), admit returns StopTimedOut without the clock
+    // moving further (awaiting the handle would let the paused clock jump to any later deadline).
     tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    assert!(admit_handle.is_finished());
     assert_eq!(admit_handle.await.unwrap(), AdmitResult::StopTimedOut);
 
     // A brand-new caller arriving AFTER the recorded deadline immediately sees StopTimedOut
@@ -1415,7 +1384,7 @@ async fn dir_receipts_admit_enforces_recorded_stop_timeout_and_drained_returns_b
     receipts.wait_all_bounded().await;
 
     // Once the stuck Go stop finally completes, `admit()` immediately returns Ready.
-    let _ = done_tx.send(true);
+    drop(done_tx);
     assert_eq!(receipts.admit(&dir, &cancel).await, AdmitResult::Ready);
 }
 
@@ -1447,7 +1416,7 @@ async fn node_slot_launch_permit_blocks_after_revoke_and_drains_mid_start_revoke
         .take_close_ticket()
         .expect("empty ticket must remain for AttemptExit")
         .dispatch_on(&tracked.tasks);
-    assert!(*attempt_a.receipt.done.borrow());
+    assert!(attempt_a.receipt.is_empty());
 
     // Case B (§13.7 ⑤.5 b): revoke while inside start_fn -> handle installed into original ticket,
     // gate stays Revoked, done stays false until ticket runs cts_stop (Drop).
@@ -1479,7 +1448,7 @@ async fn node_slot_launch_permit_blocks_after_revoke_and_drains_mid_start_revoke
         attempt_b.node.admit_publish_rev(0).is_err(),
         "gate must stay Revoked after mid-start revoke"
     );
-    assert!(!*attempt_b.receipt.done.borrow());
+    assert!(!attempt_b.receipt.is_empty());
 
     let ticket = attempt_b
         .node
@@ -1489,28 +1458,19 @@ async fn node_slot_launch_permit_blocks_after_revoke_and_drains_mid_start_revoke
     drop_entered_rx
         .recv_timeout(std::time::Duration::from_secs(2))
         .expect("CloseTicket did not enter cts_stop/Drop");
-    assert!(
-        !*attempt_b.receipt.done.borrow(),
-        "receipt must remain Pending while cts_stop/Drop is still running"
-    );
-    let mut done_rx = attempt_b.receipt.done.clone();
+    let mut stopped = std::pin::pin!(attempt_b.receipt.wait());
     {
-        let mut changed = std::pin::pin!(done_rx.changed());
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         assert!(
-            changed.as_mut().poll(&mut cx).is_pending(),
-            "receipt watch must stay Pending while cts_stop/Drop is held"
+            stopped.as_mut().poll(&mut cx).is_pending(),
+            "receipt must stay Pending while cts_stop/Drop is held"
         );
     }
     let _ = release_drop_tx.send(());
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while !*done_rx.borrow() {
-            done_rx.changed().await.unwrap();
-        }
-    })
-    .await
-    .expect("receipt did not finish after cts_stop completed");
+    tokio::time::timeout(std::time::Duration::from_secs(2), stopped)
+        .await
+        .expect("receipt did not finish after cts_stop completed");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1555,7 +1515,7 @@ async fn node_slot_gates_and_via_seal_reject_after_revoke() {
         peers: Mutex::new(Vec::new()),
     });
     env.nodes = nodes.clone();
-    let (attempt, _, tracker) = Attempt::new(
+    let (attempt, _) = Attempt::new(
         20,
         Arc::from("ts"),
         Some(Arc::from("PROXY")),
@@ -1603,7 +1563,7 @@ async fn node_slot_gates_and_via_seal_reject_after_revoke() {
         .take_close_ticket()
         .unwrap()
         .dispatch_on(&tracked.tasks);
-    tokio::time::timeout(std::time::Duration::from_secs(2), tracker.wait())
+    tokio::time::timeout(std::time::Duration::from_secs(2), attempt.receipt.wait())
         .await
         .expect("no pump tasks should remain after sealed Via::open");
     drop(nodes);
@@ -1672,7 +1632,7 @@ async fn closing_phase_rejects_mutations_and_preserves_first_declarer_reason() {
     assert!(matches!(
         slot.prepare_same_slot_commit(
             CommitTarget::Running,
-            [NodeIdentity::new(&Default::default(), std::path::Path::new(""), &[]); 2],
+            [&NodeIdentity::new(&Default::default(), std::path::Path::new(""), &[]); 2],
             &lease_flag,
             &env,
             &opts,
@@ -2038,9 +1998,7 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier_v5_8() {
         stop: &CancellationToken,
         dns_hits: Arc<AtomicUsize>,
     ) -> Arc<Tunnel> {
-        let (_, _, tracker) = Attempt::new_for_unit(900, node_tasks);
-        let exit =
-            AttemptExit::for_start(slot.clone(), attempt.clone(), node_tasks.clone(), tracker);
+        let exit = AttemptExit::for_start(slot.clone(), attempt.clone(), node_tasks.clone());
         let start = Start {
             name: Arc::from("TAILSCALE"),
             config: "{}".into(),
@@ -2309,7 +2267,7 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier_v5_8() {
     slot_e.finish_close(4);
 }
 
-/// r14 #5 / r16 #5: Even AFTER Go `cts_stop` has already finished (`*receipt.done.borrow() == true`),
+/// r14 #5 / r16 #5: Even AFTER Go `cts_stop` has already finished,
 /// both `DirReceipts::wait_all_bounded()` (`Mesh::drained()`) and next-gen `DirReceipts::admit()`
 /// MUST stay `Poll::Pending` while either (a) a real `Via` carrier pump task or (b) a real `driver`/RX
 /// task inside the attempt's `node_tasks` scope has not exited yet, and complete immediately once released.
@@ -2416,18 +2374,19 @@ async fn stop_drained_and_next_admit_wait_for_via_pump_and_driver_after_go_stopp
     });
     let mut env = test_env();
     env.nodes = nodes.clone();
-    let (attempt_a, _node_tasks_a, _tracker_a) = Attempt::new(
+    let (attempt_a, _node_tasks_a) = Attempt::new(
         10,
         Arc::from("ts"),
         Some(Arc::from("PROXY")),
         Arc::new(ArcSwap::from_pointee(env)),
         &tracked.tasks,
     );
+    let (node_a_alive, node_a_gone) = std::sync::mpsc::channel::<()>();
     assert!(
         attempt_a
             .node
             .launch(|| Ok(ManagedNode::Stub {
-                _guard: Box::new(()),
+                _guard: Box::new(node_a_alive),
                 sent_packets: None,
                 dns: None,
             }))
@@ -2448,15 +2407,12 @@ async fn stop_drained_and_next_admit_wait_for_via_pump_and_driver_after_go_stopp
         .unwrap()
         .dispatch_on(&tracked.tasks);
 
-    // Wait until Go stop (`done`) is ALREADY true AND the Via pump task is parked in Drop!
-    let mut done_rx = attempt_a.receipt.done.clone();
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while !*done_rx.borrow() {
-            done_rx.changed().await.unwrap();
-        }
-    })
-    .await
-    .expect("Go CloseTicket must finish while Via pump is still exiting");
+    // Wait until Go stop has ALREADY finished AND the Via pump task is parked in Drop!
+    assert_eq!(
+        node_a_gone.recv_timeout(std::time::Duration::from_secs(2)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+        "Go CloseTicket must finish while Via pump is still exiting"
+    );
     pump_entered_rx
         .recv_timeout(std::time::Duration::from_secs(2))
         .expect("Via pump carrier did not reach Drop after stop cancel");
@@ -2495,7 +2451,7 @@ async fn stop_drained_and_next_admit_wait_for_via_pump_and_driver_after_go_stopp
         tracked.tasks.clone(),
     );
     let gen_env = GenerationEnv::new(test_env(), SockOpts::default());
-    let (mut attempt_b, node_tasks_b, node_tracker_b) = Attempt::new(
+    let (mut attempt_b, node_tasks_b) = Attempt::new(
         20,
         Arc::from("ts"),
         None,
@@ -2508,12 +2464,7 @@ async fn stop_drained_and_next_admit_wait_for_via_pump_and_driver_after_go_stopp
         lease: StartLease::Current,
     }));
     attempt_b.generation = 1;
-    let exit_b = AttemptExit::for_start(
-        slot_b.clone(),
-        attempt_b.clone(),
-        node_tasks_b.clone(),
-        node_tracker_b,
-    );
+    let exit_b = AttemptExit::for_start(slot_b.clone(), attempt_b.clone(), node_tasks_b.clone());
     let start_b = Start {
         name: Arc::from("ts"),
         config: "{}".into(),
@@ -2568,11 +2519,10 @@ async fn stop_drained_and_next_admit_wait_for_via_pump_and_driver_after_go_stopp
         .unwrap();
     closing_b.revoke();
     slot_b.finish_close(closing_b.id);
-    // Wait until Go handle (`MockNode`) has dropped and `done` is true while driver is still paused!
-    let mut done_b = attempt_b.receipt.done.clone();
+    // Wait until Go handle (`MockNode`) has dropped while driver is still paused!
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while !*done_b.borrow() {
-            done_b.changed().await.unwrap();
+        while !mock_state.dropped.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     })
     .await
@@ -2640,7 +2590,7 @@ async fn bridge_fail_before_ready_blocks_confirm_and_preserves_handover_sealed_v
     );
     let _ = slot_b.apply(SlotEvent::Adopt(frozen_a));
     let gen_env = GenerationEnv::new(test_env(), SockOpts::default());
-    let (mut b_attempt, node_tasks_b, node_tracker_b) = Attempt::new(
+    let (mut b_attempt, node_tasks_b) = Attempt::new(
         2,
         Arc::from("ts"),
         None,
@@ -2653,12 +2603,7 @@ async fn bridge_fail_before_ready_blocks_confirm_and_preserves_handover_sealed_v
         lease: StartLease::Current,
     }));
     b_attempt.generation = 1;
-    let exit_b = AttemptExit::for_start(
-        slot_b.clone(),
-        b_attempt.clone(),
-        node_tasks_b.clone(),
-        node_tracker_b,
-    );
+    let exit_b = AttemptExit::for_start(slot_b.clone(), b_attempt.clone(), node_tasks_b.clone());
     let (bridge_b, _desired) = Bridge::new(
         Start {
             name: Arc::from("ts"),
@@ -2962,4 +2907,105 @@ async fn undrained_netmap_does_not_leak_remembered_suffix_before_stage2_drain_f2
 
     attempt.revoke();
     slot.finish_close(1);
+}
+
+#[tokio::test]
+async fn drained_waits_for_a_receipt_recorded_while_it_waits_on_another() {
+    let receipts = DirReceipts::default();
+    let (first, first_token) = held_receipt();
+    receipts.record(&PathBuf::from("/tmp/drained-first"), first);
+    let mut drained = Box::pin(receipts.wait_all_bounded());
+    let mut pending = || {
+        let waker = Waker::noop();
+        drained
+            .as_mut()
+            .poll(&mut Context::from_waker(waker))
+            .is_pending()
+    };
+    assert!(pending());
+    let (second, second_token) = held_receipt();
+    receipts.record(&PathBuf::from("/tmp/drained-second"), second);
+    drop(first_token);
+    assert!(
+        pending(),
+        "drained() must wait for a receipt recorded while it waited on another"
+    );
+    drop(second_token);
+    assert!(!pending());
+}
+
+#[test]
+fn while_open_runs_only_on_an_open_node_and_holds_off_revocation() {
+    use crate::attempt::GateReject;
+
+    let node = NodeSlot::new_for_test(ManagedNode::Stub {
+        _guard: Box::new(()),
+        sent_packets: None,
+        dns: None,
+    });
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let reader = {
+        let node = node.clone();
+        std::thread::spawn(move || {
+            node.while_open(|| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                7
+            })
+        })
+    };
+    entered_rx.recv().unwrap();
+    let revoker = {
+        let node = node.clone();
+        std::thread::spawn(move || node.revoke())
+    };
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(
+        !revoker.is_finished(),
+        "revoke must wait for a running while_open closure"
+    );
+    release_tx.send(()).unwrap();
+    assert_eq!(reader.join().unwrap(), Ok(7));
+    revoker.join().unwrap();
+    assert_eq!(node.while_open(|| ()), Err(GateReject::Revoked));
+}
+
+#[test]
+fn wait_draining_hook_may_unregister_itself() {
+    use std::sync::atomic::AtomicUsize;
+
+    let receipts = DirReceipts::default();
+    let (held, token) = held_receipt();
+    receipts.record(&PathBuf::from("/tmp/hook-self-unregister"), held);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hook_receipts = receipts.clone();
+    let hook_calls = calls.clone();
+    receipts.set_on_wait_draining(Some(Arc::new(move |_: &TaskTracker| {
+        hook_calls.fetch_add(1, Ordering::SeqCst);
+        hook_receipts.set_on_wait_draining(None);
+    })));
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let waiter = receipts.clone();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut drained = std::pin::pin!(waiter.wait_all_bounded());
+            let pending = drained
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending();
+            done_tx.send(pending).unwrap();
+        });
+    });
+    assert_eq!(
+        done_rx.recv_timeout(std::time::Duration::from_secs(5)),
+        Ok(true),
+        "a wait-draining hook that unregisters itself must not deadlock settle"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    drop(token);
 }

@@ -5,7 +5,6 @@ use std::sync::{Arc, Mutex};
 use arc_swap::ArcSwap;
 use concord_common::sync::lock;
 use concord_common::{DialEnv, Tasks};
-use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tokio_util::task::task_tracker::TaskTrackerToken;
@@ -14,85 +13,54 @@ use crate::launch::ManagedNode;
 use crate::slot::{ExitReason, LifecycleReceipt, TailnetSlot};
 use crate::via::Via;
 
-// Field order is the release order when a failed thread spawn drops the payload unrun.
+// Field order is the release order: the receipt completes only after `cts_stop` returns, also
+// when a failed thread spawn drops the payload unrun.
 struct ClosePayload {
     node: Option<ManagedNode>,
-    done: watch::Sender<bool>,
     _scope_token: TaskTrackerToken,
 }
 
-fn run_close(payload: ClosePayload) {
-    let ClosePayload {
-        node,
-        done,
-        _scope_token,
-    } = payload;
-    drop(node);
-    let _ = done.send(true);
-}
-
-fn spawn_tsnet_stop(payload: ClosePayload) {
-    if let Err(err) = std::thread::Builder::new()
-        .name("tsnet-stop".into())
-        .spawn(move || run_close(payload))
-    {
-        tracing::error!(
-            "[Tailscale] failed to spawn tsnet-stop thread ({err}); stopped the node on the caller"
-        );
-    }
-}
-
 /// Owns the attempt's sole completion receipt and (once started) its `ManagedNode` handle so
-/// `drop(node)` (`cts_stop`) never runs inside a lock, and leaves the caller/Tokio-worker thread
-/// even if the target blocking pool is shut down and cancels the queued closure; only a failing
-/// OS thread spawn on top of that runs it in place.
+/// `drop(node)` (`cts_stop`) never runs inside a lock or on a Tokio worker: a dispatched ticket
+/// stops on a blocking worker, a dropped one (or one whose queued closure the shut-down pool
+/// drops) on a `tsnet-stop` thread, and only a failing thread spawn stops it in place.
 pub(crate) struct CloseTicket {
     payload: Option<ClosePayload>,
 }
 
 impl CloseTicket {
-    fn empty(tracker: &TaskTracker) -> (Self, LifecycleReceipt) {
-        let (done_tx, done_rx) = watch::channel(false);
-        (
-            Self {
-                payload: Some(ClosePayload {
-                    node: None,
-                    done: done_tx,
-                    _scope_token: tracker.token(),
-                }),
-            },
-            LifecycleReceipt::new(done_rx, tracker.clone()),
-        )
-    }
-
-    fn run(mut self) {
-        if let Some(payload) = self.payload.take() {
-            run_close(payload);
+    fn empty(tracker: &TaskTracker) -> Self {
+        Self {
+            payload: Some(ClosePayload {
+                node: None,
+                _scope_token: tracker.token(),
+            }),
         }
     }
 
-    /// Dispatches `cts_stop` onto a tracked blocking worker (falling back to `"tsnet-stop"` OS
-    /// thread via `Drop` if the blocking pool is shut down). An empty ticket (no Go handle was
-    /// started) completes its receipt immediately inline. Must be called off-lock.
+    /// Must be called off-lock. A ticket without a node completes its receipt in place.
     pub(crate) fn dispatch_on(mut self, tasks: &Tasks) {
-        if self.payload.as_ref().is_some_and(|p| p.node.is_none()) {
-            if let Some(payload) = self.payload.take() {
-                run_close(payload);
-            }
-            return;
+        if self.payload.as_ref().is_some_and(|p| p.node.is_some()) {
+            tasks.spawn_blocking(move || drop(self.payload.take()));
         }
-        tasks.spawn_blocking(move || self.run());
     }
 }
 
 impl Drop for CloseTicket {
     fn drop(&mut self) {
-        if let Some(payload) = self.payload.take() {
-            if payload.node.is_none() {
-                run_close(payload);
-            } else {
-                spawn_tsnet_stop(payload);
-            }
+        let Some(payload) = self.payload.take() else {
+            return;
+        };
+        if payload.node.is_none() {
+            return;
+        }
+        if let Err(err) = std::thread::Builder::new()
+            .name("tsnet-stop".into())
+            .spawn(move || drop(payload))
+        {
+            tracing::error!(
+                "[Tailscale] failed to spawn tsnet-stop thread ({err}); stopped the node on the caller"
+            );
         }
     }
 }
@@ -145,20 +113,18 @@ pub(crate) struct NodeSlot {
 }
 
 impl NodeSlot {
-    pub(crate) fn empty(tracker: &TaskTracker) -> (Arc<Self>, LifecycleReceipt) {
-        let (ticket, receipt) = CloseTicket::empty(tracker);
-        let slot = Arc::new(Self {
+    pub(crate) fn empty(tracker: &TaskTracker) -> Arc<Self> {
+        Arc::new(Self {
             rev: AtomicU64::new(0),
             inner: Mutex::new(NodeSlotInner {
                 stage: GateStage::Unstarted,
-                ticket: Some(ticket),
+                ticket: Some(CloseTicket::empty(tracker)),
             }),
             #[cfg(test)]
             before_gate_ffi: Mutex::new(None),
             #[cfg(test)]
             on_drain_contended: Mutex::new(None),
-        });
-        (slot, receipt)
+        })
     }
 
     #[cfg(test)]
@@ -179,10 +145,10 @@ impl NodeSlot {
     #[cfg(test)]
     pub(crate) fn new_for_test_with_receipt(node: ManagedNode) -> (Arc<Self>, LifecycleReceipt) {
         let tracker = TaskTracker::new();
-        let (slot, receipt) = Self::empty(&tracker);
+        let slot = Self::empty(&tracker);
         tracker.close();
         assert!(slot.launch(|| Ok(node)).is_ok());
-        (slot, receipt)
+        (slot, tracker)
     }
 
     /// Writes the slot's current view revision (`SeqCst`) under `SlotInner.state`; Gate 2/3 read
@@ -288,7 +254,15 @@ impl NodeSlot {
     /// Gate 3: checks `(Open, rev)` inside `NodeSlot.inner` before publishing a
     /// connected TCP stream or bound UDP session to the caller.
     pub(crate) fn admit_publish_rev(&self, rev: u64) -> Result<(), GateReject> {
-        self.admitted_node(&mut lock(&self.inner), rev).map(|_| ())
+        self.while_open(|| self.rev.load(Ordering::SeqCst) == rev)?
+            .then_some(())
+            .ok_or(GateReject::StaleRev)
+    }
+
+    /// Runs `f` under the gate while the node is open, so revocation waits for it. `f` may only
+    /// read the published view: no slot lock, no waiting.
+    pub(crate) fn while_open<R>(&self, f: impl FnOnce() -> R) -> Result<R, GateReject> {
+        lock(&self.inner).node().map(|_| f())
     }
 
     pub(crate) fn with_mut<R>(&self, f: impl FnOnce(&mut ManagedNode) -> R) -> io::Result<R> {
@@ -325,12 +299,12 @@ impl Attempt {
         via: Option<Arc<str>>,
         env: Arc<ArcSwap<DialEnv>>,
         tasks: &Tasks,
-    ) -> (Self, Tasks, TaskTracker) {
+    ) -> (Self, Tasks) {
         let stop = tasks.child_token();
-        let (node_tasks, node_tracker) = tasks.child_scope(stop.clone());
-        let (node, receipt) = NodeSlot::empty(&node_tracker);
+        let (node_tasks, receipt) = tasks.child_scope(stop.clone());
+        let node = NodeSlot::empty(&receipt);
         let conns = Arc::new(Via::new(name, via, env, node_tasks.clone()));
-        node_tracker.close();
+        receipt.close();
         (
             Self {
                 id,
@@ -341,7 +315,6 @@ impl Attempt {
                 receipt,
             },
             node_tasks,
-            node_tracker,
         )
     }
 
@@ -355,7 +328,9 @@ impl Attempt {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn new_for_unit(id: u64, tasks: &Tasks) -> (Self, Tasks, TaskTracker) {
         let env = Arc::new(ArcSwap::from_pointee(crate::testing::test_env()));
-        Self::new(id, Arc::from("ts"), None, env, tasks)
+        let (attempt, node_tasks) = Self::new(id, Arc::from("ts"), None, env, tasks);
+        let receipt = attempt.receipt.clone();
+        (attempt, node_tasks, receipt)
     }
 }
 
@@ -365,28 +340,21 @@ struct AttemptExitState {
     slot: TailnetSlot,
     attempt: Attempt,
     tasks: Tasks,
-    tracker: TaskTracker,
     drop_reason: ExitReason,
 }
 
 /// Sole teardown owner for one start attempt: constructed BEFORE `node_tasks.spawn(run_start(..))`
 /// and transferred synchronously into `supervise` inside `Launch::spawn_supervise`. Runs the
-/// shared 3-step teardown (declare if still Active -> off-lock revoke -> idempotent publish),
-/// dispatches the single `CloseTicket`, and closes the per-attempt `TaskTracker`.
+/// shared 3-step teardown (declare if still Active -> off-lock revoke -> idempotent publish)
+/// and dispatches the single `CloseTicket`.
 pub(crate) struct AttemptExit(Option<AttemptExitState>);
 
 impl AttemptExit {
-    pub(crate) fn for_start(
-        slot: TailnetSlot,
-        attempt: Attempt,
-        tasks: Tasks,
-        tracker: TaskTracker,
-    ) -> Self {
+    pub(crate) fn for_start(slot: TailnetSlot, attempt: Attempt, tasks: Tasks) -> Self {
         Self(Some(AttemptExitState {
             slot,
             attempt,
             tasks,
-            tracker,
             drop_reason: ExitReason::StartCancelled,
         }))
     }
@@ -406,7 +374,6 @@ impl AttemptExit {
         if let Some(ticket) = state.attempt.node.take_close_ticket() {
             ticket.dispatch_on(&state.tasks);
         }
-        state.tracker.close();
     }
 
     pub(crate) fn finish(mut self, reason: ExitReason) {

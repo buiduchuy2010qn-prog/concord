@@ -21,7 +21,7 @@ impl Mesh {
         &self,
         current: &CurrentState,
         canonical_dir: &Path,
-        identity: NodeIdentity,
+        identity: &NodeIdentity,
         make_store: impl FnOnce() -> Arc<SuffixStore>,
     ) -> (u64, TailnetSlot, Arc<StagedGuard>) {
         let epoch = current.epoch;
@@ -52,7 +52,7 @@ impl Mesh {
     async fn stage_persistent(
         &self,
         canonical_dir: &Path,
-        identity: NodeIdentity,
+        identity: &NodeIdentity,
         file: Arc<dyn StateFile>,
     ) -> (u64, TailnetSlot, Arc<StagedGuard>) {
         loop {
@@ -144,12 +144,12 @@ impl Mesh {
                 self.bind_candidate_locked(
                     &current,
                     &canonical_dir,
-                    identity,
+                    &identity,
                     SuffixStore::ephemeral,
                 )
             }
             SuffixBacking::Persistent(file) => {
-                self.stage_persistent(&canonical_dir, identity, file).await
+                self.stage_persistent(&canonical_dir, &identity, file).await
             }
         };
         let claims: Arc<dyn MeshClaims> = Arc::new(ScopedClaims::new(slot.clone()));
@@ -159,10 +159,7 @@ impl Mesh {
                 owner_id: self.inner.id,
                 epoch,
                 identity,
-                config: config.clone(),
                 state_dir: state_dir.to_path_buf(),
-                canonical_dir,
-                custom_root_cas: custom_root_cas.to_vec(),
                 slot,
                 guard,
             },

@@ -609,9 +609,7 @@ mod tests {
         node_tasks: &Tasks,
         stop: &CancellationToken,
     ) -> Arc<Tunnel> {
-        let (_, _, tracker) = Attempt::new_for_unit(999, node_tasks);
-        let exit =
-            AttemptExit::for_start(slot.clone(), attempt.clone(), node_tasks.clone(), tracker);
+        let exit = AttemptExit::for_start(slot.clone(), attempt.clone(), node_tasks.clone());
         let start = Start {
             name: Arc::from(TAILSCALE),
             config: "{}".into(),
@@ -1094,9 +1092,7 @@ mod tests {
         attempt: &Attempt,
         node_tasks: &Tasks,
     ) -> Arc<Bridge> {
-        let (_, _, tracker) = Attempt::new_for_unit(998, node_tasks);
-        let exit =
-            AttemptExit::for_start(slot.clone(), attempt.clone(), node_tasks.clone(), tracker);
+        let exit = AttemptExit::for_start(slot.clone(), attempt.clone(), node_tasks.clone());
         let start = Start {
             name: Arc::from(TAILSCALE),
             config: "{}".into(),

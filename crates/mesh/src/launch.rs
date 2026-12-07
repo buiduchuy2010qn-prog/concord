@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::inbox::RingRx;
 use super::slot::{ExitReason, SlotEvent, TailnetSlot, TunnelUpdate};
-use super::tunnel::{Bridge, DesiredStack, Start, Tunnel, VersionedTarget};
+use super::tunnel::{Bridge, DesiredStack, Start, StopRequest, Tunnel, VersionedTarget};
 pub(crate) use crate::attempt::{Attempt, AttemptExit, AttemptExitSlot, NodeSlot};
 
 const SWAP_GRACE: Duration = Duration::from_secs(5);
@@ -314,14 +314,13 @@ async fn await_control(
     }
 }
 
-/// Unconditional idempotent RAII fallback: if `ActiveStack` is dropped without completing
-/// `teardown`/`finish_supervise_exit` (e.g. mid-Phase-1 cancellation), detaches or installs
-/// deferred stop off-lock without blocking.
+/// Requests the stop when an `ActiveStack` is dropped without `teardown` (e.g. mid-Phase-1
+/// cancellation); other holders of the `Tunnel` may outlive it.
 struct StopOnDrop(Arc<Tunnel>);
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
-        self.0.request_stop();
+        drop(self.0.request_stop());
     }
 }
 
@@ -373,42 +372,48 @@ impl ActiveStack {
     }
 
     pub(super) async fn teardown(self, swap_grace: Duration) -> Option<Box<dyn DirectRx>> {
-        self.teardown_with(swap_grace, || {}).await
-    }
-
-    async fn teardown_with(
-        self,
-        swap_grace: Duration,
-        after_detach: impl FnOnce(),
-    ) -> Option<Box<dyn DirectRx>> {
         let deadline = tokio::time::Instant::now() + swap_grace;
-        let Self {
-            tunnel,
-            send,
-            send_done: _,
-            rx_return,
-            _stop_on_drop,
-        } = self;
-        if !tunnel.detach_until(deadline).await {
-            #[cfg(test)]
-            tunnel.bridge().notify_detach_timed_out();
-            tracing::warn!(
-                "[Tailscale]({}) Bridge inline borrow did not exit within {}s; deferring cleanup",
-                tunnel.bridge().name(),
-                swap_grace.as_secs()
-            );
-            tunnel.request_stop();
-            drop(rx_return);
-            after_detach();
+        if !self.detach(deadline, swap_grace).await {
             return None;
         }
-        tunnel.stop_now();
-        after_detach();
+        self.reclaim(deadline, swap_grace).await
+    }
+
+    /// Requests the stop and waits, until `deadline`, for in-flight inline borrows to exit and
+    /// the stop to fire. On timeout the cold task still fires it after the last borrow exits.
+    async fn detach(&self, deadline: tokio::time::Instant, swap_grace: Duration) -> bool {
+        let cold = match self.tunnel.request_stop() {
+            StopRequest::Fired => return true,
+            StopRequest::Draining(cold) => cold,
+            StopRequest::Repeated => return false,
+        };
+        match tokio::time::timeout_at(deadline, cold).await {
+            Ok(Ok(())) => return true,
+            Ok(Err(_)) => {}
+            Err(_) => {
+                #[cfg(test)]
+                self.tunnel.bridge().notify_detach_timed_out();
+            }
+        }
+        tracing::warn!(
+            "[Tailscale]({}) detach not confirmed within {}s; deferring cleanup",
+            self.tunnel.bridge().name(),
+            swap_grace.as_secs()
+        );
+        false
+    }
+
+    /// Waits, until `deadline`, for the send task, the driver and the returned ring.
+    async fn reclaim(
+        self,
+        deadline: tokio::time::Instant,
+        swap_grace: Duration,
+    ) -> Option<Box<dyn DirectRx>> {
         await_teardown(
-            tunnel.bridge().name(),
-            send,
-            tunnel.wait_driver_stopped_until(deadline),
-            rx_return,
+            self.tunnel.bridge().name(),
+            self.send,
+            self.tunnel.wait_driver_stopped_until(deadline),
+            self.rx_return,
             deadline,
             swap_grace,
         )
@@ -662,7 +667,7 @@ async fn finish_supervise_exit(
     slot: &TailnetSlot,
     bridge: &Bridge,
     generation: u64,
-    mut active: Option<ActiveStack>,
+    active: Option<ActiveStack>,
     swap_grace: Duration,
     exit_guard: AttemptExit,
     reason: ExitReason,
@@ -670,12 +675,15 @@ async fn finish_supervise_exit(
     if !matches!(reason, ExitReason::SupervisorDropped) {
         declare_supervise_fail(slot, bridge, generation, reason.clone());
     }
-    if let Some(old) = active.take() {
-        let _ = old
-            .teardown_with(swap_grace, || exit_guard.finish(reason))
-            .await;
-    } else {
+    let Some(old) = active else {
         exit_guard.finish(reason);
+        return;
+    };
+    let deadline = tokio::time::Instant::now() + swap_grace;
+    let detached = old.detach(deadline, swap_grace).await;
+    exit_guard.finish(reason);
+    if detached {
+        drop(old.reclaim(deadline, swap_grace).await);
     }
 }
 
@@ -1376,14 +1384,9 @@ pub(super) mod tests {
                 tracked.tasks.clone(),
             );
             let gen_env = GenerationEnv::new(test_env(), SockOpts::default());
-            let (mut attempt, node_tasks, node_tracker) = Attempt::new_for_unit(1, &tracked.tasks);
+            let (mut attempt, node_tasks, _) = Attempt::new_for_unit(1, &tracked.tasks);
             attempt.generation = 1;
-            let exit = AttemptExit::for_start(
-                slot.clone(),
-                attempt.clone(),
-                node_tasks.clone(),
-                node_tracker,
-            );
+            let exit = AttemptExit::for_start(slot.clone(), attempt.clone(), node_tasks.clone());
             let (bridge, _desired) = Bridge::new(
                 Start {
                     name: "ts".into(),
@@ -1495,7 +1498,7 @@ pub(super) mod tests {
         // single cancel tree must stop the driver, release `DirectRx`, empty `TaskTracker`,
         // fail the slot via `SupervisorExitGuard`, and drop the node + complete its receipt.
         tracked.token.cancel();
-        crate::slot_view::wait_stopped(vec![receipt.clone()], None).await;
+        crate::slot_view::wait_stopped(vec![receipt.clone()]).await;
         assert!(!h.slot.is_running());
         assert_eq!(
             h.slot.failed_reason().as_deref(),
@@ -1504,7 +1507,7 @@ pub(super) mod tests {
         assert!(tunnel.driver_finished());
         assert!(h.state.handover.rx_dropped.load(Ordering::SeqCst));
         assert!(h.state.dropped.load(Ordering::SeqCst));
-        assert!(*receipt.done.borrow());
+        assert!(receipt.is_empty());
         assert!(tracked.tracker.is_empty());
     }
 
@@ -1519,7 +1522,7 @@ pub(super) mod tests {
             tracked.tasks.clone(),
         );
         let gen_env = GenerationEnv::new(test_env(), SockOpts::default());
-        let (mut attempt, node_tasks, node_tracker) = Attempt::new_for_unit(1, &tracked.tasks);
+        let (mut attempt, node_tasks, _) = Attempt::new_for_unit(1, &tracked.tasks);
         let ApplyResult::Started { generation, .. } = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
             gen_env: gen_env.clone(),
@@ -1528,12 +1531,7 @@ pub(super) mod tests {
             panic!("expected Started");
         };
         attempt.generation = generation;
-        let exit = AttemptExit::for_start(
-            slot.clone(),
-            attempt.clone(),
-            node_tasks.clone(),
-            node_tracker,
-        );
+        let exit = AttemptExit::for_start(slot.clone(), attempt.clone(), node_tasks.clone());
         let start = Start {
             name: "ts".into(),
             config: String::new(),
@@ -1556,14 +1554,14 @@ pub(super) mod tests {
         })
         .unwrap();
         let receipt = attempt.receipt.clone();
-        crate::slot_view::wait_stopped(vec![receipt.clone()], None).await;
+        crate::slot_view::wait_stopped(vec![receipt.clone()]).await;
         assert!(!slot.is_running());
         assert_eq!(
             slot.failed_reason().as_deref(),
             Some("tailscale supervisor stopped")
         );
         assert!(state.dropped.load(Ordering::SeqCst));
-        assert!(*receipt.done.borrow());
+        assert!(receipt.is_empty());
         assert!(tracked.tracker.is_empty());
     }
 
@@ -1746,7 +1744,6 @@ pub(super) mod tests {
             sent_packets: None,
             dns: None,
         });
-        let receipt = receipt.done;
         let caller = std::thread::current().id();
 
         let ticket = slot.take_close_ticket().expect("node ticket");
@@ -1759,13 +1756,13 @@ pub(super) mod tests {
             drop_thread, caller,
             "node drop must NEVER run synchronously on the caller thread"
         );
-        assert!(!*receipt.borrow());
+        assert!(!receipt.is_empty());
         let _ = release_tx.send(());
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while !*receipt.borrow() && std::time::Instant::now() < deadline {
+        while !receipt.is_empty() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(*receipt.borrow(), "receipt did not flip true after drop");
+        assert!(receipt.is_empty(), "receipt did not complete after drop");
     }
 
     /// §13.7 ⑧.1 / ⑤.6a (r16 #4): when `Node` has no RX ring and never receives `Addrs` (stays
@@ -1784,7 +1781,7 @@ pub(super) mod tests {
             tracked.tasks.clone(),
         );
         let gen_env = GenerationEnv::new(test_env(), SockOpts::default());
-        let (mut attempt, node_tasks, node_tracker) = Attempt::new(
+        let (mut attempt, node_tasks) = Attempt::new(
             1,
             Arc::from("tailscale"),
             None,
@@ -1801,12 +1798,7 @@ pub(super) mod tests {
             other => panic!("expected Started, got {other:?}"),
         };
         attempt.generation = generation;
-        let exit = AttemptExit::for_start(
-            slot.clone(),
-            attempt.clone(),
-            node_tasks.clone(),
-            node_tracker,
-        );
+        let exit = AttemptExit::for_start(slot.clone(), attempt.clone(), node_tasks.clone());
         let start = Start {
             name: Arc::from("tailscale"),
             config: "{}".into(),
@@ -1984,7 +1976,7 @@ pub(super) mod tests {
         h.attempt.stop.cancel();
         tokio::time::timeout(
             SWAP_WAIT,
-            crate::slot_view::wait_stopped(vec![h.attempt.receipt.clone()], None),
+            crate::slot_view::wait_stopped(vec![h.attempt.receipt.clone()]),
         )
         .await
         .expect("attempt did not stop cleanly");
@@ -2079,6 +2071,12 @@ pub(super) mod tests {
                 !held_tunnel.usable(),
                 "parent cancel must mark held tunnel unusable immediately"
             );
+            if trigger_fail {
+                assert!(
+                    h.slot.is_running(),
+                    "the attempt (and Go stop) must not finish while Bridge::readable holds inline borrow"
+                );
+            }
             assert_eq!(
                 h.state.handover.closes.load(Ordering::SeqCst),
                 0,
@@ -2089,7 +2087,7 @@ pub(super) mod tests {
                 "DirectRx must NOT be returned/dropped while Bridge::readable holds inline borrow"
             );
             assert!(
-                !*receipt.done.borrow(),
+                !receipt.is_empty(),
                 "attempt receipt must NOT complete before Bridge::readable releases"
             );
 
@@ -2099,7 +2097,7 @@ pub(super) mod tests {
 
             tokio::time::timeout(
                 Duration::from_secs(2),
-                crate::slot_view::wait_stopped(vec![receipt.clone()], None),
+                crate::slot_view::wait_stopped(vec![receipt.clone()]),
             )
             .await
             .expect("attempt must drain cleanly after callback exits even with held Arc<Tunnel>");
@@ -2255,7 +2253,7 @@ pub(super) mod tests {
                 Trigger::AttemptStopFirst | Trigger::FailAndRevoke => {
                     tokio::time::timeout(
                         Duration::from_secs(2),
-                        crate::slot_view::wait_stopped(vec![receipt], None),
+                        crate::slot_view::wait_stopped(vec![receipt]),
                     )
                     .await
                     .expect("attempt must drain cleanly once callback exits");
@@ -2272,7 +2270,7 @@ pub(super) mod tests {
                     h.attempt.stop.cancel();
                     tokio::time::timeout(
                         Duration::from_secs(2),
-                        crate::slot_view::wait_stopped(vec![receipt], None),
+                        crate::slot_view::wait_stopped(vec![receipt]),
                     )
                     .await
                     .expect("swapped attempt must drain on stop");
@@ -2312,6 +2310,10 @@ pub(super) mod tests {
             h.bridge.set_on_detach_contended(move || {
                 let _ = contended_tx.try_send(());
             });
+            let (timed_out_tx, timed_out_rx) = std_mpsc::sync_channel(1);
+            h.bridge.set_on_detach_timed_out(move || {
+                let _ = timed_out_tx.try_send(());
+            });
 
             let b_cb = h.bridge.clone();
             let cb_thread = std::thread::spawn(move || b_cb.readable());
@@ -2338,6 +2340,9 @@ pub(super) mod tests {
             })
             .await
             .expect("detach timeout must report failure within bounded grace");
+            timed_out_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("teardown must wait for the stuck borrow until the shared deadline");
             assert!(started.elapsed() < Duration::from_secs(1));
 
             // While callback is STILL stuck after timeout:
@@ -2361,7 +2366,7 @@ pub(super) mod tests {
             assert!(
                 tokio::time::timeout(
                     Duration::from_millis(40),
-                    crate::slot_view::wait_stopped(vec![receipt.clone()], None),
+                    crate::slot_view::wait_stopped(vec![receipt.clone()]),
                 )
                 .await
                 .is_err(),
@@ -2375,7 +2380,7 @@ pub(super) mod tests {
 
             tokio::time::timeout(
                 Duration::from_secs(2),
-                crate::slot_view::wait_stopped(vec![receipt], None),
+                crate::slot_view::wait_stopped(vec![receipt]),
             )
             .await
             .expect("attempt must drain cleanly once lingering callback exits");

@@ -72,11 +72,6 @@ impl Authority {
     }
 }
 
-pub(crate) enum ActiveSub {
-    Starting,
-    Running { launch: Arc<Launch> },
-}
-
 pub(crate) enum SlotPhase {
     Staged {
         authority: Authority,
@@ -84,12 +79,12 @@ pub(crate) enum SlotPhase {
     Stopped {
         authority: Authority,
         claims: LiveClaims,
-        receipt: Option<LifecycleReceipt>,
     },
     Active {
         authority: Authority,
         attempt: Attempt,
-        sub: ActiveSub,
+        /// `None` while the node is still starting.
+        launch: Option<Arc<Launch>>,
         gen_env: GenerationEnv,
         tunnel_ver: u64,
         tunnel: TunnelState,
@@ -106,17 +101,14 @@ pub(crate) enum SlotPhase {
     Failed {
         authority: Authority,
         reason: String,
-        receipt: Option<LifecycleReceipt>,
         claims: FailedClaims,
     },
     Sealed {
         frozen: Arc<FrozenClaims>,
         reason: String,
-        receipt: Option<LifecycleReceipt>,
     },
     Retired {
         frozen: Arc<FrozenClaims>,
-        receipt: Option<LifecycleReceipt>,
     },
 }
 
@@ -149,13 +141,11 @@ impl SlotPhase {
                     .as_ref()
                     .map_or_else(String::new, |r| r.as_str().into()),
             ),
+            Self::Active { launch: None, .. } => {
+                ViewStatus::Simple(MeshState::Starting, String::new())
+            }
             Self::Active {
-                sub: ActiveSub::Starting,
-                ..
-            } => ViewStatus::Simple(MeshState::Starting, String::new()),
-            Self::Active {
-                sub: ActiveSub::Running { .. },
-                ..
+                launch: Some(_), ..
             } => ViewStatus::Digest,
             _ => ViewStatus::Simple(MeshState::Stopped, String::new()),
         }
@@ -332,11 +322,6 @@ impl StepOutcome {
         self.persist = persist;
         self
     }
-}
-
-pub(crate) enum TailnetReset {
-    Keep,
-    Reset,
 }
 
 pub(crate) fn advance_target_ver(cur_ver: &mut u64, target_ver: u64) -> bool {

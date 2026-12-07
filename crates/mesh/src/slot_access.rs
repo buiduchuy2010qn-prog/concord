@@ -115,7 +115,6 @@ impl TailnetSlot {
             SlotPhase::Stopped {
                 authority: Authority::Own,
                 claims: LiveClaims::Settled,
-                receipt: None,
             },
             PathBuf::new(),
             receipts,
@@ -295,7 +294,7 @@ impl TailnetSlot {
     pub(crate) fn prepare_same_slot_commit(
         &self,
         target: CommitTarget,
-        identities: [NodeIdentity; 2],
+        identities: [&NodeIdentity; 2],
         lease: &AtomicBool,
         env: &DialEnv,
         opts: &SockOpts,
@@ -351,13 +350,13 @@ impl TailnetSlot {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn starting_receipt(&self) -> Option<watch::Receiver<bool>> {
+    pub(crate) fn starting_receipt(&self) -> Option<LifecycleReceipt> {
         match &lock(&self.0.state).phase {
             SlotPhase::Active {
                 attempt,
-                sub: ActiveSub::Starting,
+                launch: None,
                 ..
-            } => Some(attempt.receipt.done.clone()),
+            } => Some(attempt.receipt.clone()),
             _ => None,
         }
     }
@@ -404,7 +403,7 @@ impl TailnetSlot {
     fn active_launch(&self) -> io::Result<(u64, Arc<Launch>)> {
         let state = self.lock_state();
         if let SlotPhase::Active {
-            sub: ActiveSub::Running { launch },
+            launch: Some(launch),
             ..
         } = &state.phase
         {
@@ -563,7 +562,7 @@ impl TailnetSlot {
     pub(crate) fn link_changed(&self, platform: &dyn Platform) {
         let launch = match &lock(&self.0.state).phase {
             SlotPhase::Active {
-                sub: ActiveSub::Running { launch },
+                launch: Some(launch),
                 ..
             } => Some(launch.clone()),
             _ => None,
@@ -671,7 +670,7 @@ impl TailnetSlot {
                     return Err(TunnelGenErr::Io(err));
                 }
                 match &state.phase {
-                    SlotPhase::Active { sub, tunnel, .. } => match tunnel {
+                    SlotPhase::Active { launch, tunnel, .. } => match tunnel {
                         TunnelState::Ready(t) if t.usable() => return Ok(t.clone()),
                         TunnelState::NeedsLogin(url) => {
                             return Err(TunnelGenErr::Io(io::Error::new(
@@ -679,10 +678,7 @@ impl TailnetSlot {
                                 format!("tailscale node needs login: visit {url}"),
                             )));
                         }
-                        _ => match sub {
-                            ActiveSub::Running { launch } => launch.last_complaint(),
-                            ActiveSub::Starting => None,
-                        },
+                        _ => launch.as_ref().and_then(|launch| launch.last_complaint()),
                     },
                     _ => None,
                 }

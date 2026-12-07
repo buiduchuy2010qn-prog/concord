@@ -23,7 +23,6 @@ concord-proxy = { workspace = true }
 concord-tsnet = { workspace = true }
 arc-swap = { workspace = true }
 async-trait = { workspace = true }
-aws-lc-rs = { workspace = true }
 base64 = { workspace = true }
 gotatun = { workspace = true }
 hickory-proto = { workspace = true }

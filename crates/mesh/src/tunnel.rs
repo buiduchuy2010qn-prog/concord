@@ -169,16 +169,25 @@ impl Bridge {
         self.inline.attach(stack)
     }
 
-    pub(super) fn finish_or_spawn_detach(self: &Arc<Self>, target: &Arc<Stack>, stop: StopHandle) {
+    /// Fires `stop` now if no inline borrow holds `target`, else returns the task that fires it
+    /// once they have all exited.
+    fn finish_or_spawn_detach(
+        self: &Arc<Self>,
+        target: &Arc<Stack>,
+        stop: StopHandle,
+    ) -> Option<tokio::task::JoinHandle<()>> {
         match self.inline.begin_detach(target) {
-            DetachStart::Detached => stop.fire(),
+            DetachStart::Detached => {
+                stop.fire();
+                None
+            }
             DetachStart::Draining => {
                 let bridge = self.clone();
-                self.tasks.spawn_to_end(async move {
+                Some(self.tasks.spawn_to_end_join(async move {
                     bridge.inline.wait_drained().await;
                     bridge.inline.finish_detach();
                     stop.fire();
-                });
+                }))
             }
         }
     }
@@ -399,8 +408,7 @@ pub(crate) struct Tunnel {
     launch_stop: CancellationToken,
     tearing_down: AtomicBool,
     driver: StackDriver,
-    /// Sole consumable stop owner (`send_stop` + `driver`), taken at most once across normal
-    /// teardown, timeout deferral, `StopOnDrop`, and `Tunnel::drop`.
+    /// Sole consumable stop owner (`send_stop` + `driver`), taken at most once by `request_stop`.
     stop_owner: Mutex<Option<StopHandle>>,
     #[cfg(test)]
     send_stop_obs: CancellationToken,
@@ -524,48 +532,22 @@ impl Tunnel {
         self.send_stop_obs.is_cancelled()
     }
 
-    fn take_stop(&self) -> Option<StopHandle> {
-        lock(&self.stop_owner).take()
-    }
-
-    /// Forbids new `Bridge` inline borrows and waits up to `deadline` for in-flight borrows to
-    /// exit before releasing `send_stop` or `driver`.
-    pub(super) async fn detach_until(&self, deadline: tokio::time::Instant) -> bool {
+    /// The only stop entry, and non-blocking: forbids new `Bridge` inline borrows and stops
+    /// `send_stop` and `driver` now if none is in flight, else returns the cold task that stops
+    /// them after the last one exits. Only the first call does anything.
+    pub(super) fn request_stop(&self) -> StopRequest {
         self.tearing_down.store(true, Ordering::Release);
-        match self.bridge.inline.begin_detach(&self.stack) {
-            DetachStart::Detached => true,
-            DetachStart::Draining => {
-                if tokio::time::timeout_at(deadline, self.bridge.inline.wait_drained())
-                    .await
-                    .is_ok()
-                {
-                    self.bridge.inline.finish_detach();
-                    true
-                } else {
-                    false
-                }
-            }
-        }
-    }
-
-    pub(super) fn stop_now(&self) {
-        if let Some(stop) = self.take_stop() {
-            stop.fire();
-        }
-    }
-
-    /// Non-blocking stop entry used by `Tunnel::drop`, `StopOnDrop`, a timed-out teardown and
-    /// tests: consumes the sole `StopHandle` (no-op if already taken), detaches immediately if
-    /// idle, or spawns a cold finisher task to stop after borrows drain.
-    pub(super) fn request_stop(&self) {
-        self.tearing_down.store(true, Ordering::Release);
-        if let Some(stop) = self.take_stop() {
-            self.bridge.finish_or_spawn_detach(&self.stack, stop);
+        let Some(stop) = lock(&self.stop_owner).take() else {
+            return StopRequest::Repeated;
+        };
+        match self.bridge.finish_or_spawn_detach(&self.stack, stop) {
+            None => StopRequest::Fired,
+            Some(cold) => StopRequest::Draining(cold),
         }
     }
 
     /// Awaits `Stopped::drop` confirmation (DirectRx close/return and TCP shutdown) up to
-    /// `deadline` after inline detach and `stop_now()` have completed.
+    /// `deadline` after the stop has fired.
     pub(super) async fn wait_driver_stopped_until(&self, deadline: tokio::time::Instant) -> bool {
         self.driver.wait_finished_until(deadline).await
     }
@@ -581,6 +563,14 @@ impl Tunnel {
 
     pub(super) fn admit_publish_rev(&self, rev: u64) -> Result<(), GateReject> {
         self.node.admit_publish_rev(rev)
+    }
+
+    #[expect(
+        dead_code,
+        reason = "the Gate 3 caller in outbound.rs lands with its migration"
+    )]
+    pub(super) fn while_open<R>(&self, f: impl FnOnce() -> R) -> Result<R, GateReject> {
+        self.node.while_open(f)
     }
 
     pub(super) async fn exchange_admitted(
@@ -643,9 +633,15 @@ impl Tunnel {
     }
 }
 
+pub(super) enum StopRequest {
+    Fired,
+    Draining(tokio::task::JoinHandle<()>),
+    Repeated,
+}
+
 impl Drop for Tunnel {
     fn drop(&mut self) {
-        self.request_stop();
+        drop(self.request_stop());
     }
 }
 
@@ -719,7 +715,7 @@ pub(crate) mod tests {
             tracked.tasks.clone(),
         );
         let gen_env = GenerationEnv::new(env, concord_common::SockOpts::default());
-        let (mut attempt, node_tasks, node_tracker) = Attempt::new_for_unit(1, &tracked.tasks);
+        let (mut attempt, node_tasks, _) = Attempt::new_for_unit(1, &tracked.tasks);
         let ApplyResult::Started { generation, .. } = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
             gen_env: gen_env.clone(),
@@ -728,12 +724,7 @@ pub(crate) mod tests {
             panic!("expected Started");
         };
         attempt.generation = generation;
-        let exit = AttemptExit::for_start(
-            slot.clone(),
-            attempt.clone(),
-            node_tasks.clone(),
-            node_tracker,
-        );
+        let exit = AttemptExit::for_start(slot.clone(), attempt.clone(), node_tasks.clone());
         let start = Start {
             name: "ts".into(),
             config: String::new(),
@@ -777,7 +768,7 @@ pub(crate) mod tests {
             tasks.clone(),
         );
         let gen_env = GenerationEnv::new(test_env(), concord_common::SockOpts::default());
-        let (mut attempt, node_tasks, node_tracker) = Attempt::new_for_unit(1, tasks);
+        let (mut attempt, node_tasks, _) = Attempt::new_for_unit(1, tasks);
         let ApplyResult::Started { generation, .. } = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
             gen_env: gen_env.clone(),
@@ -786,12 +777,7 @@ pub(crate) mod tests {
             panic!("expected Started");
         };
         attempt.generation = generation;
-        let exit = AttemptExit::for_start(
-            slot.clone(),
-            attempt.clone(),
-            node_tasks.clone(),
-            node_tracker,
-        );
+        let exit = AttemptExit::for_start(slot.clone(), attempt.clone(), node_tasks.clone());
         let start = Start {
             name: name.into(),
             config: String::new(),
@@ -1038,7 +1024,7 @@ pub(crate) mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("driver did not enter drain_batches");
 
-        // Poll production teardown future directly once to prove stop_now() already executed and
+        // Poll production teardown future directly once to prove the stop already fired and the
         // driver wait is genuinely Pending while drain_batches is running.
         let mut stop_fut = std::pin::pin!(active.teardown(Duration::from_secs(2)));
         let mut cx = Context::from_waker(Waker::noop());
@@ -1305,21 +1291,19 @@ pub(crate) mod tests {
         });
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
-        // After production `detach_until(deadline)` selects timeout and before `request_stop()`
-        // runs, release the last borrow so `in_flight` drains (`3 -> 1`) first.
+        // Right after teardown gives up waiting for the cold task, release the last borrow so
+        // `in_flight` drains (`3 -> 1`) while nothing but the cold task waits for it.
         let b_hook = Arc::downgrade(&bridge);
         let cb_done_rx = Arc::new(Mutex::new(cb_done_rx));
         bridge.set_on_detach_timed_out(move || {
             release_tx.send(()).unwrap();
             lock(&cb_done_rx)
                 .recv_timeout(Duration::from_secs(2))
-                .expect("last borrow did not finish before request_stop");
+                .expect("last borrow did not finish after the teardown timeout");
+            let bridge = b_hook.upgrade().expect("bridge alive during teardown");
             assert!(
-                b_hook
-                    .upgrade()
-                    .expect("bridge alive during teardown")
-                    .is_inline_drained(),
-                "last borrow must have drained in_flight before request_stop"
+                bridge.is_inline_drained() || bridge.is_inline_idle(),
+                "last borrow must have drained in_flight"
             );
         });
 

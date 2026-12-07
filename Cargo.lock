@@ -1236,7 +1236,6 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "async-trait",
- "aws-lc-rs",
  "base64 0.23.1",
  "concord-common",
  "concord-config",

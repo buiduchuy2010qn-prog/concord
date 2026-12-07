@@ -1481,6 +1481,12 @@ async fn inbound_https_forward_uses_installed_trust_and_ignores_failed_candidate
 
     let (engine, proxy_port, home) =
         running(&yaml_with_cert(&pem1, "rules:\n  - MATCH,DIRECT\n")).await;
+    // The engine reads the OS roots once, at its first handshake. With every engine of a full run
+    // reading them at once that took over 5 s, which the GETs' budget is not meant to measure.
+    let trust = engine.shared.trust.for_custom(Vec::new());
+    tokio::task::spawn_blocking(move || trust.anchors().len())
+        .await
+        .unwrap();
 
     let ok1 = proxy_https_get("first install, CA 1", proxy_port, p1, &seen1).await;
     assert!(

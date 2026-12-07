@@ -20,8 +20,8 @@ pub(crate) use crate::slot_view::{
     TunnelUpdate, ViewPermit, ViewStatus,
 };
 use crate::slot_view::{
-    ActiveSub, ClaimsState, ClosePlan, FailedClaims, LiveClaims, NodeIdentity, SlotEffect,
-    SlotPhase, StepOutcome, TailnetReset, TunnelState, advance_target_ver, bump_watch,
+    ClaimsState, ClosePlan, FailedClaims, LiveClaims, NodeIdentity, SlotEffect, SlotPhase,
+    StepOutcome, TunnelState, advance_target_ver, bump_watch,
 };
 use crate::tailnet::{Snapshot, Tailnet};
 use crate::tunnel::Tunnel;
@@ -153,13 +153,6 @@ impl SlotState {
 
     /// Single helper advancing generation and optionally inheriting suffixes onto a fresh `Tailnet`
     /// purely in memory (zero disk I/O under slot lock).
-    fn advance_generation(&mut self, reset: TailnetReset) {
-        self.generation = self.generation.wrapping_add(1);
-        if matches!(reset, TailnetReset::Reset) {
-            self.tailnet = self.tailnet.reset_preserving_suffixes();
-        }
-    }
-
     /// Single helper settling `Failed { PendingRestart }` when the last staged lease ends.
     fn maybe_settle_pending(&mut self) -> bool {
         if self.staged_leases == 0
@@ -188,33 +181,22 @@ impl SlotState {
     /// Tears down the currently held `Active` or `Closing` attempt (if any), records its shutdown
     /// receipt in `DirReceipts` using the pre-canonicalized dir key (zero FS syscalls), and
     /// returns any stop token + launch handle to cancel and drop off-lock.
-    fn teardown_phase(
-        &mut self,
-    ) -> (
-        Option<LifecycleReceipt>,
-        Option<CancellationToken>,
-        Option<Arc<Launch>>,
-    ) {
+    fn teardown_phase(&mut self) -> (Option<CancellationToken>, Option<Arc<Launch>>) {
         let (attempt, launch) = match self.take_phase() {
-            SlotPhase::Active { attempt, sub, .. } => {
-                let launch = match sub {
-                    ActiveSub::Starting => None,
-                    ActiveSub::Running { launch } => Some(launch),
-                };
-                (attempt, launch)
-            }
+            SlotPhase::Active {
+                attempt, launch, ..
+            } => (attempt, launch),
             SlotPhase::Closing {
                 attempt, launch, ..
             } => (attempt, launch),
-            SlotPhase::Failed { receipt, .. }
-            | SlotPhase::Stopped { receipt, .. }
-            | SlotPhase::Sealed { receipt, .. }
-            | SlotPhase::Retired { receipt, .. } => return (receipt, None, None),
-            SlotPhase::Staged { .. } => return (None, None, None),
+            SlotPhase::Failed { .. }
+            | SlotPhase::Stopped { .. }
+            | SlotPhase::Sealed { .. }
+            | SlotPhase::Retired { .. }
+            | SlotPhase::Staged { .. } => return (None, None),
         };
-        self.receipts
-            .record(&self.canonical_dir, attempt.receipt.clone());
-        (Some(attempt.receipt), Some(attempt.stop), launch)
+        self.receipts.record(&self.canonical_dir, attempt.receipt);
+        (Some(attempt.stop), launch)
     }
 
     fn plan_close(&self, target: ClosingTarget) -> ClosePlan {
@@ -269,16 +251,12 @@ impl SlotState {
             let SlotPhase::Active {
                 authority,
                 attempt,
-                sub,
+                launch,
                 claims,
                 ..
             } = self.take_phase()
             else {
                 unreachable!()
-            };
-            let launch = match sub {
-                ActiveSub::Starting => None,
-                ActiveSub::Running { launch } => Some(launch),
             };
             let out = attempt.clone();
             self.phase = SlotPhase::Closing {
@@ -346,13 +324,11 @@ impl SlotState {
         else {
             unreachable!()
         };
-        self.receipts
-            .record(&self.canonical_dir, attempt.receipt.clone());
-        let receipt = Some(attempt.receipt);
+        self.receipts.record(&self.canonical_dir, attempt.receipt);
         self.phase = match plan {
             ClosePlan::Retired(frozen) => {
                 return self
-                    .enter_retired(frozen, receipt)
+                    .enter_retired(frozen)
                     .1
                     .with_teardown(Some(attempt.stop), launch);
             }
@@ -363,14 +339,9 @@ impl SlotState {
                 SlotPhase::Sealed {
                     frozen,
                     reason: msg,
-                    receipt,
                 }
             }
-            ClosePlan::Stopped(authority) => SlotPhase::Stopped {
-                authority,
-                claims,
-                receipt,
-            },
+            ClosePlan::Stopped(authority) => SlotPhase::Stopped { authority, claims },
             ClosePlan::Failed(kept) => {
                 let failed_claims = if self.staged_leases > 0 {
                     self.tailnet.set_pending_restart();
@@ -385,7 +356,6 @@ impl SlotState {
                 SlotPhase::Failed {
                     authority: kept,
                     reason: msg,
-                    receipt,
                     claims: failed_claims,
                 }
             }
@@ -411,7 +381,7 @@ impl SlotState {
     fn prepare_same_slot_commit(
         &mut self,
         target: CommitTarget,
-        [current, candidate]: [NodeIdentity; 2],
+        [current, candidate]: [&NodeIdentity; 2],
         lease: &AtomicBool,
         env: &DialEnv,
         opts: &SockOpts,
@@ -468,20 +438,16 @@ impl SlotState {
         if self.phase.rejects_entry() {
             return StepOutcome::rejected();
         }
-        let reset = if matches!(
+        let reset_tailnet = !matches!(
             self.phase,
             SlotPhase::Staged { .. }
                 | SlotPhase::Stopped {
                     claims: LiveClaims::Unsettled,
                     ..
                 }
-        ) {
-            TailnetReset::Keep
-        } else {
-            TailnetReset::Reset
-        };
+        );
         let authority = self.phase.authority();
-        let authority = if matches!(reset, TailnetReset::Reset) {
+        let authority = if reset_tailnet {
             let frozen = self.freeze();
             let origin = match authority {
                 Authority::Guarded { origin, .. } => origin,
@@ -491,14 +457,17 @@ impl SlotState {
         } else {
             authority
         };
-        let (_prev_rx, stop_launch, dropped_launch) = self.teardown_phase();
-        self.advance_generation(reset);
+        let (stop_launch, dropped_launch) = self.teardown_phase();
+        self.generation = self.generation.wrapping_add(1);
+        if reset_tailnet {
+            self.tailnet = self.tailnet.reset_preserving_suffixes();
+        }
         let mut attempt = req.attempt;
         attempt.generation = self.generation;
         self.phase = SlotPhase::Active {
             authority,
             attempt,
-            sub: ActiveSub::Starting,
+            launch: None,
             gen_env: req.gen_env,
             tunnel_ver: 0,
             tunnel: TunnelState::Starting,
@@ -523,7 +492,7 @@ impl SlotState {
             SlotPhase::Active {
                 authority,
                 attempt,
-                sub: ActiveSub::Starting,
+                launch: None,
                 gen_env,
                 tunnel_ver,
                 tunnel,
@@ -532,7 +501,7 @@ impl SlotState {
                 self.phase = SlotPhase::Active {
                     authority,
                     attempt,
-                    sub: ActiveSub::Running { launch },
+                    launch: Some(launch),
                     gen_env,
                     tunnel_ver,
                     tunnel,
@@ -614,12 +583,8 @@ impl SlotState {
             ClaimsState::Settled | ClaimsState::Frozen => LiveClaims::Settled,
         };
         let authority = self.phase.authority();
-        let (receipt, stop_launch, dropped_launch) = self.teardown_phase();
-        self.phase = SlotPhase::Stopped {
-            authority,
-            claims,
-            receipt,
-        };
+        let (stop_launch, dropped_launch) = self.teardown_phase();
+        self.phase = SlotPhase::Stopped { authority, claims };
         StepOutcome::plain(ApplyResult::Applied, SlotEffect::RepublishAndNotify)
             .with_teardown(stop_launch, dropped_launch)
     }
@@ -639,10 +604,7 @@ impl SlotState {
         if !self.phase.is_sealed_terminal() || !self.consume_lease(lease) {
             return StepOutcome::rejected();
         }
-        let SlotPhase::Sealed {
-            frozen, receipt, ..
-        } = self.take_phase()
-        else {
+        let SlotPhase::Sealed { frozen, .. } = self.take_phase() else {
             unreachable!()
         };
         self.tailnet = self.tailnet.reset_preserving_suffixes();
@@ -652,19 +614,13 @@ impl SlotState {
                 origin: GuardOrigin::Handover,
             },
             claims: LiveClaims::Unsettled,
-            receipt,
         };
         StepOutcome::plain(ApplyResult::Applied, SlotEffect::RepublishAndNotify)
     }
 
-    fn enter_retired(
-        &mut self,
-        frozen: Arc<FrozenClaims>,
-        receipt: Option<LifecycleReceipt>,
-    ) -> (Arc<FrozenClaims>, StepOutcome) {
+    fn enter_retired(&mut self, frozen: Arc<FrozenClaims>) -> (Arc<FrozenClaims>, StepOutcome) {
         self.phase = SlotPhase::Retired {
             frozen: frozen.clone(),
-            receipt,
         };
         (
             frozen,
@@ -686,8 +642,8 @@ impl SlotState {
             } => frozen.clone(),
             _ => self.freeze(),
         };
-        let (receipt, stop_launch, dropped_launch) = self.teardown_phase();
-        let (frozen, outcome) = self.enter_retired(frozen, receipt);
+        let (stop_launch, dropped_launch) = self.teardown_phase();
+        let (frozen, outcome) = self.enter_retired(frozen);
         (frozen, outcome.with_teardown(stop_launch, dropped_launch))
     }
 

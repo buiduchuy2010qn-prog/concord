@@ -2708,7 +2708,7 @@ async fn register_launch_rejection_blocks_second_starter_until_old_node_drop_com
         .active_starting_receipt()
         .expect("attempt 1 must have a Starting receipt while blocked in starter 1");
     assert!(
-        !*start1_rx.borrow(),
+        !start1_rx.is_empty(),
         "attempt 1 Starting receipt must be unfinished while starter 1 is running"
     );
     let bridge1 = lock(&bridge1_slot).as_ref().unwrap().clone();
@@ -2716,9 +2716,9 @@ async fn register_launch_rejection_blocks_second_starter_until_old_node_drop_com
     let rt1 = engine.runtime().unwrap();
     let (hold_reconcile, reload) = pause_setup_after_stage(&engine).await;
 
-    // Signal EVERY `watch::Receiver<bool>` channel on which StartTask 2 parks in `wait_stopped`.
+    // Signal EVERY receipt on which StartTask 2 parks in `DirReceipts::admit`.
     let (wait_draining_tx, wait_draining_rx) =
-        std::sync::mpsc::channel::<tokio::sync::watch::Receiver<bool>>();
+        std::sync::mpsc::channel::<tokio_util::task::TaskTracker>();
     engine
         .shared
         .mesh
@@ -2733,7 +2733,7 @@ async fn register_launch_rejection_blocks_second_starter_until_old_node_drop_com
         .recv_timeout(Duration::from_secs(2))
         .expect("attempt 1 supervisor did not dispatch BlockingDrop after Exited cancelled stop");
     assert!(
-        !*start1_rx.borrow(),
+        !start1_rx.is_empty(),
         "unified attempt 1 receipt must stay unfinished while BlockingDrop is held"
     );
 
@@ -2754,12 +2754,12 @@ async fn register_launch_rejection_blocks_second_starter_until_old_node_drop_com
         .recv_timeout(Duration::from_secs(2))
         .expect("second StartTask did not reach Poll::Pending on start1_rx in wait_stopped");
     assert!(
-        pending_rx.same_channel(&start1_rx),
+        tokio_util::task::TaskTracker::ptr_eq(&pending_rx, &start1_rx),
         "second StartTask must wait directly on attempt 1's unified CloseTicket receipt"
     );
     engine.shared.mesh.set_on_wait_draining_hook(None);
     assert!(
-        !*start1_rx.borrow(),
+        !start1_rx.is_empty(),
         "attempt 1 receipt must stay Pending while BlockingDrop release barrier is unreleased"
     );
     assert!(
