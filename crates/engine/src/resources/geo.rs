@@ -750,10 +750,19 @@ mod tests {
         // Declared first, so that a failing test drops `held` before this waits for the install.
         let host = tokio::runtime::Runtime::new().unwrap();
         let held = hold_registry(&store, dir.path().join("held"));
+        let holders = Arc::strong_count(&store);
         host.block_on(async {
             let claim = geo.claim(GeoFile::GeoSite).unwrap();
             geo.spawn_update(claim, Arc::new(Body(site("CN", "b.cn"))));
-            running(&tasks, 2).await;
+            // The install takes its own handle on the store on the blocking thread it runs on and
+            // keeps it while the held registry stops it, so a new holder means it has begun.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while Arc::strong_count(&store) == holders {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the install did not begin");
         });
         host.shutdown_timeout(Duration::from_millis(100));
         assert_eq!(events.take(), [ResourcePhase::Updating]);

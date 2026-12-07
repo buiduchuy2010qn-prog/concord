@@ -19,7 +19,7 @@ use concord_common::{InboundKind, Tasks};
 use concord_inbound::{
     ListenError, ListenSpec, ListenerId, Listeners, NamedListener, ProxyAuth, Service,
 };
-use concord_test_support::free_port;
+use concord_test_support::port_to_bind_later;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::watch;
@@ -65,7 +65,7 @@ fn loopback(port: u16) -> SocketAddr {
 
 #[tokio::test]
 async fn a_named_listener_takes_its_new_service_on_the_socket_it_kept() {
-    let addr = loopback(free_port());
+    let addr = loopback(port_to_bind_later());
     let (listeners, fake) = (Listeners::new(), Fake::echo());
     assert!(
         apply(&listeners, vec![named("side", addr, socks())], &fake)
@@ -99,7 +99,7 @@ async fn a_named_listener_takes_its_new_service_on_the_socket_it_kept() {
 async fn a_named_port_that_could_not_bind_is_tried_again_and_its_neighbour_runs() {
     let taken = StdListener::bind("127.0.0.1:0").unwrap();
     let busy = taken.local_addr().unwrap();
-    let free = loopback(free_port());
+    let free = loopback(port_to_bind_later());
     let (listeners, fake) = (Listeners::new(), Fake::echo());
     let wanted = || vec![named("busy", busy, socks()), named("free", free, socks())];
 
@@ -116,7 +116,7 @@ async fn a_named_port_that_could_not_bind_is_tried_again_and_its_neighbour_runs(
 
 #[tokio::test]
 async fn stopping_releases_every_named_port() {
-    let addr = loopback(free_port());
+    let addr = loopback(port_to_bind_later());
     let (listeners, fake) = (Listeners::new(), Fake::echo());
     assert!(
         apply(&listeners, vec![named("side", addr, socks())], &fake)
@@ -130,7 +130,7 @@ async fn stopping_releases_every_named_port() {
 
 #[tokio::test]
 async fn a_listener_listed_twice_runs_once_and_its_port_is_still_released() {
-    let addr = loopback(free_port());
+    let addr = loopback(port_to_bind_later());
     let (listeners, fake) = (Listeners::new(), Fake::echo());
     let tunnel = |addr| NamedListener {
         id: ListenerId::Tunnel(format!("tcp,{addr},example.com:80").into()),
@@ -274,7 +274,7 @@ async fn udp_roundtrip(addr: SocketAddr, payload: &[u8]) -> Vec<u8> {
 #[tokio::test]
 async fn an_endpoint_keeps_its_socket_on_compatible_reload_rebinds_on_change_and_releases_on_stop()
 {
-    let addr = loopback(free_port());
+    let addr = loopback(port_to_bind_later());
     let starts = Arc::new(AtomicUsize::new(0));
     let alt_starts = Arc::new(AtomicUsize::new(0));
     let (listeners, fake) = (Listeners::new(), Fake::echo());

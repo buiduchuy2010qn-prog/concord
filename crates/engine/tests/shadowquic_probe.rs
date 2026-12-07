@@ -25,6 +25,7 @@ use concord_common::sync::lock;
 use concord_common::{CoreEvent, CoreOptions, EventSink};
 use concord_engine::{Engine, EngineConfig, SetupRequest};
 use concord_platform::NativePlatform;
+use concord_test_support::port_to_bind_later;
 
 struct Quiet;
 
@@ -206,24 +207,6 @@ async fn start_udp_echo_upstream() -> SocketAddr {
     addr
 }
 
-async fn free_udp_port() -> u16 {
-    UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-async fn free_tcp_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 fn shadowquic_listener_yaml(
     name: &str,
     port: u16,
@@ -245,7 +228,7 @@ async fn start_concord_engine(
     let mut yaml = String::from("listeners:\n");
     let mut addrs = Vec::new();
     for (idx, (upstream, limit)) in upstreams.iter().enumerate() {
-        let port = free_udp_port().await;
+        let port = port_to_bind_later();
         addrs.push(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
         yaml.push_str(&shadowquic_listener_yaml(
             &format!("sq-{idx}"),
@@ -283,13 +266,13 @@ async fn start_peer_binary(
     dir: &Path,
     upstreams: &[(SocketAddr, u64)],
 ) -> (Peer, Vec<SocketAddr>) {
-    let ready_port = free_tcp_port().await;
+    let ready_port = port_to_bind_later();
     let mut yaml = format!(
         "log-level: warning\nlisteners:\n  - {{name: ready, type: socks, listen: 127.0.0.1, port: {ready_port}}}\n"
     );
     let mut addrs = Vec::new();
     for (idx, (upstream, limit)) in upstreams.iter().enumerate() {
-        let port = free_udp_port().await;
+        let port = port_to_bind_later();
         addrs.push(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
         yaml.push_str(&shadowquic_listener_yaml(
             &format!("sq-{idx}"),
@@ -394,7 +377,7 @@ async fn run_concord_shadowquic_client(
     echo: SocketAddr,
 ) -> Result<Vec<u8>, String> {
     let dir = tempfile::tempdir().unwrap();
-    let mixed = free_tcp_port().await;
+    let mixed = port_to_bind_later();
     let yaml = format!(
         "listeners:\n\
          \x20 - {{name: in, type: socks, listen: 127.0.0.1, port: {mixed}, proxy: out}}\n\
@@ -936,8 +919,8 @@ async fn shadowquic_throughput_sanity_vs_mihomo() {
     let (_c_srv, c_addrs) =
         start_peer_binary(&desktop_bin, &["run"], c_dir.path(), &[(udp_echo, 0)]).await;
 
-    let m_socks = free_tcp_port().await;
-    let c_socks = free_tcp_port().await;
+    let m_socks = port_to_bind_later();
+    let c_socks = port_to_bind_later();
     let cli_yaml = format!(
         "log-level: warning\n\
          listeners:\n\

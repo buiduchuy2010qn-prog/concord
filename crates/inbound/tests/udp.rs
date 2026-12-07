@@ -491,7 +491,7 @@ async fn reusing_client_udp_endpoint_in_new_association_gets_new_conn_and_user()
 async fn named_socks_listener_with_udp_disabled_rejects_udp_associate() {
     let listeners = concord_inbound::Listeners::new();
     let fake = Fake::echo();
-    let bind: SocketAddr = format!("127.0.0.1:{}", concord_test_support::free_port())
+    let bind: SocketAddr = format!("127.0.0.1:{}", concord_test_support::port_to_bind_later())
         .parse()
         .unwrap();
     let named = concord_inbound::NamedListener {

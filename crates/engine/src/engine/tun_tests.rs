@@ -5,6 +5,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use concord_test_support::port_to_bind_later;
 use concord_tun::route::Op;
 use concord_tun::route::fake::{Gate, Recorder};
 use concord_tun::testing::start_fake;
@@ -133,9 +134,7 @@ fn inherited() -> InheritedTun {
 /// whose slot holds a device that stops at its first route delete, so the next close waits there
 /// until `release`. Desktop would close an adopted device on start for its own `tun` section.
 async fn set_up_with_held_close() -> (Arc<super::Engine>, u16, TempDir, Finished, Arc<Gate>) {
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = free.local_addr().unwrap().port();
-    drop(free);
+    let port = port_to_bind_later();
     let (engine, home) =
         android_initialized(&format!("mixed-port: {port}\nrules:\n  - MATCH,DIRECT\n")).await;
     engine.setup(setup_request()).await.unwrap();

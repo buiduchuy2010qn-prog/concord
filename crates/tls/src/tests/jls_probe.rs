@@ -252,12 +252,7 @@ async fn start_peer(
     let mut config = format!("log-level: {level}\nipv6: false\nlisteners:\n");
     let mut addrs = Vec::new();
     for (index, (dest, rate_limit)) in dests.iter().enumerate() {
-        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = concord_test_support::port_to_bind_later();
         addrs.push(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
         let _ = writeln!(
             config,

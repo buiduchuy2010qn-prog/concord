@@ -55,14 +55,6 @@ fn b64(bytes: &[u8]) -> String {
     STANDARD.encode(bytes)
 }
 
-fn free_udp_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 fn dns_answer(query: &[u8]) -> Option<Vec<u8>> {
     let request = Message::from_vec(query).ok()?;
     let mut reply = Message::response(request.metadata.id, request.metadata.op_code);
@@ -82,7 +74,6 @@ fn dns_answer(query: &[u8]) -> Option<Vec<u8>> {
 async fn server(client_public: PublicKey) -> Server {
     let secret = secret(1);
     let public = PublicKey::from(&secret);
-    let port = free_udp_port();
     let wired = Stack::start(
         &StackConfig {
             addrs: vec![SERVER_TUNNEL_IP.into()],
@@ -99,12 +90,13 @@ async fn server(client_public: PublicKey) -> Server {
     let device = DeviceBuilder::new()
         .with_default_udp()
         .with_ip_pair(wired.send, wired.recv)
-        .with_listen_port(port)
+        .with_listen_port(0)
         .with_private_key(secret)
         .with_peer(peer)
         .build()
         .await
         .unwrap();
+    let port = device.read(async |device| device.listen_port()).await;
     Server {
         _device: device,
         _stack: wired.stack,
@@ -406,7 +398,7 @@ async fn talks_to_wireguard_go() {
     let binary = concord_test_support::peer("CONCORD_WGSERVER");
     let server_public = PublicKey::from(&secret(1));
     for (name, psk) in [("plain", None), ("psk", Some([5u8; 32]))] {
-        let port = free_udp_port();
+        let port = concord_test_support::port_to_bind_later();
         let mut command = Command::new(&binary);
         command
             .arg(hex::encode([1u8; 32]))

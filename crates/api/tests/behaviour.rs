@@ -3000,7 +3000,7 @@ rules:
 #[tokio::test]
 async fn a_shutdown_whose_caller_goes_away_still_tears_down_before_core_init() {
     let rig = Rig::new().await;
-    let port = free_port();
+    let port = port_to_bind_later();
     rig.write_config(&format!(
         "mixed-port: {port}\nbind-address: 127.0.0.1\nrules:\n  - MATCH,DIRECT\n"
     ));

@@ -4,6 +4,7 @@
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
+use concord_test_support::port_to_bind_later;
 use futures_util::FutureExt;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -159,7 +160,22 @@ async fn a_shutdown_dropped_while_an_init_waits_still_ends_that_lifetime() {
         engine.state.try_lock().is_err()
     })
     .await;
-    let init = init_behind_commit(&engine, home.path(), 0).await;
+    // Polled here, not spawned: a pending first poll that has cloned the config has queued for it,
+    // ahead of the teardown the shutdown below queues.
+    let holders = Arc::strong_count(&engine.state);
+    let mut init = Box::pin({
+        let engine = engine.clone();
+        let home = home.path().to_str().unwrap().to_string();
+        async move { engine.init_async(&home, 0).await }
+    });
+    let first_init_poll = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(init.as_mut(), cx))
+    })
+    .await;
+    assert!(
+        first_init_poll.is_pending() && Arc::strong_count(&engine.state) > holders,
+        "the init did not queue for the config the setup holds"
+    );
 
     let mut shutdown = Box::pin(engine.shutdown());
     let first_poll = std::future::poll_fn(|cx| {
@@ -171,7 +187,7 @@ async fn a_shutdown_dropped_while_an_init_waits_still_ends_that_lifetime() {
 
     drop(held);
     timeout(PATIENCE, setup).await.unwrap().unwrap().unwrap();
-    timeout(PATIENCE, init).await.unwrap().unwrap().unwrap();
+    timeout(PATIENCE, init).await.unwrap().unwrap();
     until(
         "the dropped shutdown did not end the lifetime once the init settled",
         || engine.lifetime.stage() == Stage::Closed,
@@ -256,9 +272,7 @@ async fn a_setup_whose_caller_goes_away_still_hands_its_callback_the_installed_l
 #[expect(clippy::disallowed_methods, reason = "a client outside the core")]
 async fn an_update_whose_caller_goes_away_still_moves_the_listener() {
     let (engine, _, _home) = running("rules:\n  - MATCH,DIRECT\n").await;
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = free.local_addr().unwrap().port();
-    drop(free);
+    let port = port_to_bind_later();
     let (level_tx, level_rx) = oneshot::channel();
     let on_committed: OnCommitted = Box::new(move |outcome| {
         if let Outcome::Installed { general } = outcome {

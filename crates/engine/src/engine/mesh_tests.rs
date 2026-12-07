@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use concord_common::mesh::{MeshClaims, NameClaim};
 use concord_common::{Address, CoreError};
 use concord_dns::{RESPECT_RULES, UpstreamDialer, UpstreamTunnel};
-use concord_test_support::tcp_echo;
+use concord_test_support::{port_to_bind_later, tcp_echo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::Semaphore;
@@ -63,8 +63,9 @@ pub(super) async fn closing() -> (u16, Arc<AtomicUsize>) {
     let reached = Arc::new(AtomicUsize::new(0));
     let count = reached.clone();
     tokio::spawn(async move {
-        while listener.accept().await.is_ok() {
+        while let Ok((stream, _)) = listener.accept().await {
             count.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
         }
     });
     (port, reached)
@@ -4735,10 +4736,7 @@ async fn the_cores_own_datagrams_to_a_fake_address_go_where_its_name_was_prepare
     let port = receiver.local_addr().unwrap().port();
     let (dns, _) = moving_nameserver().await;
     let asking = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let listen = {
-        let free = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        free.local_addr().unwrap()
-    };
+    let listen = SocketAddr::from((Ipv4Addr::LOCALHOST, port_to_bind_later()));
     let (engine, mixed, _home) = running(&format!(
         "ipv6: false\ndns:\n  enable: true\n  listen: {listen}\n  ipv6: false\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  nameserver: ['udp://127.0.0.1:{dns}']\nrules:\n  - MATCH,DIRECT\n"
     ))

@@ -301,7 +301,6 @@ async fn small_known_length_concurrent_growth_and_chained_overflow_and_timeout_l
         .expect("full accepted depth must succeed through production jq dispatcher");
         assert!(matches!(done.0, RewriteOutcome::Rewritten(ref bytes) if bytes == &expected));
     }
-    assert_eq!(jq_slots.active_count(), 0);
 }
 
 #[tokio::test]

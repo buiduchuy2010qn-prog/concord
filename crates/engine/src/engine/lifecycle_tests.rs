@@ -166,6 +166,51 @@ async fn listening(ports: Ports) -> Listening {
     }
 }
 
+/// As [`listening`]; when a port answers while the core should not listen, prints that at once,
+/// then, within a few seconds and as far as it gets, the sockets `lsof` finds on the ports in any
+/// process and the listeners and DNS server the engine says it runs. They are taken after the
+/// connect, so a pid is a lead to whose listener answered, not proof. (A test process gets no TCP
+/// lines from macOS `netstat`.)
+async fn listening_checked(engine: &Arc<Engine>, ports: Ports) -> Listening {
+    let seen = listening(ports).await;
+    if seen != Listening::NONE {
+        eprintln!(
+            "a port answered while the core should not listen: pid={} seen={seen:?} mixed={} dns={}",
+            std::process::id(),
+            ports.mixed,
+            ports.dns,
+        );
+        let gathered = timeout(Duration::from_secs(5), async {
+            let sockets = tokio::process::Command::new("/usr/sbin/lsof")
+                .arg("-nP")
+                .arg(format!("-iTCP:{}", ports.mixed))
+                .arg(format!("-iTCP:{}", ports.dns))
+                .kill_on_drop(true)
+                .output()
+                .await
+                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+                .unwrap_or_else(|err| format!("lsof: {err}"));
+            eprintln!("{sockets}");
+            let bound = engine.listeners.bound().await;
+            let dns = engine
+                .dns_server
+                .lock()
+                .await
+                .as_ref()
+                .map(|server| server.address().to_string());
+            eprintln!(
+                "running={} engine.bound={bound:?} engine.dns={dns:?}",
+                engine.is_running()
+            );
+        })
+        .await;
+        if gathered.is_err() {
+            eprintln!("the rest was not gathered within 5 s");
+        }
+    }
+    seen
+}
+
 /// Returns once something besides the holders counted in `held` keeps a clone of `gate`, as a
 /// task waiting in `lock_owned` does.
 pub(super) async fn wait_for_clone<T>(
@@ -210,7 +255,7 @@ async fn engine_stop_ends_everything_engine_start_began() {
     fetched.assert_goes_on("applied, never started").await;
     let applied = settled_tasks(&engine).await;
     assert_eq!(
-        listening(ports).await,
+        listening_checked(&engine, ports).await,
         Listening::NONE,
         "applied, never started"
     );
@@ -220,7 +265,11 @@ async fn engine_stop_ends_everything_engine_start_began() {
     let started = settled_tasks(&engine).await;
 
     timeout(PATIENCE, engine.stop_listeners()).await.unwrap();
-    assert_eq!(listening(ports).await, Listening::NONE, "stopped");
+    assert_eq!(
+        listening_checked(&engine, ports).await,
+        Listening::NONE,
+        "stopped"
+    );
     fetched.assert_goes_on("stopped").await;
     assert_eq!(
         settled_tasks(&engine).await,
@@ -246,7 +295,7 @@ async fn a_start_before_the_first_apply_opens_what_the_apply_brings() {
     assert_eq!(listening(ports).await, Listening::ALL);
 
     timeout(PATIENCE, engine.stop_listeners()).await.unwrap();
-    assert_eq!(listening(ports).await, Listening::NONE);
+    assert_eq!(listening_checked(&engine, ports).await, Listening::NONE);
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
 }
 
@@ -726,23 +775,26 @@ rules:
 }
 
 #[cfg(feature = "mitm")]
-#[tokio::test]
-async fn superseded_module_download_cancels_cleanly_and_leaves_no_side_effects() {
-    use concord_common::{CoreEvent, ResourceKind, ResourcePhase};
+struct RecordEvents(std::sync::Mutex<Vec<(String, concord_common::ResourcePhase)>>);
 
-    struct RecordEvents(std::sync::Mutex<Vec<(String, ResourcePhase)>>);
-    impl concord_common::EventSink for RecordEvents {
-        fn enabled(&self) -> bool {
-            true
-        }
-        fn publish(&self, event: CoreEvent) {
-            if let CoreEvent::Resource(update) = event
-                && update.kind == ResourceKind::MitmModule
-            {
-                concord_common::sync::lock(&self.0).push((update.name.to_string(), update.phase));
-            }
+#[cfg(feature = "mitm")]
+impl concord_common::EventSink for RecordEvents {
+    fn enabled(&self) -> bool {
+        true
+    }
+    fn publish(&self, event: concord_common::CoreEvent) {
+        if let concord_common::CoreEvent::Resource(update) = event
+            && update.kind == concord_common::ResourceKind::MitmModule
+        {
+            concord_common::sync::lock(&self.0).push((update.name.to_string(), update.phase));
         }
     }
+}
+
+#[cfg(feature = "mitm")]
+#[tokio::test]
+async fn superseded_module_download_cancels_cleanly_and_leaves_no_side_effects() {
+    use concord_common::ResourcePhase;
 
     let events = Arc::new(RecordEvents(Default::default()));
     let home = tempfile::tempdir().unwrap();
@@ -2419,7 +2471,12 @@ async fn init_async_dropped_while_closing_the_old_store_still_completes_the_swit
 #[cfg(feature = "mitm")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_home_switch_waits_for_a_setup_that_read_the_old_home() {
-    let engine = bare_engine();
+    let events = Arc::new(RecordEvents(Default::default()));
+    let engine = Engine::new(EngineConfig {
+        android: false,
+        platform: Arc::new(concord_platform::NativePlatform::default()),
+        sink: events.clone(),
+    });
     let home_a = tempfile::tempdir().unwrap();
     let home_b = tempfile::tempdir().unwrap();
     engine
@@ -2463,16 +2520,22 @@ async fn a_home_switch_waits_for_a_setup_that_read_the_old_home() {
         .unwrap()
         .unwrap()
         .expect("the setup that read home A commits on home A");
-    let modules_a = engine.mitm().module_status().unwrap();
     timeout(PATIENCE, switch)
         .await
         .unwrap()
         .unwrap()
         .expect("switch A -> B after the setup");
-    assert!(
-        modules_a.iter().any(|module| module.name == "m-from-a"),
-        "home A's setup must have committed its module before the switch: {modules_a:?}"
-    );
+    // Only a profile in force fetches its modules' missing files, and the setup starts that
+    // before it lets the switch in; the modules read once it returns may already be home B's.
+    super::commit_tests::until(
+        "home A's setup must have committed its module before the switch",
+        || {
+            concord_common::sync::lock(&events.0)
+                .iter()
+                .any(|(name, _)| name == "m-from-a")
+        },
+    )
+    .await;
     assert!(
         engine.mitm().module_status().unwrap().is_empty(),
         "home B must not inherit modules from home A's setup"

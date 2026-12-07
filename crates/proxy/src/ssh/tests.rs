@@ -171,10 +171,7 @@ async fn start_sshd(sshd: &str, keygen_binary: &str, accepted: &str) -> Sshd {
         authorized.push_str(&std::fs::read_to_string(path.join(format!("{name}.pub"))).unwrap());
     }
     std::fs::write(path.join("authorized_keys"), authorized).unwrap();
-    let port = {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        probe.local_addr().unwrap().port()
-    };
+    let port = concord_test_support::port_to_bind_later();
     let config = format!(
         "Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/host_ed25519\nHostKey {d}/host_ecdsa\n\
          PidFile {d}/sshd.pid\nAuthorizedKeysFile {d}/authorized_keys\nPasswordAuthentication no\n\

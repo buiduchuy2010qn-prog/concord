@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use concord_common::{CoreEvent, CoreOptions, ResourcePhase};
 use concord_platform::NativePlatform;
+use concord_test_support::port_to_bind_later;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
@@ -111,8 +112,7 @@ async fn a_system_dns_update_sent_before_shutdown_has_landed_when_it_returns() {
 )]
 async fn shutdown_releases_dns_sockets_and_streams_before_reinit() {
     let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = reserved.local_addr().unwrap();
+    let address = SocketAddr::from(([127, 0, 0, 1], port_to_bind_later()));
     let home = tempfile::tempdir().unwrap();
     let engine = Engine::new(EngineConfig {
         sink: Arc::new(NoEvents),
@@ -124,7 +124,6 @@ async fn shutdown_releases_dns_sockets_and_streams_before_reinit() {
         upstream.local_addr().unwrap()
     );
     std::fs::write(home.path().join("config.yaml"), config).unwrap();
-    drop(reserved);
     let home_dir = home.path().to_str().unwrap();
     let request = || SetupRequest {
         source: crate::ProfileSource::Working,
@@ -394,9 +393,7 @@ pub(super) async fn running_as(
     engine: Arc<Engine>,
     config: &str,
 ) -> (Arc<Engine>, u16, tempfile::TempDir) {
-    let mixed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = mixed.local_addr().unwrap().port();
-    drop(mixed);
+    let port = port_to_bind_later();
     let home = tempfile::tempdir().unwrap();
     std::fs::write(
         home.path().join("config.yaml"),
@@ -1811,12 +1808,6 @@ async fn a_pool_handed_none_of_the_old_mappings_reads_its_file() {
     engine.shutdown().await;
 }
 
-#[expect(clippy::disallowed_methods, reason = "a port for a loopback test")]
-fn free_port() -> u16 {
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    socket.local_addr().unwrap().port()
-}
-
 fn dual_stack_listening(listen: &str, ipv6: bool, store: bool) -> String {
     let listen = if listen.is_empty() {
         String::new()
@@ -1913,7 +1904,7 @@ async fn fake_ip_once(port: u16, name: &str, ipv6: bool) -> std::net::IpAddr {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_query_the_replaced_dns_takes_has_its_address_in_the_last_snapshot() {
-    let (port, moved) = (free_port(), free_port());
+    let (port, moved) = (port_to_bind_later(), port_to_bind_later());
     let at = |port: u16| format!("127.0.0.1:{port}");
     let scenarios = [
         (
@@ -2020,20 +2011,45 @@ async fn a_query_the_replaced_dns_takes_has_its_address_in_the_last_snapshot() {
     }
 }
 
-/// The state of `file` the first time the proxy listener at `port` picks `method` of the two,
-/// no login (0) or a login (2), offered to a client.
+/// Returns once the proxy listener at `port` picks `method` of the two, no login (0) or a login
+/// (2), offered to a client.
 #[expect(clippy::disallowed_methods, reason = "a client outside the core")]
-async fn file_when_listener_picks(port: u16, method: u8, file: std::path::PathBuf) -> Option<u64> {
-    loop {
-        if let Ok(mut client) = TcpStream::connect(("127.0.0.1", port)).await {
-            client.write_all(&[5, 2, 0, 2]).await.unwrap();
-            let mut chosen = [0u8; 2];
-            if client.read_exact(&mut chosen).await.is_ok() && chosen == [5, method] {
-                return std::fs::metadata(&file).ok().map(|meta| meta.len());
+async fn until_listener_picks(port: u16, method: u8) {
+    let picked = async {
+        loop {
+            if let Ok(mut client) = TcpStream::connect(("127.0.0.1", port)).await {
+                client.write_all(&[5, 2, 0, 2]).await.unwrap();
+                let mut chosen = [0u8; 2];
+                if client.read_exact(&mut chosen).await.is_ok() && chosen == [5, method] {
+                    return;
+                }
             }
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
+    };
+    tokio::time::timeout(Duration::from_secs(20), picked)
+        .await
+        .unwrap_or_else(|_| panic!("the listener never picked method {method}"));
+}
+
+/// Applies `config` while the TUN slot is held. The listeners are handed over before
+/// `reconcile_tun` waits on that slot, and the commit's disk work comes after it, so until the
+/// slot is let go a listener can have switched while nothing has been written.
+async fn reapply_held_at_tun<'a>(
+    engine: &'a Arc<Engine>,
+    home: &std::path::Path,
+    config: String,
+) -> (
+    tokio::sync::MutexGuard<'a, super::tun::TunSlot>,
+    tokio::task::JoinHandle<()>,
+) {
+    let held = engine.tun.lock().await;
+    let reapplying = tokio::spawn({
+        let engine = engine.clone();
+        let home = home.to_path_buf();
+        async move { reapply(&engine, &home, &config).await }
+    });
+    (held, reapplying)
 }
 
 #[cfg(feature = "mitm")]
@@ -2072,20 +2088,23 @@ async fn a_listener_takes_a_tightened_login_before_the_mitm_index_is_written() {
         "mixed-port: {port}\nauthentication: [\"user:pass\"]\n{}rules:\n  - MATCH,DIRECT\n",
         modules(399)
     );
-    let watching = tokio::spawn(file_when_listener_picks(port, 2, index.clone()));
+    let (held, reapplying) = reapply_held_at_tun(&engine, home.path(), tightened).await;
 
-    reapply(&engine, home.path(), &tightened).await;
-
-    let at_switch = tokio::time::timeout(Duration::from_secs(20), watching)
-        .await
-        .expect("the listener never asked for the login")
-        .unwrap();
+    until_listener_picks(port, 2).await;
     assert_eq!(
-        at_switch,
-        Some(before),
-        "the listener switched after the index was written"
+        std::fs::metadata(&index).unwrap().len(),
+        before,
+        "the index was written before the listener took the login"
     );
-    assert!(std::fs::metadata(&index).unwrap().len() < before);
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(20), reapplying)
+        .await
+        .unwrap()
+        .unwrap();
+    let written = std::fs::read_to_string(&index).unwrap();
+    assert!((written.len() as u64) < before);
+    let json: serde_json::Value = serde_json::from_str(&written).unwrap();
+    assert_eq!(json["urls"].as_object().map(|urls| urls.len()), Some(399));
     engine.shutdown().await;
 }
 
@@ -2193,23 +2212,26 @@ async fn a_listener_takes_the_new_config_before_the_old_saver_has_written() {
     }
     let cache = home.path().join("fake-ip.cache");
     let before = std::fs::metadata(&cache).ok().map(|meta| meta.len());
-    let watching = tokio::spawn(file_when_listener_picks(port, 0, cache));
-
-    reapply(
+    let (held, reapplying) = reapply_held_at_tun(
         &engine,
         home.path(),
-        &format!("mixed-port: {port}\n{STORED_FAKE_IP}"),
+        format!("mixed-port: {port}\n{STORED_FAKE_IP}"),
     )
     .await;
 
-    let at_switch = tokio::time::timeout(Duration::from_secs(20), watching)
-        .await
-        .expect("the listener never dropped its login")
-        .unwrap();
+    until_listener_picks(port, 0).await;
+    let stored = |cache: &std::path::Path| std::fs::metadata(cache).ok().map(|meta| meta.len());
     assert_eq!(
-        at_switch, before,
-        "the listener switched after the file was written"
+        stored(&cache),
+        before,
+        "the old saver wrote before the listener dropped the login"
     );
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(20), reapplying)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(stored(&cache), before, "the old saver did not write");
     engine.shutdown().await;
 }
 

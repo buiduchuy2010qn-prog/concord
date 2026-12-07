@@ -838,9 +838,7 @@ mod tests {
             hits: AtomicUsize::new(0),
             mismatch: AtomicBool::new(false),
         });
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = free.local_addr().unwrap();
-        drop(free);
+        let addr = SocketAddr::from(([127, 0, 0, 1], concord_test_support::port_to_bind_later()));
         let serving = Arc::new(Notify::new());
         let mut listener = named_endpoint("pending", addr, b"", 1, None);
         listener.service = Service::Protocol(Protocol {
@@ -947,8 +945,10 @@ mod tests {
             hits: AtomicUsize::new(0),
             mismatch: AtomicBool::new(false),
         });
-        let applied_addr = SocketAddr::from(([127, 0, 0, 1], concord_test_support::free_port()));
-        let rebind_addr = SocketAddr::from(([127, 0, 0, 1], concord_test_support::free_port()));
+        let applied_addr =
+            SocketAddr::from(([127, 0, 0, 1], concord_test_support::port_to_bind_later()));
+        let rebind_addr =
+            SocketAddr::from(([127, 0, 0, 1], concord_test_support::port_to_bind_later()));
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
 
@@ -1086,7 +1086,8 @@ mod tests {
             hits: AtomicUsize::new(0),
             mismatch: AtomicBool::new(false),
         });
-        let rebind_addr = SocketAddr::from(([127, 0, 0, 1], concord_test_support::free_port()));
+        let rebind_addr =
+            SocketAddr::from(([127, 0, 0, 1], concord_test_support::port_to_bind_later()));
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let named1 = vec![named_endpoint(
