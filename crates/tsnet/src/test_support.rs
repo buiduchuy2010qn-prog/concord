@@ -145,8 +145,9 @@ impl Library {
         Ok(Box::leak(Box::new(bound.into_library(raw))))
     }
 
-    /// Compiles `crates/tsnet/go` with `-tags ctstest` into an exclusive `tempfile::TempDir`
-    /// and loads it once per process without touching the production `LOADED` singleton.
+    /// Compiles `crates/tsnet/go` with `ctstest` and the shipped `omit-tags.txt` into an
+    /// exclusive `tempfile::TempDir` and loads it once per process without touching the
+    /// production `LOADED` singleton.
     pub fn build_and_load_ctstest() -> Result<&'static Library, &'static LoadError> {
         static CTSTEST: OnceLock<Result<&'static Library, LoadError>> = OnceLock::new();
         CTSTEST
@@ -167,6 +168,12 @@ impl Library {
                 let out_str = out_path
                     .to_str()
                     .ok_or_else(|| LoadError::Stage("non-UTF-8 temp path".to_string()))?;
+                let omit = std::fs::read_to_string(go_dir.join("omit-tags.txt"))
+                    .map_err(|err| LoadError::Stage(format!("omit-tags.txt: {err}")))?;
+                let tags = std::iter::once("ctstest")
+                    .chain(omit.split_whitespace())
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 let output = std::process::Command::new("go")
                     .current_dir(&go_dir)
                     .env("CGO_ENABLED", "1")
@@ -175,7 +182,7 @@ impl Library {
                         "build",
                         "-buildmode=c-shared",
                         "-tags",
-                        "ctstest",
+                        &tags,
                         "-o",
                         out_str,
                         ".",

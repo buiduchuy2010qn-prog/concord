@@ -1,6 +1,7 @@
 //! `xtask check-go`: the checks of the Go half of `concord-tsnet` (`crates/tsnet/go`) that
 //! building it does not run: `gofmt`, `go vet` with and without the `ctstest` tag, and its tests,
-//! which drive the library through cgo. A machine without `go` skips them and says so.
+//! which drive the library through cgo, all under the `omit-tags.txt` the shipped library is built
+//! with. A machine without `go` skips them and says so.
 
 use std::io;
 use std::path::Path;
@@ -31,9 +32,13 @@ pub fn check() -> Result<(), String> {
     if !unformatted.trim().is_empty() {
         return Err(format!("gofmt would change: {}", unformatted.trim()));
     }
-    run(&dir, &["vet", "."])?;
-    run(&dir, &["vet", "-tags", "ctstest", "."])?;
-    run(&dir, &["test", "-count=1", "-tags", "ctstest", "."])?;
+    let omit = std::fs::read_to_string(dir.join("omit-tags.txt"))
+        .map_err(|err| format!("{DIR}/omit-tags.txt: {err}"))?;
+    let shipped = omit.split_whitespace().collect::<Vec<_>>().join(" ");
+    let tested = format!("ctstest {shipped}");
+    run(&dir, &["vet", "-tags", &shipped, "."])?;
+    run(&dir, &["vet", "-tags", &tested, "."])?;
+    run(&dir, &["test", "-count=1", "-tags", &tested, "."])?;
     run_ffi_test(&root)
 }
 

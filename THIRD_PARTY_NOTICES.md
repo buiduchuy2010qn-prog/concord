@@ -70,8 +70,8 @@ Dependencies that need a note:
   the `wintun.h` API, which is all tun-rs does; the licence text has to ship with the core.
 - **The Tailscale library** (`crates/tsnet/go`, built into `libconcord_tsnet` and shipped beside the core) links Go
   modules under their own licences, read from the module cache for the versions `go.sum` pins:
-  - BSD-3-Clause: the Go standard library, metacubex/tailscale (Tailscale Inc & contributors), tailscale/hujson and
-    tailscale/peercred (Tailscale Inc.), go4.org/netipx (The Inet.af AUTHORS), klauspost/compress, and the
+  - BSD-3-Clause: the Go standard library, metacubex/tailscale (Tailscale Inc & contributors),
+    go4.org/netipx (The Inet.af AUTHORS), klauspost/compress, and the
     Go Authors' golang.org/x/{crypto,exp,net,sync,sys,term,text,time} and metacubex/{cpu,edwards25519,hkdf,hpke,http,jsonv2,mlkem,tls};
   - MIT: metacubex/tailscale-wireguard-go (WireGuard LLC), metacubex/bart, fxamacker/cbor, x448/float16,
     josharian/native, jsimonetti/rtnetlink, mdlayher/netlink, mdlayher/socket, tailscale/certstore,
