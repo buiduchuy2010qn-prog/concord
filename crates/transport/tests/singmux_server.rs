@@ -308,7 +308,7 @@ const SMUX_CMD_SYN: u8 = 0;
 const SMUX_CMD_FIN: u8 = 1;
 const SMUX_CMD_PSH: u8 = 2;
 const SMUX_BACKLOG: usize = 1024;
-const SMUX_FIN_TASKS: usize = 3072;
+const SMUX_MAX_CONTROL: usize = 3072;
 
 fn smux_frame(cmd: u8, sid: u32, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + payload.len());
@@ -710,14 +710,14 @@ async fn smux_unsent_refusals_are_bounded_and_one_more_ends_the_session() {
     .unwrap();
     assert_eq!(gate.budget.load(Ordering::Acquire), 0);
 
-    // 2. 1024 unclaimed streams, then 3072 refused ones whose FINs wait behind that frame;
+    // 2. 1024 unclaimed streams, then 3072 refused ones whose FINs are queued behind that frame;
     //    the trailing NOP shows the read loop took them all without blocking.
     let mut burst = Vec::new();
     for i in 0..SMUX_BACKLOG {
         let sid = 5 + 2 * u32::try_from(i).unwrap();
         burst.extend_from_slice(&smux_frame(SMUX_CMD_SYN, sid, &[]));
     }
-    for i in 0..SMUX_FIN_TASKS {
+    for i in 0..SMUX_MAX_CONTROL {
         let sid = 5 + 2 * u32::try_from(SMUX_BACKLOG + i).unwrap();
         burst.extend_from_slice(&smux_frame(SMUX_CMD_SYN, sid, &[]));
     }
@@ -726,20 +726,20 @@ async fn smux_unsent_refusals_are_bounded_and_one_more_ends_the_session() {
     client.write_all(&burst).await.unwrap();
     gate.wait_read_bytes(expected_read).await;
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        while tracker.len() < SMUX_BACKLOG + SMUX_FIN_TASKS + 3 {
+        while tracker.len() < SMUX_BACKLOG + 2 {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("expected 1024 claim tasks and 3072 refusal tasks");
+    .expect("expected 1024 claim tasks");
     assert!(
         !served.is_finished(),
         "the session must stay open at the bound"
     );
-    assert_eq!(tracker.len(), SMUX_BACKLOG + SMUX_FIN_TASKS + 3);
+    assert_eq!(tracker.len(), SMUX_BACKLOG + 2);
 
     // 3. One more refusal ends the session while the connection still takes nothing.
-    let overflow_sid = 5 + 2 * u32::try_from(SMUX_BACKLOG + SMUX_FIN_TASKS).unwrap();
+    let overflow_sid = 5 + 2 * u32::try_from(SMUX_BACKLOG + SMUX_MAX_CONTROL).unwrap();
     client
         .write_all(&smux_frame(SMUX_CMD_SYN, overflow_sid, &[]))
         .await
@@ -756,7 +756,7 @@ async fn smux_unsent_refusals_are_bounded_and_one_more_ends_the_session() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn smux_a_timed_out_stream_keeps_its_place_until_its_fin_leaves() {
+async fn smux_a_timed_out_stream_frees_its_place_when_its_fin_is_queued() {
     let (mut client, server) = duplex(1 << 20);
     let gate = WriteGate::new(4);
     let gated = GatedStream::new(server, gate.clone());
@@ -789,33 +789,40 @@ async fn smux_a_timed_out_stream_keeps_its_place_until_its_fin_leaves() {
     client.write_all(&silent).await.unwrap();
     gate.wait_read_bytes(first.len() + silent.len()).await;
     tokio::time::advance(std::time::Duration::from_millis(1)).await;
-    assert_eq!(tracker.len(), 5); // reader + driver + sid=3 echo + 2 claim tasks
+    assert_eq!(tracker.len(), 4); // session + sid=3 echo + 2 claim tasks
     // Both timers were registered near t=0: still alive at HANDSHAKE_TIMEOUT - 500ms,
     // and both fire by HANDSHAKE_TIMEOUT + 100ms (proving registration did not wait until advance).
     tokio::time::advance(
         concord_common::serve::HANDSHAKE_TIMEOUT - std::time::Duration::from_millis(500),
     )
     .await;
-    assert_eq!(tracker.len(), 5);
+    assert_eq!(tracker.len(), 4);
 
-    // Both claim tasks end and leave one FIN task each.
+    // Both claim tasks end, each leaving its FIN queued behind the half-written frame.
     tokio::time::advance(std::time::Duration::from_millis(600)).await;
     for _ in 0..64 {
         tokio::task::yield_now().await;
     }
-    assert_eq!(tracker.len(), 5);
+    assert_eq!(tracker.len(), 2);
 
-    // Their places are still held, so of 1024 new streams the last two are refused.
+    // Their places are free, so all 1024 new streams are taken.
     let mut burst = Vec::new();
     let new_sid = |i: usize| 101 + 2 * u32::try_from(i).unwrap();
     for i in 0..SMUX_BACKLOG {
         burst.extend_from_slice(&smux_frame(SMUX_CMD_SYN, new_sid(i), &[]));
     }
+    // The last two of them finish their requests, which only streams that were taken can do.
+    let mut request = tcp_request_bytes("example.com", 443);
+    request.extend_from_slice(b"ok");
+    let last_two = [new_sid(SMUX_BACKLOG - 2), new_sid(SMUX_BACKLOG - 1)];
+    for sid in last_two {
+        burst.extend_from_slice(&smux_frame(SMUX_CMD_PSH, sid, &request));
+    }
     client.write_all(&burst).await.unwrap();
     gate.wait_read_bytes(first.len() + silent.len() + burst.len())
         .await;
 
-    // Unblocked, the half-written frame finishes, then the four FINs.
+    // Unblocked, the half-written frame finishes, then the two FINs and the two replies.
     gate.open();
     let mut rest_hdr = [0u8; 4];
     client.read_exact(&mut rest_hdr).await.unwrap();
@@ -834,17 +841,18 @@ async fn smux_a_timed_out_stream_keeps_its_place_until_its_fin_leaves() {
     client.read_exact(&mut body).await.unwrap();
     assert_eq!(body, b"\0hello");
 
-    let mut fins = Vec::new();
-    for _ in 0..4 {
-        let (cmd, sid, _) = read_smux_frame(&mut client).await;
-        assert_eq!(cmd, SMUX_CMD_FIN);
-        fins.push(sid);
+    let (mut fins, mut replies) = (Vec::new(), Vec::new());
+    while fins.len() < 2 || replies.len() < 2 {
+        let (cmd, sid, body) = read_smux_frame(&mut client).await;
+        match cmd {
+            SMUX_CMD_FIN => fins.push(sid),
+            _ => replies.push((sid, body)),
+        }
     }
     fins.sort_unstable();
-    assert_eq!(
-        fins,
-        [5, 7, new_sid(SMUX_BACKLOG - 2), new_sid(SMUX_BACKLOG - 1)]
-    );
+    assert_eq!(fins, [5, 7]);
+    replies.sort_unstable();
+    assert_eq!(replies, last_two.map(|sid| (sid, b"\0ok".to_vec())));
 
     drop(client);
     served.await.unwrap().unwrap();
@@ -1016,7 +1024,7 @@ async fn smux_claim_cancelled_while_waiting_and_cached_header_after_close() {
     client.write_all(&wire).await.unwrap();
     gate.wait_read_bytes(wire.len()).await;
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        while tracker.len() < 3 {
+        while tracker.len() < 2 {
             tokio::task::yield_now().await;
         }
     })

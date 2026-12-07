@@ -142,6 +142,11 @@ pub const ALL: &[Spec] = &[
         true,
         "shadowsocks aes-128-gcm with sing h2mux",
     ),
+    spec(
+        "ss-smux-smux",
+        true,
+        "shadowsocks aes-128-gcm with sing smux v1",
+    ),
     spec("trojan-tls", true, "trojan over TLS"),
     spec(
         "trojan-shadowtls",
@@ -477,14 +482,13 @@ pub fn build(spec: Spec, host: &str, port: u16, decoy: u16, certs: &Path) -> Cas
                 json!({"uuid": UUID, "tls": true, "servername": "localhost", "skip-cert-verify": true, "network": "xhttp", "alpn": ["h2"], "xhttp-opts": {"path": "/xh", "mode": mode}}),
             )
         }
-        "ss-smux-h2mux" => {
+        "ss-smux-h2mux" | "ss-smux-smux" => {
             let (kind, listener_kind, body, extra) = ss("aes-128-gcm", "pw");
-            (
-                kind,
-                listener_kind,
-                body,
-                merge(extra, &json!({"smux": {"enabled": true}})),
-            )
+            let smux = match spec.name {
+                "ss-smux-smux" => json!({"smux": {"enabled": true, "protocol": "smux"}}),
+                _ => json!({"smux": {"enabled": true}}),
+            };
+            (kind, listener_kind, body, merge(extra, &smux))
         }
         "trojan-tls" => trojan(json!({})),
         "trojan-ss-chacha20" | "trojan-ss-xchacha20" => {

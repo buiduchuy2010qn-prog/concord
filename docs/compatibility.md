@@ -312,7 +312,7 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   answer carries no `server_name` extension. Over v2, session tickets a TLS 1.3 handshake server sends that reach the client after its
   handshake are taken by the client as data, by mihomo's client as by Concord's: v2 has nothing to tell them apart
   by, so a v2 listener is best given a handshake server that speaks TLS 1.2 or sends no tickets. sing-mux (smux, yamux and h2mux, with `mux-option` padding and Brutal) and Mux.Cool,
-  its TCP sessions and XUDP alike, are served as in mihomo. A sing-mux stream whose destination cannot be reached
+  its TCP sessions and XUDP alike, are served as in mihomo. A smux session queues the frames its streams write for one writer, as mihomo's does, but a write returns once its frame is queued: a session holds up to 64 data frames, about 2 MiB, where mihomo holds about one for a single stream and one for each writer waiting for many; a session that ends drops up to 65 frames its writes reported written; and a write error reaches a stream only as a broken pipe on its next write or flush. A sing-mux stream whose destination cannot be reached
   closes without the error status mihomo writes first. Brutal is set only on Linux and Android, where the tcp-brutal
   module must be loaded, and only for a session on the accepted TCP connection itself: elsewhere a listener that
   enables it is skipped, and a session inside TLS, a carrier, QUIC or another mux has its exchange refused, as in

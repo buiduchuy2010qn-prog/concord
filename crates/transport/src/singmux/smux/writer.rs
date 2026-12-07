@@ -1,380 +1,348 @@
 use std::collections::VecDeque;
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Wake, Waker, ready};
+use std::task::{Context, Poll, Waker, ready};
 
 use concord_common::BoxWrite;
 use concord_common::sync::lock;
 use tokio::io::AsyncWrite;
+use tokio::sync::oneshot;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::coop;
+use tokio_util::sync::PollSemaphore;
 
-use super::{CMD_FIN, VERSION};
+use super::VERSION;
+
+/// Data frames waiting for the connection, as many as a stream may leave behind its own
+/// write; the frame being written comes on top.
+pub(super) const DEPTH: usize = 64;
+/// SYN and FIN frames waiting beside them; one more ends the session.
+pub(super) const MAX_CONTROL: usize = 3072;
 
 pub(super) fn put_frame(out: &mut Vec<u8>, cmd: u8, sid: u32, payload: &[u8]) {
     let len = u16::try_from(payload.len())
         .unwrap_or(u16::MAX)
         .to_le_bytes();
     let [s0, s1, s2, s3] = sid.to_le_bytes();
+    out.reserve(8 + payload.len());
     out.extend_from_slice(&[VERSION, cmd, len[0], len[1], s0, s1, s2, s3]);
     out.extend_from_slice(payload);
 }
 
-/// The session's write half. A stream writes its frame itself, in its own task, as
-/// metacubex/smux's writeFrameInternal hands its frame to the connection writer
-/// (session.go:671-695), and streams waiting for their turn queue in the order they
-/// register here.
-/// Waiting is the only time a write is pending, so a cancelled write has handed over
-/// nothing. A taken frame belongs to the session: the next writer finishes it before its
-/// own, and if no one comes the session's driver does. A writer waiting for its turn
-/// drives the frame ahead of it itself. Only the head of the line takes a frame, so one
-/// that stops polling while it waits holds every frame not yet taken, and maybe the rest
-/// of the one in progress, until it polls again or is dropped. No writer comes back for a
-/// FIN, so one is not done until flushed, and wakes the driver too.
-pub(super) struct FrameWriter(Mutex<WriterState>);
+fn broken() -> io::Error {
+    io::ErrorKind::BrokenPipe.into()
+}
 
-struct WriterState {
+pub(super) enum Item {
+    /// Holds its place in the queue until the connection's writer takes it.
+    Data(Vec<u8>, OwnedSemaphorePermit),
+    /// A SYN or FIN, counted by the queue while it waits.
+    Control(Vec<u8>),
+    /// Answered once everything queued before it has been flushed.
+    Flush(oneshot::Sender<()>),
+}
+
+/// The session's write half, as smux's `sendLoop`: streams hand frames to one queue and the
+/// session's driver is the only one that writes them, in the order they were queued.
+/// A write returns once its frame is queued, and then the frame belongs to the session: it
+/// goes out before the stream's FIN, and is dropped only if the session closes first. A
+/// write waits only for one of [`DEPTH`] places, in the order they asked, so one that is
+/// cancelled leaves nothing queued, and one that stops polling holds a single place.
+/// SYN and FIN frames take no such place, which keeps a FIN from waiting behind data.
+pub(super) struct FrameWriter {
+    queue: Mutex<Queue>,
+    room: Arc<Semaphore>,
+    out: Mutex<Out>,
+}
+
+/// What is queued, and whether any more may be: one lock covers a frame's joining and the
+/// queue's closing, so a close takes every frame that joined, and the count of control frames
+/// waiting follows each one in and out.
+struct Queue {
+    items: VecDeque<Item>,
+    control: usize,
+    closed: bool,
+    driver: Option<Waker>,
+}
+
+struct Out {
     io: Option<BoxWrite>,
     frame: Vec<u8>,
     off: usize,
     unflushed: bool,
-    waiting: VecDeque<(u64, Waker)>,
-    next_ticket: u64,
+    flush: Option<oneshot::Sender<()>>,
     driver: Option<Waker>,
-    /// Write halves whose own flush is waiting, woken by whoever completes one.
-    flushing: VecDeque<(u64, Waker)>,
 }
 
-/// A write half's places: in line to write and among those waiting for a flush.
-pub(super) struct Turn {
+/// What a write half's next flush has to wait for.
+enum Flush {
+    Clean,
+    Unflushed,
+    Waiting(oneshot::Receiver<()>),
+}
+
+/// A write half's place in line for room, and its flush while that waits.
+pub(super) struct Port {
     writer: Arc<FrameWriter>,
-    ticket: Option<u64>,
-    flush: Option<u64>,
+    room: Option<PollSemaphore>,
+    flush: Flush,
 }
 
-impl Turn {
+impl Port {
     pub(super) fn new(writer: Arc<FrameWriter>) -> Self {
-        Turn {
+        Port {
+            room: Some(PollSemaphore::new(writer.room.clone())),
             writer,
-            ticket: None,
-            flush: None,
+            flush: Flush::Clean,
         }
     }
 
+    /// A frame of this stream was queued, so its next flush waits for that one too.
+    pub(super) fn queued(&mut self) {
+        self.flush = Flush::Unflushed;
+    }
+
+    /// Gives up the place in line for good; a write after this fails.
+    pub(super) fn retire(&mut self) {
+        self.room = None;
+    }
+
+    /// Queues the frame `make` builds once there is room.
     pub(super) fn poll_send(
         &mut self,
         cx: &mut Context<'_>,
         make: impl FnOnce(&mut Vec<u8>),
     ) -> Poll<io::Result<()>> {
-        let writer = self.writer.clone();
-        writer.poll_send(cx, &mut self.ticket, make)
+        let Some(room) = self.room.as_mut() else {
+            return Poll::Ready(Err(broken()));
+        };
+        let Some(place) = ready!(room.poll_acquire(cx)) else {
+            return Poll::Ready(Err(broken()));
+        };
+        let mut frame = Vec::new();
+        make(&mut frame);
+        self.queued();
+        Poll::Ready(self.writer.push(Item::Data(frame, place)))
     }
 
+    /// Ready once everything this half queued has been written and flushed.
     pub(super) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.writer.poll_flush(cx, &mut self.flush)
-    }
-
-    pub(super) fn leave(&mut self) {
-        for ticket in [self.ticket.take(), self.flush.take()]
-            .into_iter()
-            .flatten()
-        {
-            self.writer.leave(ticket);
+        if matches!(self.flush, Flush::Unflushed) {
+            let (done, flushed) = oneshot::channel();
+            self.writer.push(Item::Flush(done))?;
+            self.flush = Flush::Waiting(flushed);
         }
-    }
-}
-
-impl Drop for Turn {
-    fn drop(&mut self) {
-        self.leave();
-    }
-}
-
-struct WakeAll([Option<Waker>; 3]);
-
-impl Wake for WakeAll {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.iter().flatten().for_each(Waker::wake_by_ref);
-    }
-}
-
-impl WriterState {
-    fn broken() -> io::Error {
-        io::ErrorKind::BrokenPipe.into()
-    }
-
-    fn fin(&self) -> bool {
-        self.frame.get(1) == Some(&CMD_FIN)
-    }
-
-    fn busy(&self) -> bool {
-        self.off < self.frame.len() || self.unflushed && self.fin()
-    }
-
-    /// The connection wakes only its last poller, who may be a writer dropped since; the
-    /// head of the queue is woken with it, so a frame left half written still finishes.
-    fn poll_progress(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if !self.busy() {
-            return Poll::Ready(Ok(()));
+        if let Flush::Waiting(flushed) = &mut self.flush {
+            let result = ready!(Pin::new(flushed).poll(cx));
+            self.flush = Flush::Clean;
+            result.map_err(|_| broken())?;
         }
-        let other = |waker: &&Waker| !waker.will_wake(cx.waker());
-        let head = self.waiting.front().map(|(_, waker)| waker);
-        let head = head.filter(other).cloned();
-        let driver = self.driver.as_ref().filter(|_| self.fin());
-        let driver = driver.filter(other).cloned();
-        if head.is_none() && driver.is_none() {
-            return self.write_rest(cx);
-        }
-        let wakers = [Some(cx.waker().clone()), head, driver];
-        let all = Waker::from(Arc::new(WakeAll(wakers)));
-        self.write_rest(&mut Context::from_waker(&all))
-    }
-
-    fn write_rest(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let Some(io) = self.io.as_mut() else {
-            return Poll::Ready(Err(Self::broken()));
-        };
-        while let Some(rest) = self.frame.get(self.off..).filter(|rest| !rest.is_empty()) {
-            match ready!(Pin::new(&mut *io).poll_write(cx, rest)) {
-                Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                Ok(n) => self.off += n,
-                Err(err) => return Poll::Ready(Err(err)),
-            }
-        }
-        self.unflushed = true;
-        if self.fin() {
-            return self.flush_io(cx);
-        }
-        Poll::Ready(Ok(()))
-    }
-
-    fn write_taken(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.write_rest(cx) {
-            Poll::Ready(Ok(())) if self.unflushed && self.waiting.is_empty() => self.poll_flush(cx),
-            other => other,
-        }
-    }
-
-    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        ready!(self.poll_progress(cx))?;
-        self.flush_io(cx)
-    }
-
-    fn flush_io(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let Some(io) = self.io.as_mut() else {
-            return Poll::Ready(Err(Self::broken()));
-        };
-        ready!(Pin::new(io).poll_flush(cx))?;
-        self.unflushed = false;
-        self.flushing.drain(..).for_each(|(_, waker)| waker.wake());
-        Poll::Ready(Ok(()))
-    }
-
-    fn head(&self) -> Option<u64> {
-        self.waiting.front().map(|(ticket, _)| *ticket)
-    }
-
-    fn wait(&mut self, cx: &mut Context<'_>, ticket: &mut Option<u64>) {
-        enqueue(&mut self.waiting, &mut self.next_ticket, cx, ticket);
-    }
-
-    fn fail(&mut self) -> Vec<Waker> {
-        self.io = None;
-        self.frame.clear();
-        self.off = 0;
-        self.waiting
-            .drain(..)
-            .map(|(_, waker)| waker)
-            .chain(self.driver.take())
-            .chain(self.flushing.drain(..).map(|(_, waker)| waker))
-            .collect()
-    }
-}
-
-/// Keeps one waker per `ticket` in `queue`, the one that polled last.
-fn enqueue(
-    queue: &mut VecDeque<(u64, Waker)>,
-    next_ticket: &mut u64,
-    cx: &mut Context<'_>,
-    ticket: &mut Option<u64>,
-) {
-    let queued = ticket.and_then(|ticket| queue.iter_mut().find(|(t, _)| *t == ticket));
-    match queued {
-        Some((_, waker)) => waker.clone_from(cx.waker()),
-        None => {
-            let next = *next_ticket;
-            *next_ticket += 1;
-            *ticket = Some(next);
-            queue.push_back((next, cx.waker().clone()));
-        }
+        let closed = lock(&self.writer.queue).closed;
+        Poll::Ready(if closed { Err(broken()) } else { Ok(()) })
     }
 }
 
 impl FrameWriter {
     pub(super) fn new(io: BoxWrite) -> Arc<Self> {
-        Arc::new(FrameWriter(Mutex::new(WriterState {
-            io: Some(io),
-            frame: Vec::new(),
-            off: 0,
-            unflushed: false,
-            waiting: VecDeque::new(),
-            next_ticket: 0,
-            driver: None,
-            flushing: VecDeque::new(),
-        })))
+        Arc::new(FrameWriter {
+            queue: Mutex::new(Queue {
+                items: VecDeque::new(),
+                control: 0,
+                closed: false,
+                driver: None,
+            }),
+            room: Arc::new(Semaphore::new(DEPTH)),
+            out: Mutex::new(Out {
+                io: Some(io),
+                frame: Vec::new(),
+                off: 0,
+                unflushed: false,
+                flush: None,
+                driver: None,
+            }),
+        })
     }
 
-    /// Waits for `ticket`'s turn behind the frame in progress and the tickets registered
-    /// before it, then takes the frame `make` builds and writes what the connection
-    /// accepts now; the last writer in line also flushes. Waiting holds no lock. A head
-    /// that stopped polling holds every later frame, which smux's sendLoop never does.
-    pub(super) fn poll_send(
+    fn push(&self, item: Item) -> io::Result<()> {
+        let parked = {
+            let mut queue = lock(&self.queue);
+            if queue.closed {
+                return Err(broken());
+            }
+            if matches!(item, Item::Control(_)) {
+                if queue.control == MAX_CONTROL {
+                    return Err(io::Error::other(
+                        "smux: too many frames waiting to be written",
+                    ));
+                }
+                queue.control += 1;
+            }
+            queue.items.push_back(item);
+            queue.driver.take()
+        };
+        if let Some(driver) = parked {
+            driver.wake();
+        }
+        Ok(())
+    }
+
+    /// The next queued item; none once the queue is closed and empty.
+    fn next(&self, cx: &mut Context<'_>) -> Poll<Option<Item>> {
+        let mut queue = lock(&self.queue);
+        match queue.items.pop_front() {
+            Some(item) => {
+                if matches!(item, Item::Control(_)) {
+                    queue.control -= 1;
+                }
+                Poll::Ready(Some(item))
+            }
+            None if queue.closed => Poll::Ready(None),
+            None => {
+                queue.driver = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+
+    /// Queues a SYN or FIN at once, behind what is queued; an error ends the session.
+    pub(super) fn send_control(&self, make: impl FnOnce(&mut Vec<u8>)) -> io::Result<()> {
+        let mut frame = Vec::new();
+        make(&mut frame);
+        self.push(Item::Control(frame))
+    }
+
+    /// Writes what is queued, ready only once the queue has ended and been flushed. The
+    /// connection's lock is let go between frames, and what a frame's end frees or answers is
+    /// handed on after it, where a writer that is woken may close the writer.
+    fn drive(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            let (mut answered, mut spent) = (None, None);
+            let step = self.advance(cx, &mut answered, &mut spent);
+            if let Some(done) = answered {
+                let _ = done.send(());
+            }
+            drop(spent);
+            if !ready!(step)? {
+                return Poll::Ready(Ok(()));
+            }
+        }
+    }
+
+    /// Writes the frame in hand and takes the next item; true if more may follow.
+    fn advance(
         &self,
         cx: &mut Context<'_>,
-        ticket: &mut Option<u64>,
-        make: impl FnOnce(&mut Vec<u8>),
-    ) -> Poll<io::Result<()>> {
-        let mut wake = Vec::new();
-        let result = {
-            let mut state = lock(&self.0);
-            Self::poll_send_locked(&mut state, cx, ticket, make, &mut wake)
+        answered: &mut Option<oneshot::Sender<()>>,
+        spent: &mut Option<OwnedSemaphorePermit>,
+    ) -> Poll<io::Result<bool>> {
+        let mut guard = lock(&self.out);
+        let Out {
+            io,
+            frame,
+            off,
+            unflushed,
+            flush,
+            driver,
+        } = &mut *guard;
+        match driver {
+            Some(waker) => waker.clone_from(cx.waker()),
+            None => *driver = Some(cx.waker().clone()),
+        }
+        let Some(io) = io.as_mut() else {
+            return Poll::Ready(Err(broken()));
         };
-        for waker in wake {
-            waker.wake();
-        }
-        result
-    }
-
-    fn poll_send_locked(
-        state: &mut WriterState,
-        cx: &mut Context<'_>,
-        ticket: &mut Option<u64>,
-        make: impl FnOnce(&mut Vec<u8>),
-        wake: &mut Vec<Waker>,
-    ) -> Poll<io::Result<()>> {
-        match state.poll_progress(cx) {
-            Poll::Pending => {
-                state.wait(cx, ticket);
-                return Poll::Pending;
+        while let Some(rest) = frame.get(*off..).filter(|rest| !rest.is_empty()) {
+            match ready!(Pin::new(&mut *io).poll_write(cx, rest))? {
+                0 => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                n => *off += n,
             }
-            Poll::Ready(Err(err)) => {
-                *ticket = None;
-                wake.extend(state.fail());
-                return Poll::Ready(Err(err));
+            *unflushed = true;
+        }
+        if flush.is_some() {
+            if *unflushed {
+                ready!(Pin::new(&mut *io).poll_flush(cx))?;
+                *unflushed = false;
             }
-            Poll::Ready(Ok(())) => {}
+            *answered = flush.take();
         }
-        let head = state.head();
-        if head.is_some() && head != *ticket {
-            state.wait(cx, ticket);
-            wake.extend(state.waiting.front().map(|(_, waker)| waker.clone()));
-            return Poll::Pending;
+        let turn = ready!(coop::poll_proceed(cx));
+        let item = self.next(cx);
+        if item.is_ready() {
+            turn.made_progress();
         }
-        if head.is_some() {
-            state.waiting.pop_front();
-        }
-        *ticket = None;
-        state.frame.clear();
-        make(&mut state.frame);
-        state.off = 0;
-        // The writer returns once its frame is taken, so the connection wakes the driver,
-        // not the writer; a writer that comes back first registers itself instead.
-        let written = match state.driver.clone() {
-            Some(driver) => state.write_taken(&mut Context::from_waker(&driver)),
-            None => state.write_taken(cx),
-        };
-        if let Poll::Ready(Err(err)) = written {
-            wake.extend(state.fail());
-            return Poll::Ready(Err(err));
-        }
-        wake.extend(state.waiting.front().map(|(_, waker)| waker.clone()));
-        Poll::Ready(Ok(()))
-    }
-
-    pub(super) fn leave(&self, ticket: u64) {
-        let waker = {
-            let mut state = lock(&self.0);
-            let was_head = state.head() == Some(ticket);
-            state.waiting.retain(|(t, _)| *t != ticket);
-            state.flushing.retain(|(t, _)| *t != ticket);
-            match state.waiting.front() {
-                Some((_, head)) if was_head => Some(head.clone()),
-                None if state.busy() || state.unflushed => state.driver.clone(),
-                _ => None,
+        match item {
+            Poll::Ready(Some(Item::Data(next, place))) => {
+                *frame = next;
+                *off = 0;
+                *spent = Some(place);
             }
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-
-    /// The session's driver: finishes a frame its writer left half written and flushes
-    /// what the last writer could not, and otherwise sleeps.
-    pub(super) fn poll_drive(&self, cx: &mut Context<'_>) -> Poll<()> {
-        let mut state = lock(&self.0);
-        if state.io.is_none() {
-            return Poll::Ready(());
-        }
-        match state.driver.as_mut() {
-            Some(driver) => driver.clone_from(cx.waker()),
-            None => state.driver = Some(cx.waker().clone()),
-        }
-        // Judged after the frame in progress is written, which may leave it unflushed.
-        let done = match state.poll_progress(cx) {
-            Poll::Ready(Ok(()))
-                if !state.flushing.is_empty() || state.unflushed && state.waiting.is_empty() =>
-            {
-                state.poll_flush(cx)
+            Poll::Ready(Some(Item::Control(next))) => {
+                *frame = next;
+                *off = 0;
             }
-            progress => progress,
-        };
-        let wake = match done {
+            Poll::Ready(Some(Item::Flush(done))) => *flush = Some(done),
+            Poll::Ready(None) | Poll::Pending if *unflushed => {
+                ready!(Pin::new(io).poll_flush(cx))?;
+                *unflushed = false;
+            }
+            Poll::Ready(None) => return Poll::Ready(Ok(false)),
             Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(_)) => state.fail(),
-            Poll::Ready(Ok(())) => state
-                .waiting
-                .front()
-                .map(|(_, waker)| waker.clone())
-                .into_iter()
-                .collect(),
-        };
-        drop(state);
-        for waker in wake {
-            waker.wake();
         }
-        Poll::Pending
+        Poll::Ready(Ok(true))
     }
 
-    /// A stream's flush. The connection keeps only its last poller's waker, so it is polled
-    /// with the driver's: a flush given up here is still finished.
-    fn poll_flush(&self, cx: &mut Context<'_>, ticket: &mut Option<u64>) -> Poll<io::Result<()>> {
-        let mut state = lock(&self.0);
-        let driver = state.driver.clone();
-        let waker = driver.as_ref().unwrap_or_else(|| cx.waker());
-        let flushed = state.poll_flush(&mut Context::from_waker(waker));
-        if flushed.is_pending() {
-            let state = &mut *state;
-            enqueue(&mut state.flushing, &mut state.next_ticket, cx, ticket);
-        }
-        flushed
+    /// The session's driver: the one writer of the connection while the session lives.
+    pub(super) fn poll_drive(&self, cx: &mut Context<'_>) -> Poll<()> {
+        let _ = ready!(self.drive(cx));
+        self.close();
+        Poll::Ready(())
     }
 
+    /// Takes no more frames, writes the ones queued and shuts the connection down. Only the
+    /// drain of a dropped session calls this, after the driver task is aborted.
     pub(super) fn poll_shutdown(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let mut state = lock(&self.0);
-        ready!(state.poll_flush(cx))?;
-        match state.io.as_mut() {
+        lock(&self.queue).closed = true;
+        ready!(self.drive(cx))?;
+        match lock(&self.out).io.as_mut() {
             Some(io) => Pin::new(io).poll_shutdown(cx),
-            None => Poll::Ready(Err(WriterState::broken())),
+            None => Poll::Ready(Err(broken())),
+        }
+    }
+
+    /// Takes no more frames, and hands back what was queued so that the caller can drop it
+    /// where nothing it wakes can reach the caller's locks.
+    pub(super) fn seal(&self) -> VecDeque<Item> {
+        let mut queue = lock(&self.queue);
+        queue.closed = true;
+        queue.control = 0;
+        std::mem::take(&mut queue.items)
+    }
+
+    /// Fails every write and flush and drops what was queued. Nothing is dropped or woken
+    /// while a lock is held, and the two locks are never held together.
+    pub(super) fn finish(&self, queued: VecDeque<Item>) {
+        self.room.close();
+        drop(queued);
+        let parked = lock(&self.queue).driver.take();
+        let (io, frame, flush, driver) = {
+            let mut out = lock(&self.out);
+            out.off = 0;
+            (
+                out.io.take(),
+                std::mem::take(&mut out.frame),
+                out.flush.take(),
+                out.driver.take(),
+            )
+        };
+        drop((io, frame, flush));
+        for waker in [parked, driver].into_iter().flatten() {
+            waker.wake();
         }
     }
 
     pub(super) fn close(&self) {
-        let wakers = lock(&self.0).fail();
-        for waker in wakers {
-            waker.wake();
-        }
+        self.finish(self.seal());
     }
 }
