@@ -204,7 +204,7 @@ impl Library {
         // SAFETY: `cts_rx_ring_layout` writes a `RawRxLayout` describing the library's compiled
         // `cts_rx_ring` and `cts_rx_slot` sizes, alignments, and field offsets.
         let layout_fn: rx_ring::RxLayoutFn = unsafe { std::mem::transmute(layout_ptr) };
-        let mut found_layout = rx_ring::RawRxLayout::zeroed();
+        let mut found_layout = rx_ring::RawRxLayout::default();
         // SAFETY: `found_layout` is a valid writable `RawRxLayout`.
         unsafe { layout_fn(&raw mut found_layout) };
         let expected_layout = rx_ring::RawRxLayout::expected();

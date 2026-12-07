@@ -39,7 +39,7 @@ pub(crate) type SpaceRingFn = unsafe extern "C" fn(i64);
 pub(crate) type RxLayoutFn = unsafe extern "C" fn(*mut RawRxLayout);
 
 #[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
 pub(crate) struct RawRxLayout {
     pub(crate) ring_size: u32,
     pub(crate) ring_align: u32,
@@ -60,27 +60,6 @@ pub(crate) struct RawRxLayout {
 }
 
 impl RawRxLayout {
-    pub(crate) const fn zeroed() -> Self {
-        Self {
-            ring_size: 0,
-            ring_align: 0,
-            slot_size: 0,
-            slot_align: 0,
-            head_offset: 0,
-            tail_gen_offset: 0,
-            rust_parked_offset: 0,
-            go_parked_offset: 0,
-            refcount_offset: 0,
-            slots_offset: 0,
-            slot_data_offset: 0,
-            slot_lens_offset: 0,
-            slot_oversized_offset: 0,
-            rx_slots: 0,
-            rx_stride: 0,
-            batch: 0,
-        }
-    }
-
     pub(crate) const fn expected() -> Self {
         Self {
             ring_size: std::mem::size_of::<RawRxRing>() as u32,
@@ -231,24 +210,10 @@ impl RxRing {
         self.open_with(Self::signal_space);
     }
 
-    fn open_with(&mut self, mut on_space: impl FnMut(&Self)) {
-        // First transition to an even (closed) generation if currently open so any in-flight Go
-        // writer from an earlier generation fails its publish CAS before we reset `head`.
-        let frozen = loop {
-            let cur = self.tail_gen_atomic().load(Ordering::SeqCst);
-            let (epoch, tail) = unpack_tail_gen(cur);
-            if epoch & 1 == 0 {
-                break cur;
-            }
-            let closed = pack_tail_gen(epoch.wrapping_add(1), tail);
-            if self
-                .tail_gen_atomic()
-                .compare_exchange(cur, closed, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-            {
-                break closed;
-            }
-        };
+    fn open_with(&mut self, on_space: impl FnMut(&Self)) {
+        // Close first so an in-flight Go writer from an earlier generation fails its publish CAS
+        // before `head` is reset.
+        let frozen = self.freeze();
         let (closed_gen, tail) = unpack_tail_gen(frozen);
         self.head_atomic().store(u64::from(tail), Ordering::SeqCst);
         let opened = pack_tail_gen(closed_gen.wrapping_add(1), tail);
@@ -262,6 +227,28 @@ impl RxRing {
             res.is_ok(),
             "tail_gen changed while closed during RxRing::open"
         );
+        self.wake_parked_go(on_space);
+    }
+
+    fn freeze(&self) -> u64 {
+        loop {
+            let cur = self.tail_gen_atomic().load(Ordering::SeqCst);
+            let (epoch, tail) = unpack_tail_gen(cur);
+            if epoch & 1 == 0 {
+                return cur;
+            }
+            let closed = pack_tail_gen(epoch.wrapping_add(1), tail);
+            if self
+                .tail_gen_atomic()
+                .compare_exchange(cur, closed, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return closed;
+            }
+        }
+    }
+
+    fn wake_parked_go(&self, mut on_space: impl FnMut(&Self)) {
         if self.go_parked_atomic().load(Ordering::SeqCst) != 0 {
             on_space(self);
         }
@@ -274,25 +261,9 @@ impl RxRing {
         self.close_with(Self::signal_space);
     }
 
-    fn close_with(&mut self, mut on_space: impl FnMut(&Self)) {
-        loop {
-            let cur = self.tail_gen_atomic().load(Ordering::SeqCst);
-            let (epoch, tail) = unpack_tail_gen(cur);
-            if epoch & 1 == 0 {
-                break;
-            }
-            let closed = pack_tail_gen(epoch.wrapping_add(1), tail);
-            if self
-                .tail_gen_atomic()
-                .compare_exchange(cur, closed, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-            {
-                break;
-            }
-        }
-        if self.go_parked_atomic().load(Ordering::SeqCst) != 0 {
-            on_space(self);
-        }
+    fn close_with(&mut self, on_space: impl FnMut(&Self)) {
+        self.freeze();
+        self.wake_parked_go(on_space);
     }
 
     /// Drains ready batches in order, re-checking `tail_gen` after draining the current tail
@@ -343,12 +314,10 @@ impl RxRing {
         }
     }
 
-    fn commit_head(&self, next_head: u32, mut on_space: impl FnMut(&Self)) {
+    fn commit_head(&self, next_head: u32, on_space: impl FnMut(&Self)) {
         self.head_atomic()
             .store(u64::from(next_head), Ordering::SeqCst);
-        if self.go_parked_atomic().load(Ordering::SeqCst) != 0 {
-            on_space(self);
-        }
+        self.wake_parked_go(on_space);
     }
 
     fn drain_batches_with(
@@ -959,6 +928,10 @@ mod tests {
         assert_eq!(wakes, 1);
 
         ring.open_with(|_| wakes += 1);
+        assert_eq!(
+            wakes, 2,
+            "open must wake a Go writer parked on the old generation"
+        );
         let (new_gen, new_tail) = unpack_tail_gen(raw.tail_gen.load(Ordering::Acquire));
         assert_eq!(new_gen, 3);
         assert_eq!(new_tail, old_tail);

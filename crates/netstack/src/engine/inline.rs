@@ -41,12 +41,12 @@ impl InlineSlot {
     }
 
     pub(super) fn take_pending(&mut self) -> Option<InlineDone> {
-        if !matches!(self, InlineSlot::Pending(_)) {
-            return None;
-        }
-        match std::mem::replace(self, InlineSlot::Disabled) {
+        match std::mem::take(self) {
             InlineSlot::Pending(done) => Some(done),
-            InlineSlot::Disabled | InlineSlot::Ready(_) => unreachable!(),
+            other => {
+                *self = other;
+                None
+            }
         }
     }
 
@@ -128,12 +128,11 @@ impl TcpStack {
         gather: &mut Gather<'_>,
         egress: &mut dyn Egress,
     ) -> bool {
-        let Some(done) = self.inline.take_pending() else {
+        if !matches!(self.inline, InlineSlot::Pending(_)) {
             return false;
-        };
+        }
         self.flush(gather);
-        self.commit_inline(done, egress);
-        true
+        self.flush_inline(egress)
     }
 
     pub(super) fn claim_pending_inline_for_shutdown(&mut self) {

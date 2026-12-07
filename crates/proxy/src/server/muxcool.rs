@@ -1352,8 +1352,9 @@ mod tests {
     }
 
     /// Opens session 1 as sing-mux over smux, whose stream 3 goes to a flow `echo` holds
-    /// unread, and waits for the four tasks serving it: the Pump, `mux::serve`, and the inner
-    /// smux reader and driver. Returns the bytes written to the connection.
+    /// unread, and waits for the three tasks serving it: the Pump, `mux::serve`, and the inner
+    /// smux session's task, which both reads and drives its writer. Returns the bytes written to
+    /// the connection.
     async fn open_held_smux(client: &mut DuplexStream, echo: &Echo, tracked: &Tracked) -> usize {
         let mut req = vec![0u8, 0];
         crate::addr_codec::SOCKS
@@ -1373,8 +1374,8 @@ mod tests {
         .await;
         within(
             Duration::from_secs(1),
-            || tracked.running() == 4,
-            "expected 4 nested session tasks (Pump + mux::serve + smux reader/driver)",
+            || tracked.running() == 3,
+            "expected 3 nested session tasks (Pump + mux::serve + smux session)",
         )
         .await;
         opening.len()
@@ -1432,7 +1433,7 @@ mod tests {
             // Outer scope must NOT be clobbered by muxcool::serve's child_scope.
             assert_eq!(
                 outer_scope.len(),
-                4,
+                3,
                 "muxcool::serve clobbered outer scope registration"
             );
 
@@ -1504,7 +1505,7 @@ mod tests {
             within(
                 Duration::from_secs(2),
                 || tracked.running() == 0,
-                "Conn::drop did not stop bucket-parked smux reader/driver",
+                "Conn::drop did not stop the bucket-parked smux session task",
             )
             .await;
 
@@ -1569,12 +1570,12 @@ mod tests {
             assert_broken(&mut gc, b"after-stop").await;
             drop(gc);
 
-            // Prove EVERY task of the old Session 1 (Pump + mux::serve + inner SmuxSession reader
-            // & driver) has exited WHILE the outer Mux.Cool connection and sibling stay open!
+            // Prove EVERY task of the old Session 1 (Pump + mux::serve + inner SmuxSession task)
+            // has exited WHILE the outer Mux.Cool connection and sibling stay open!
             within(
                 Duration::from_secs(2),
                 || tracked.running() <= 1,
-                "old nested SmuxSession driver tasks did not exit while outer Mux.Cool stayed open",
+                "old nested SmuxSession tasks did not exit while outer Mux.Cool stayed open",
             )
             .await;
             assert_eq!(tracked.running(), 1);

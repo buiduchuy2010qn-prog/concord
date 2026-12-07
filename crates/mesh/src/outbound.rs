@@ -26,18 +26,42 @@ pub(crate) struct TailscaleOutbound {
     pub(crate) info: OutboundInfo,
 }
 
-fn outside_tailnet(dst: &Address) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::AddrNotAvailable,
-        format!("tailscale: {dst} is outside the tailnet and no exit node is set"),
-    )
+#[derive(Clone, Copy)]
+enum Denied {
+    Refused,
+    Outside,
 }
 
-fn refused_addr(dst: &Address) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::AddrNotAvailable,
-        format!("tailscale: {dst} is refused during mesh handover"),
-    )
+impl Denied {
+    fn error(self, dst: &Address) -> io::Error {
+        let why = match self {
+            Self::Refused => "is refused during mesh handover",
+            Self::Outside => "is outside the tailnet and no exit node is set",
+        };
+        io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            format!("tailscale: {dst} {why}"),
+        )
+    }
+}
+
+enum Admit {
+    Mesh(ViewPermit),
+    Exit,
+    Wait(u64),
+}
+
+/// `exit` says whether this dial may still leave through the exit node.
+fn judge(view: &PublishedView, ip: IpAddr, exit: bool) -> Result<Admit, Denied> {
+    match view.judge_addr(ip) {
+        AddrVerdict::Dial(permit) => Ok(Admit::Mesh(permit)),
+        AddrVerdict::Wait(rev) => Ok(Admit::Wait(rev)),
+        AddrVerdict::Refuse => Err(Denied::Refused),
+        AddrVerdict::NotMine if exit && !view.snapshot.digest.exit_node.is_empty() => {
+            Ok(Admit::Exit)
+        }
+        AddrVerdict::NotMine => Err(Denied::Outside),
+    }
 }
 
 fn remaining(deadline: Instant) -> io::Result<std::time::Duration> {
@@ -48,10 +72,9 @@ fn remaining(deadline: Instant) -> io::Result<std::time::Duration> {
     Ok(left)
 }
 
-enum PublishVerdict {
-    Commit,
-    Retry,
-    Abort(io::Error),
+fn dial_deadline(cx: &DialCx<'_>) -> Instant {
+    let cap = Instant::now() + START_TIMEOUT;
+    cx.deadline.map_or(cap, |deadline| deadline.min(cap))
 }
 
 async fn borrow_tunnel(
@@ -79,50 +102,10 @@ async fn borrow_tunnel(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AddrAdmission {
-    /// Admitted directly by tailnet peer/subnet claim (`AddrVerdict::Dial`).
-    Mesh,
-    /// Admitted only via configured exit node (`AddrVerdict::NotMine` with non-empty `exit_node`).
-    ExitNode,
-}
-
-#[derive(Default)]
-struct FilteredIps {
-    ips: LookupIps,
-    sources: Vec<(IpAddr, AddrAdmission)>,
-}
-
-impl FilteredIps {
-    fn push(&mut self, ip: IpAddr, admission: AddrAdmission) {
-        match ip {
-            IpAddr::V4(_) => self.ips.v4.push(ip),
-            IpAddr::V6(_) => self.ips.v6.push(ip),
-        }
-        self.sources.push((ip, admission));
-    }
-
-    fn admission_of(&self, ip: IpAddr) -> io::Result<AddrAdmission> {
-        let ip = unmap(ip);
-        self.sources
-            .iter()
-            .find_map(|&(addr, src)| (addr == ip).then_some(src))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "dialed address missing from admitted candidates",
-                )
-            })
-    }
-}
-
-fn unmap_socket_addr(addr: SocketAddr) -> SocketAddr {
-    match addr {
-        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
-            Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
-            None => SocketAddr::V6(v6),
-        },
-        SocketAddr::V4(_) => addr,
+fn unmap_socket(addr: SocketAddr) -> SocketAddr {
+    match unmap(addr.ip()) {
+        IpAddr::V4(v4) => SocketAddr::new(IpAddr::V4(v4), addr.port()),
+        IpAddr::V6(_) => addr,
     }
 }
 
@@ -144,17 +127,9 @@ impl DialClaims {
         }
     }
 
-    fn allows_exit(self, view: &PublishedView) -> bool {
-        !matches!(self, Self::Waited) && !view.snapshot.digest.exit_node.is_empty()
+    fn exit_ok(self) -> bool {
+        !matches!(self, Self::Waited)
     }
-}
-
-struct PublishTarget<'a> {
-    ip: IpAddr,
-    admission: AddrAdmission,
-    dst: &'a Address,
-    claims: DialClaims,
-    deadline: Instant,
 }
 
 async fn wait_for_ready_view(
@@ -169,80 +144,70 @@ async fn wait_for_ready_view(
     Ok(())
 }
 
+/// Returns the permit to dial `ip` under and whether it leaves through the exit node.
 async fn admit_addr(
     slot: &TailnetSlot,
     ip: IpAddr,
-    allow_exit: bool,
+    exit: bool,
     dst: &Address,
     deadline: Instant,
     claims: &mut DialClaims,
-) -> io::Result<(ViewPermit, AddrAdmission)> {
+) -> io::Result<(ViewPermit, bool)> {
     let ip = unmap(ip);
     loop {
         let view = slot.view();
-        match view.judge_addr(ip) {
-            AddrVerdict::Dial(permit) => return Ok((permit, AddrAdmission::Mesh)),
-            AddrVerdict::Refuse => return Err(refused_addr(dst)),
-            AddrVerdict::Wait(rev) => {
+        if view.ready_stack_id.is_none() && view.judge_addr(ip) == AddrVerdict::NotMine {
+            wait_for_ready_view(slot, &view, deadline).await?;
+            continue;
+        }
+        match judge(&view, ip, exit && claims.exit_ok()).map_err(|denied| denied.error(dst))? {
+            Admit::Mesh(permit) => return Ok((permit, false)),
+            Admit::Exit => return Ok((view.permit(), true)),
+            Admit::Wait(rev) => {
                 *claims = DialClaims::Waited;
                 slot.wait_view_after(rev, deadline).await?;
-            }
-            AddrVerdict::NotMine => {
-                if view.ready_stack_id.is_none() {
-                    wait_for_ready_view(slot, &view, deadline).await?;
-                    continue;
-                }
-                if !allow_exit || !claims.allows_exit(&view) {
-                    return Err(outside_tailnet(dst));
-                }
-                return Ok((view.permit(), AddrAdmission::ExitNode));
             }
         }
     }
 }
 
-async fn verify_publish_addr(
+/// Gate 3: whether a connection opened on `tunnel` may be handed out; `Ok(false)` retries.
+async fn admit_publish(
     slot: &TailnetSlot,
     tunnel: &Tunnel,
     permit: ViewPermit,
-    target: &PublishTarget<'_>,
-) -> PublishVerdict {
+    ip: IpAddr,
+    exit: bool,
+    dst: &Address,
+    deadline: Instant,
+) -> io::Result<bool> {
     #[cfg(test)]
     slot.run_before_outbound_publish();
     let stack_id = tunnel.stack_id();
     let cur_view = slot.view();
     let gate = tunnel.admit_publish_rev(permit.rev);
     if cur_view.ready_stack_id == Some(stack_id) && gate.is_ok() {
-        return PublishVerdict::Commit;
+        return Ok(true);
     }
     if matches!(gate, Err(GateReject::Revoked)) {
-        return PublishVerdict::Abort(io::Error::new(
+        return Err(io::Error::new(
             io::ErrorKind::NotConnected,
             "tailscale mesh generation was revoked",
         ));
     }
-    if cur_view.rev == permit.rev
-        && let Err(err) = slot.wait_view_after(permit.rev, target.deadline).await
-    {
-        return PublishVerdict::Abort(err);
+    if cur_view.rev == permit.rev {
+        slot.wait_view_after(permit.rev, deadline).await?;
     }
     let next = slot.view();
-    if next.generation != permit.generation {
-        return PublishVerdict::Retry;
+    if next.generation != permit.generation
+        || matches!(
+            judge(&next, ip, exit).map_err(|denied| denied.error(dst))?,
+            Admit::Wait(_)
+        )
+    {
+        return Ok(false);
     }
-    match next.judge_addr(target.ip) {
-        AddrVerdict::Dial(_) => {}
-        AddrVerdict::Refuse => return PublishVerdict::Abort(refused_addr(target.dst)),
-        AddrVerdict::Wait(_) => return PublishVerdict::Retry,
-        AddrVerdict::NotMine
-            if target.admission == AddrAdmission::ExitNode && target.claims.allows_exit(&next) => {}
-        AddrVerdict::NotMine => return PublishVerdict::Abort(outside_tailnet(target.dst)),
-    }
-    if next.ready_stack_id == Some(stack_id) && tunnel.admit_publish_rev(next.rev).is_ok() {
-        PublishVerdict::Commit
-    } else {
-        PublishVerdict::Retry
-    }
+    Ok(next.ready_stack_id == Some(stack_id) && tunnel.admit_publish_rev(next.rev).is_ok())
 }
 
 async fn lookup_tailnet_admitted(
@@ -269,39 +234,29 @@ async fn filter_ips_with_judge(
     dst: &Address,
     deadline: Instant,
     claims: &mut DialClaims,
-) -> io::Result<(Arc<PublishedView>, FilteredIps)> {
-    loop {
+) -> io::Result<(Arc<PublishedView>, LookupIps)> {
+    'view: loop {
         let view = slot.view();
-        let exit_ok = claims.allows_exit(&view);
-        let mut wait_rev = None;
-        let mut filtered = FilteredIps::default();
-        let mut any_refused = false;
+        let mut ips = LookupIps::default();
+        let mut denied = Denied::Outside;
         for &raw_ip in raw.v4.iter().chain(raw.v6.iter()) {
             let ip = unmap(raw_ip);
-            match view.judge_addr(ip) {
-                AddrVerdict::Dial(_) => filtered.push(ip, AddrAdmission::Mesh),
-                AddrVerdict::Wait(rev) => {
-                    wait_rev = Some(rev);
-                    break;
+            match judge(&view, ip, claims.exit_ok()) {
+                Ok(Admit::Wait(rev)) => {
+                    *claims = DialClaims::Waited;
+                    slot.wait_view_after(rev, deadline).await?;
+                    continue 'view;
                 }
-                AddrVerdict::Refuse => any_refused = true,
-                AddrVerdict::NotMine if exit_ok => filtered.push(ip, AddrAdmission::ExitNode),
-                AddrVerdict::NotMine => {}
+                Ok(_) if ip.is_ipv4() => ips.v4.push(ip),
+                Ok(_) => ips.v6.push(ip),
+                Err(Denied::Refused) => denied = Denied::Refused,
+                Err(Denied::Outside) => {}
             }
         }
-        if let Some(rev) = wait_rev {
-            *claims = DialClaims::Waited;
-            slot.wait_view_after(rev, deadline).await?;
-            continue;
+        if ips.is_empty() {
+            return Err(denied.error(dst));
         }
-        if filtered.ips.is_empty() {
-            return Err(if any_refused {
-                refused_addr(dst)
-            } else {
-                outside_tailnet(dst)
-            });
-        }
-        return Ok((view, filtered));
+        return Ok((view, ips));
     }
 }
 
@@ -347,18 +302,18 @@ async fn resolve_domain_for_dial(
     dst: &Address,
     deadline: Instant,
     claims: &mut DialClaims,
-) -> io::Result<(Arc<PublishedView>, FilteredIps)> {
+) -> io::Result<(Arc<PublishedView>, LookupIps)> {
     let raw = loop {
         let view = slot.view();
         if let Some(claim) = view.judge_name(host).held() {
             claims.claim_name();
             break lookup_held_name(slot, (view, claim), host, deadline, claims, || {
-                refused_addr(dst)
+                Denied::Refused.error(dst)
             })
             .await?;
         }
         if !claims.can_query_profile() {
-            return Err(refused_addr(dst));
+            return Err(Denied::Refused.error(dst));
         }
         if view.ready_stack_id.is_some() {
             break resolver.lookup(host, IpVersion::Dual, initiator).await?;
@@ -385,26 +340,23 @@ impl Outbound for TailscaleOutbound {
 
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         cx.admits(TAILSCALE)?;
-        let wait = cx
-            .remaining()
-            .map_or(START_TIMEOUT, |left| left.min(START_TIMEOUT));
-        let deadline = Instant::now() + wait;
+        let deadline = dial_deadline(cx);
         let mut claims = DialClaims::Unclaimed;
         loop {
-            let (tunnel, permit, ip, admission, conn) = match dst {
+            let (tunnel, permit, ip, exit, conn) = match dst {
                 Address::Socket(addr) => {
-                    let addr = unmap_socket_addr(*addr);
+                    let addr = unmap_socket(*addr);
                     let ip = addr.ip();
-                    let (permit, admission) =
+                    let (permit, exit) =
                         admit_addr(&self.slot, ip, true, dst, deadline, &mut claims).await?;
                     let Some(tunnel) = borrow_tunnel(&self.slot, permit, deadline).await? else {
                         continue;
                     };
                     let conn = open_tcp(&tunnel, deadline, addr).await?;
-                    (tunnel, permit, ip, admission, conn)
+                    (tunnel, permit, ip, exit, conn)
                 }
                 Address::Domain(host, _) => {
-                    let (view, filtered) = resolve_domain_for_dial(
+                    let (view, ips) = resolve_domain_for_dial(
                         &self.slot,
                         (&*cx.env.resolver, cx.initiator),
                         host,
@@ -424,31 +376,15 @@ impl Outbound for TailscaleOutbound {
                             Ok((target.ip(), conn))
                         }
                     };
-                    let (chosen_ip, conn) =
-                        dial_found(cx, filtered.ips.clone(), dst, IpVersion::Dual, open).await?;
-                    (
-                        tunnel,
-                        permit,
-                        unmap(chosen_ip),
-                        filtered.admission_of(chosen_ip)?,
-                        conn,
-                    )
+                    let (chosen_ip, conn) = dial_found(cx, ips, dst, IpVersion::Dual, open).await?;
+                    let ip = unmap(chosen_ip);
+                    let exit = matches!(judge(&view, ip, claims.exit_ok()), Ok(Admit::Exit));
+                    (tunnel, permit, ip, exit, conn)
                 }
             };
-            let target = PublishTarget {
-                ip,
-                admission,
-                dst,
-                claims,
-                deadline,
-            };
-            match verify_publish_addr(&self.slot, &tunnel, permit, &target).await {
-                PublishVerdict::Commit => {
-                    cx.reach(target.ip);
-                    return Ok(Box::new(IpStream::new(conn, tunnel)));
-                }
-                PublishVerdict::Retry => drop(conn),
-                PublishVerdict::Abort(err) => return Err(err),
+            if admit_publish(&self.slot, &tunnel, permit, ip, exit, dst, deadline).await? {
+                cx.reach(ip);
+                return Ok(Box::new(IpStream::new(conn, tunnel)));
             }
         }
     }
@@ -459,20 +395,17 @@ impl Outbound for TailscaleOutbound {
         hint: &Address,
     ) -> io::Result<Arc<dyn PacketSession>> {
         cx.admits(TAILSCALE)?;
-        let wait = cx
-            .remaining()
-            .map_or(START_TIMEOUT, |left| left.min(START_TIMEOUT));
-        let deadline = Instant::now() + wait;
+        let deadline = dial_deadline(cx);
         let mut claims = DialClaims::Unclaimed;
-        let (initial_permit, check_ip, initial_admission, seed_host) = match hint {
+        let (mut permit, ip, exit, seed_host) = match hint {
             Address::Socket(addr) => {
                 let ip = unmap(addr.ip());
-                let (permit, admission) =
+                let (permit, exit) =
                     admit_addr(&self.slot, ip, true, hint, deadline, &mut claims).await?;
-                (permit, ip, admission, None)
+                (permit, ip, exit, None)
             }
             Address::Domain(host, _) => {
-                let (view, filtered) = resolve_domain_for_dial(
+                let (view, ips) = resolve_domain_for_dial(
                     &self.slot,
                     (&*cx.env.resolver, cx.initiator),
                     host,
@@ -482,7 +415,7 @@ impl Outbound for TailscaleOutbound {
                 )
                 .await
                 .map_err(|err| io::Error::new(err.kind(), format!("can't resolve ip: {err}")))?;
-                let chosen_ip = filtered.ips.first(IpVersion::Dual).ok_or_else(|| {
+                let ip = ips.first(IpVersion::Dual).ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::NotFound,
                         format!(
@@ -491,70 +424,47 @@ impl Outbound for TailscaleOutbound {
                         ),
                     )
                 })?;
-                let admission = filtered.admission_of(chosen_ip)?;
-                (view.permit(), chosen_ip, admission, Some(host.as_str()))
+                let exit = matches!(judge(&view, ip, claims.exit_ok()), Ok(Admit::Exit));
+                (view.permit(), ip, exit, Some(host.as_str()))
             }
         };
-        let mut pending = Some(initial_permit);
         loop {
-            let permit = match pending.take() {
-                Some(first) => first,
-                None => {
-                    let (permit, _) = admit_addr(
-                        &self.slot,
-                        check_ip,
-                        initial_admission == AddrAdmission::ExitNode,
-                        hint,
-                        deadline,
-                        &mut claims,
-                    )
-                    .await?;
-                    permit
+            if let Some(tunnel) = borrow_tunnel(&self.slot, permit, deadline).await? {
+                let session = StackSession::new(
+                    tunnel.stack.bind_udp()?,
+                    TailscaleUdp {
+                        tunnel: tunnel.clone(),
+                        slot: self.slot.clone(),
+                        resolver: cx.env.resolver.clone(),
+                        initiator: cx.initiator,
+                    },
+                );
+                if let Some(host) = seed_host {
+                    session.seed_resolved(host, ip);
                 }
-            };
-            let Some(tunnel) = borrow_tunnel(&self.slot, permit, deadline).await? else {
-                continue;
-            };
-            let session = StackSession::new(
-                tunnel.stack.bind_udp()?,
-                TailscaleUdp {
-                    tunnel: tunnel.clone(),
-                    slot: self.slot.clone(),
-                    resolver: cx.env.resolver.clone(),
-                    initiator: cx.initiator,
-                },
-            );
-            if let Some(host) = seed_host {
-                session.seed_resolved(host, check_ip);
-            }
-            let target = PublishTarget {
-                ip: check_ip,
-                admission: initial_admission,
-                dst: hint,
-                claims,
-                deadline,
-            };
-            match verify_publish_addr(&self.slot, &tunnel, permit, &target).await {
-                PublishVerdict::Commit => return Ok(Arc::new(session)),
-                PublishVerdict::Retry => {
-                    drop(session);
-                    continue;
-                }
-                PublishVerdict::Abort(err) => {
-                    drop(session);
-                    return Err(err);
+                let publish_exit = exit && claims.exit_ok();
+                if admit_publish(
+                    &self.slot,
+                    &tunnel,
+                    permit,
+                    ip,
+                    publish_exit,
+                    hint,
+                    deadline,
+                )
+                .await?
+                {
+                    return Ok(Arc::new(session));
                 }
             }
+            (permit, _) = admit_addr(&self.slot, ip, exit, hint, deadline, &mut claims).await?;
         }
     }
 
     async fn resolve_udp(&self, cx: &DialCx<'_>, host: &str) -> Option<io::Result<IpAddr>> {
         let initial = self.slot.view();
         let claim = initial.judge_name(host).held()?;
-        let wait = cx
-            .remaining()
-            .map_or(START_TIMEOUT, |left| left.min(START_TIMEOUT));
-        let deadline = Instant::now() + wait;
+        let deadline = dial_deadline(cx);
         let dst = Address::Domain(host.into(), 0);
         let resolved = async {
             cx.admits(TAILSCALE)?;
@@ -568,11 +478,9 @@ impl Outbound for TailscaleOutbound {
                 || self.slot.refuse_error("tailscale DNS claim refused"),
             )
             .await?;
-            let (_, filtered) =
+            let (_, ips) =
                 filter_ips_with_judge(&self.slot, &raw, &dst, deadline, &mut claims).await?;
-            filtered
-                .ips
-                .first(IpVersion::Dual)
+            ips.first(IpVersion::Dual)
                 .ok_or_else(|| CoreError::IpNotFound(host.to_string()).into())
         };
         Some(resolved.await.map_err(|err: io::Error| {
@@ -601,7 +509,7 @@ impl SessionTunnel for TailscaleUdp {
             let dst = Address::Domain(host.as_str().into(), 0);
             let deadline = Instant::now() + START_TIMEOUT;
             let mut claims = DialClaims::Unclaimed;
-            let (_, filtered) = resolve_domain_for_dial(
+            let (_, ips) = resolve_domain_for_dial(
                 &slot,
                 (&*resolver, initiator),
                 &host,
@@ -610,9 +518,7 @@ impl SessionTunnel for TailscaleUdp {
                 &mut claims,
             )
             .await?;
-            filtered
-                .ips
-                .first(IpVersion::Dual)
+            ips.first(IpVersion::Dual)
                 .ok_or_else(|| CoreError::IpNotFound(host).into())
         }
     }
@@ -622,16 +528,13 @@ impl SessionTunnel for TailscaleUdp {
     }
 
     fn admits_target(&self, target: SocketAddr) -> io::Result<()> {
-        let view = self.slot.view();
-        match view.judge_addr(target.ip()) {
-            AddrVerdict::Dial(_) => Ok(()),
-            AddrVerdict::Refuse => Err(refused_addr(&Address::Socket(target))),
-            AddrVerdict::Wait(_) => Err(io::Error::new(
+        match judge(&self.slot.view(), target.ip(), true) {
+            Ok(Admit::Wait(_)) => Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "tailscale claims are still settling",
             )),
-            AddrVerdict::NotMine if !view.snapshot.digest.exit_node.is_empty() => Ok(()),
-            AddrVerdict::NotMine => Err(outside_tailnet(&Address::Socket(target))),
+            Ok(_) => Ok(()),
+            Err(denied) => Err(denied.error(&Address::Socket(target))),
         }
     }
 }
@@ -894,24 +797,19 @@ mod tests {
             }),
             ApplyResult::Applied
         ));
-        let target = PublishTarget {
-            ip: IpAddr::from([100, 64, 0, 2]),
-            admission: AddrAdmission::Mesh,
-            dst: &dst,
-            claims: DialClaims::Unclaimed,
-            deadline: Instant::now() + Duration::from_secs(2),
-        };
+        let ip = IpAddr::from([100, 64, 0, 2]);
+        let deadline = Instant::now() + Duration::from_secs(2);
         assert!(
             matches!(
-                verify_publish_addr(&slot, &v1, permit_v1, &target).await,
-                PublishVerdict::Retry
+                admit_publish(&slot, &v1, permit_v1, ip, false, &dst, deadline).await,
+                Ok(false)
             ),
             "Gate 3 must reject a TCP/UDP resource bound to old stack v1 after swap to v2"
         );
         let permit_v2 = slot.view().permit();
         assert!(matches!(
-            verify_publish_addr(&slot, &v2, permit_v2, &target).await,
-            PublishVerdict::Commit
+            admit_publish(&slot, &v2, permit_v2, ip, false, &dst, deadline).await,
+            Ok(true)
         ));
 
         // 2. End-to-end UDP `associate`: pause right before Gate 3 on stack `v2`, swap to `v3`,
@@ -1214,7 +1112,7 @@ mod tests {
 
     /// §13.7 ⑤.8 (r16 #3): domain UDP `associate` resolves & filters ONCE, seeds the exact resolved
     /// IP (never calling resolver a second time), and Gate 3 re-judges that actual IP on same-gen
-    /// view changes (refusing when the actual IP becomes Refuse).
+    /// view changes (refusing when the actual IP leaves the mesh, even with an exit node set).
     #[tokio::test]
     async fn domain_udp_resolves_once_and_gate3_refuses_actual_ip_on_same_gen_change_r16_3() {
         let tasks = Tasks::current(Default::default(), Default::default());
@@ -1329,8 +1227,9 @@ mod tests {
         assert_eq!(lock(&sent_dsts)[0], [10, 99, 0, 11]);
         drop(session);
 
-        // (b) Same-gen netmap revision before Gate 3 drops subnet `10.99.0.0/24` (Dial -> NotMine
-        //     with no exit node) -> Gate 3 MUST reject the resolved concrete IP `10.99.0.11`.
+        // (b) Same-gen netmap revision before Gate 3 drops subnet `10.99.0.0/24` and sets an exit
+        //     node: `10.99.0.11` was admitted by the mesh, not the exit node, so Gate 3 MUST reject
+        //     it rather than let it leave through the exit node.
         let slot_g = TailnetSlot::for_test(
             Tailnet::ephemeral(),
             PathBuf::from("/tmp/r16-3-udp-g"),
@@ -1407,10 +1306,9 @@ mod tests {
         });
         let slot_flip = slot_refuse.clone();
         slot_refuse.set_before_outbound_publish(Some(Box::new(move || {
-            // Same-gen netmap drops the subnet -> `10.99.0.11` is now NotMine (no exit_node) -> Abort!
             let _ = slot_flip.apply(SlotEvent::Netmap {
                 generation: 1,
-                json: r#"{"state":"Running","self":{"id":"r","addrs":["100.64.0.1"]},"peers":[]}"#,
+                json: r#"{"state":"Running","self":{"id":"r","addrs":["100.64.0.1"]},"exit_node":"exit1","peers":[{"id":"exit1","name":"exit","addrs":["100.64.0.50"]}]}"#,
                 links: &[],
             });
         })));
@@ -1445,7 +1343,205 @@ mod tests {
         slot_refuse.finish_close(4);
     }
 
-    /// §13.7 ⑤.8 (r16 #3): TCP multi-IP uses the winning IP's own `AddrAdmission` (not batch
+    fn stub_node() -> io::Result<ManagedNode> {
+        Ok(ManagedNode::Stub {
+            _guard: Box::new(()),
+            sent_packets: None,
+            dns: None,
+        })
+    }
+
+    const ROUTED: &str = r#"{"state":"Running","self":{"id":"s","addrs":["100.64.0.1"]},"peers":[{"id":"p","name":"gw","addrs":["100.64.0.9"],"routes":["10.99.0.0/24"]}]}"#;
+    const BEHIND_EXIT: &str = r#"{"state":"Running","self":{"id":"s","addrs":["100.64.0.1"]},"exit_node":"exit1","peers":[{"id":"exit1","name":"exit","addrs":["100.64.0.50"]}]}"#;
+
+    /// A domain UDP target admitted by a mesh route stays refused when a generation change makes
+    /// Gate 3 retry and the new generation drops that route but has an exit node.
+    #[tokio::test]
+    async fn domain_udp_retry_after_a_generation_change_does_not_move_a_mesh_target_to_the_exit_node()
+     {
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let slot = TailnetSlot::for_test(
+            Tailnet::ephemeral(),
+            PathBuf::from("/tmp/svc2-udp-generation-retry"),
+            DirReceipts::default(),
+            tasks.clone(),
+        );
+        let (attempt, node_tasks, _tracker) = Attempt::new_for_unit(1, &tasks);
+        assert!(attempt.node.launch(stub_node).is_ok());
+        let _ = slot.apply(SlotEvent::Start(StartRequest {
+            attempt: attempt.clone(),
+            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            lease: StartLease::Current,
+        }));
+        let stop = CancellationToken::new();
+        let tunnel = wire_tunnel_for_attempt(&slot, &attempt, &node_tasks, &stop);
+        let _ = slot.apply(SlotEvent::Tunnel {
+            generation: 1,
+            target_ver: 0,
+            update: TunnelUpdate::Ready(tunnel),
+        });
+        let _ = slot.apply(SlotEvent::Netmap {
+            generation: 1,
+            json: ROUTED,
+            links: &[],
+        });
+
+        let (next, next_tasks, _next_tracker) = Attempt::new_for_unit(2, &tasks);
+        assert!(next.node.launch(stub_node).is_ok());
+        let stop_next = CancellationToken::new();
+        slot.set_before_outbound_publish(Some(Box::new({
+            let slot = slot.clone();
+            let next = next.clone();
+            let stop_next = stop_next.clone();
+            move || {
+                let _ = slot.apply(SlotEvent::Start(StartRequest {
+                    attempt: next.clone(),
+                    gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+                    lease: StartLease::Current,
+                }));
+                let tunnel = wire_tunnel_for_attempt(&slot, &next, &next_tasks, &stop_next);
+                let _ = slot.apply(SlotEvent::Tunnel {
+                    generation: 2,
+                    target_ver: 0,
+                    update: TunnelUpdate::Ready(tunnel),
+                });
+                let _ = slot.apply(SlotEvent::Netmap {
+                    generation: 2,
+                    json: BEHIND_EXIT,
+                    links: &[],
+                });
+            }
+        })));
+
+        let resolver = Arc::new(SequenceResolver {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            answers: vec![LookupIps {
+                v4: vec![IpAddr::from([10, 99, 0, 11])],
+                v6: Vec::new(),
+            }],
+        });
+        let mut env = test_env();
+        env.resolver = resolver.clone();
+        let cx = DialCx::new(&env, Initiator::Direct, None);
+        let outbound = TailscaleOutbound {
+            slot: slot.clone(),
+            platform: test_platform(),
+            info: test_outbound_info(),
+        };
+        let hint = Address::Domain("svc.public.test".into(), 5353);
+        let err = outbound
+            .associate(&cx, &hint)
+            .await
+            .err()
+            .expect("a mesh-admitted target must not be retried through the exit node");
+        assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
+        let view = slot.view();
+        assert_eq!(
+            view.generation, 2,
+            "Gate 3 must have retried across the change"
+        );
+        assert!(view.ready_stack_id.is_some());
+        assert_eq!(
+            view.judge_addr(IpAddr::from([10, 99, 0, 11])),
+            AddrVerdict::NotMine
+        );
+        assert_eq!(resolver.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        stop.cancel();
+        stop_next.cancel();
+        attempt.revoke();
+        next.revoke();
+        slot.finish_close(2);
+    }
+
+    /// A UDP dial that waited out a handover stays refused when the confirmed node no longer
+    /// routes its target but has an exit node.
+    #[tokio::test]
+    async fn udp_dial_that_waited_on_a_handover_is_refused_when_its_route_ends_behind_an_exit_node()
+    {
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let state_dir = PathBuf::from("/tmp/svc2-udp-waited-handover");
+        let old = TailnetSlot::for_test(
+            Tailnet::ephemeral(),
+            state_dir.clone(),
+            DirReceipts::default(),
+            tasks.clone(),
+        );
+        let (old_attempt, _, _) = Attempt::new_for_unit(1, &tasks);
+        let _ = old.apply(SlotEvent::Start(StartRequest {
+            attempt: old_attempt.clone(),
+            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            lease: StartLease::Current,
+        }));
+        let _ = old.apply(SlotEvent::Netmap {
+            generation: 1,
+            json: ROUTED,
+            links: &[],
+        });
+        let frozen = old.retire();
+
+        let slot = TailnetSlot::for_test(
+            Tailnet::ephemeral(),
+            state_dir,
+            DirReceipts::default(),
+            tasks.clone(),
+        );
+        let _ = slot.apply(SlotEvent::Adopt(frozen));
+        let (attempt, node_tasks, _tracker) = Attempt::new_for_unit(2, &tasks);
+        assert!(attempt.node.launch(stub_node).is_ok());
+        let _ = slot.apply(SlotEvent::Start(StartRequest {
+            attempt: attempt.clone(),
+            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            lease: StartLease::Current,
+        }));
+        let target = IpAddr::from([10, 99, 0, 11]);
+        assert!(matches!(
+            slot.view().judge_addr(target),
+            AddrVerdict::Wait(_)
+        ));
+
+        let env = test_env();
+        let cx = DialCx::new(&env, Initiator::Direct, None);
+        let outbound = TailscaleOutbound {
+            slot: slot.clone(),
+            platform: test_platform(),
+            info: test_outbound_info(),
+        };
+        let hint = Address::Socket(SocketAddr::new(target, 5353));
+        let mut dial = std::pin::pin!(outbound.associate(&cx, &hint));
+        assert!(
+            poll_fn(|c| std::task::Poll::Ready(dial.as_mut().poll(c).is_pending())).await,
+            "the dial must wait for the handover"
+        );
+
+        let stop = CancellationToken::new();
+        let tunnel = wire_tunnel_for_attempt(&slot, &attempt, &node_tasks, &stop);
+        let _ = slot.apply(SlotEvent::Tunnel {
+            generation: 1,
+            target_ver: 0,
+            update: TunnelUpdate::Ready(tunnel),
+        });
+        let _ = slot.apply(SlotEvent::Netmap {
+            generation: 1,
+            json: BEHIND_EXIT,
+            links: &[],
+        });
+        assert_eq!(slot.view().judge_addr(target), AddrVerdict::NotMine);
+        assert!(slot.view().ready_stack_id.is_some());
+
+        let err = tokio::time::timeout(Duration::from_secs(2), dial)
+            .await
+            .expect("the waited dial did not settle")
+            .err()
+            .expect("a dial that waited on the handover must not leave through the exit node");
+        assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
+
+        stop.cancel();
+        attempt.revoke();
+        slot.finish_close(2);
+    }
+
+    /// §13.7 ⑤.8 (r16 #3): TCP multi-IP uses the winning IP's own admission (not batch
     /// `any_via_exit`), AND a real TCP 3-way handshake over userspace `NetStack` v1 followed by
     /// same-gen stack swap `v1 -> v2` before Gate 3 drops the v1 stream and re-handshakes on v2.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1540,10 +1636,10 @@ mod tests {
         });
 
         // (a) Multi-IP domain `[100.64.0.9 (Mesh), 203.0.113.9 (ExitNode)]`: winning IP `100.64.0.9`
-        //     was admitted as `AddrAdmission::Mesh`, NOT `ExitNode`. When same-gen view drops
+        //     was admitted as `Admit::Mesh`, NOT `Admit::Exit`. When same-gen view drops
         //     `100.64.0.9` while keeping `exit_node`, Gate 3 MUST reject `100.64.0.9`!
         let mut claims = DialClaims::Unclaimed;
-        let (_view, filtered) = filter_ips_with_judge(
+        let (view, _) = filter_ips_with_judge(
             &slot,
             &LookupIps {
                 v4: vec![
@@ -1558,18 +1654,14 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(
-            filtered
-                .admission_of(IpAddr::from([100, 64, 0, 9]))
-                .unwrap(),
-            AddrAdmission::Mesh
-        );
-        assert_eq!(
-            filtered
-                .admission_of(IpAddr::from([203, 0, 113, 9]))
-                .unwrap(),
-            AddrAdmission::ExitNode
-        );
+        assert!(matches!(
+            judge(&view, IpAddr::from([100, 64, 0, 9]), claims.exit_ok()),
+            Ok(Admit::Mesh(_))
+        ));
+        assert!(matches!(
+            judge(&view, IpAddr::from([203, 0, 113, 9]), claims.exit_ok()),
+            Ok(Admit::Exit)
+        ));
 
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
@@ -1994,18 +2086,10 @@ mod tests {
     }
 
     /// r17 Item 2 (§13.7 ⑤.8): IPv4-mapped IPv6 (`::ffff:203.0.113.9`) admitted via exit node is
-    /// unmapped during filtering so dialer and admission table agree on canonical IPv4; same-gen
-    /// netmap revision keeping the exit node before Gate 3 commits cleanly, and missing entries in
-    /// `FilteredIps::admission_of` return an error rather than defaulting to `Mesh`.
+    /// unmapped during filtering so the dialer and the admission judgement agree on canonical
+    /// IPv4; a same-gen netmap revision keeping the exit node before Gate 3 commits cleanly.
     #[tokio::test]
     async fn tcp_mapped_aaaa_exit_node_preserves_admission_across_same_gen_rev_r17_2() {
-        assert!(
-            FilteredIps::default()
-                .admission_of(IpAddr::from([203, 0, 113, 9]))
-                .is_err(),
-            "admission_of must return Err when dialed IP is missing from admitted candidates"
-        );
-
         let tracked = crate::testing::Tracked::new();
         let tasks = tracked.tasks.clone();
         let slot = TailnetSlot::for_test(
@@ -2310,7 +2394,7 @@ mod tests {
             0,
         ));
         assert_eq!(
-            unmap_socket_addr(mapped),
+            unmap_socket(mapped),
             SocketAddr::new(IpAddr::from([203, 0, 113, 9]), 443)
         );
         let native_v6 = SocketAddr::V6(std::net::SocketAddrV6::new(
@@ -2319,7 +2403,7 @@ mod tests {
             12,
             7,
         ));
-        assert_eq!(unmap_socket_addr(native_v6), native_v6);
+        assert_eq!(unmap_socket(native_v6), native_v6);
 
         let tracked = crate::testing::Tracked::new();
         let tasks = tracked.tasks.clone();
