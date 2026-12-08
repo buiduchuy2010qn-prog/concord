@@ -1,6 +1,6 @@
 use std::future::poll_fn;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -26,10 +26,18 @@ pub(crate) struct TailscaleOutbound {
     pub(crate) info: OutboundInfo,
 }
 
+/// Tailscale's service addresses (`net/tsaddr`), which only netstack answered. An exit node must
+/// never be sent them.
+const SERVICE_ADDRS: [IpAddr; 2] = [
+    IpAddr::V4(Ipv4Addr::new(100, 100, 100, 100)),
+    IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x53)),
+];
+
 #[derive(Clone, Copy)]
 enum Denied {
     Refused,
     Outside,
+    Service,
 }
 
 impl Denied {
@@ -37,6 +45,7 @@ impl Denied {
         let why = match self {
             Self::Refused => "is refused during mesh handover",
             Self::Outside => "is outside the tailnet and no exit node is set",
+            Self::Service => "is Tailscale's service address, which Concord does not serve",
         };
         Refused::error(
             io::ErrorKind::AddrNotAvailable,
@@ -57,6 +66,7 @@ fn judge(view: &PublishedView, ip: IpAddr, exit: bool) -> Result<Admit, Denied> 
         AddrVerdict::Dial(permit) => Ok(Admit::Mesh(permit)),
         AddrVerdict::Wait(rev) => Ok(Admit::Wait(rev)),
         AddrVerdict::Refuse => Err(Denied::Refused),
+        AddrVerdict::NotMine if SERVICE_ADDRS.contains(&unmap(ip)) => Err(Denied::Service),
         AddrVerdict::NotMine if exit && !view.snapshot.digest.exit_node.is_empty() => {
             Ok(Admit::Exit)
         }
@@ -268,8 +278,9 @@ async fn filter_ips_with_judge(
                 }
                 Ok(_) if ip.is_ipv4() => ips.v4.push(ip),
                 Ok(_) => ips.v6.push(ip),
-                Err(Denied::Refused) => denied = Denied::Refused,
                 Err(Denied::Outside) => {}
+                Err(Denied::Service) if matches!(denied, Denied::Refused) => {}
+                Err(why) => denied = why,
             }
         }
         if ips.is_empty() {
@@ -1637,6 +1648,56 @@ mod tests {
 
     const ROUTED: &str = r#"{"state":"Running","self":{"id":"s","addrs":["100.64.0.1"]},"peers":[{"id":"p","name":"gw","addrs":["100.64.0.9"],"routes":["10.99.0.0/24"]}]}"#;
     const BEHIND_EXIT: &str = r#"{"state":"Running","self":{"id":"s","addrs":["100.64.0.1"]},"exit_node":"exit1","peers":[{"id":"exit1","name":"exit","addrs":["100.64.0.50"]}]}"#;
+
+    #[tokio::test]
+    async fn the_service_addresses_are_refused_rather_than_sent_to_the_exit_node() {
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
+        let (attempt, node_tasks) = Attempt::new_for_unit(1, &tasks);
+        assert!(attempt.node.launch(stub_node).is_ok());
+        let _ = slot.apply(SlotEvent::Start(StartRequest {
+            attempt: attempt.clone(),
+            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            lease: StartLease::Current,
+        }));
+        let _ = slot.apply(SlotEvent::Netmap {
+            generation: 1,
+            json: BEHIND_EXIT,
+            links: &[],
+        });
+        let stop = CancellationToken::new();
+        let tunnel = wire_tunnel_for_attempt(&slot, &attempt, &node_tasks, &stop);
+        let _ = slot.apply(SlotEvent::Tunnel {
+            generation: 1,
+            target_ver: 0,
+            update: TunnelUpdate::Ready(tunnel),
+        });
+        let env = test_env();
+        let cx = DialCx::new(&env, Initiator::Direct, None);
+        let outbound = TailscaleOutbound {
+            slot,
+            platform: test_platform(),
+            info: test_outbound_info(),
+        };
+        let wait = Duration::from_secs(2);
+        for service in ["100.100.100.100:53", "[fd7a:115c:a1e0::53]:53"] {
+            let dst = Address::Socket(service.parse().unwrap());
+            let tcp = tokio::time::timeout(wait, outbound.connect(&cx, &dst))
+                .await
+                .expect("refused at once")
+                .err()
+                .expect("no stream to the exit node");
+            let udp = tokio::time::timeout(wait, outbound.associate(&cx, &dst))
+                .await
+                .expect("refused at once")
+                .err()
+                .expect("no session to the exit node");
+            for err in [tcp, udp] {
+                assert!(err.to_string().contains("service address"), "{err}");
+            }
+        }
+        stop.cancel();
+    }
 
     /// A domain UDP target admitted by a mesh route stays refused when a generation change makes
     /// Gate 3 retry and the new generation drops that route but has an exit node.

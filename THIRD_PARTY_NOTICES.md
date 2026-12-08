@@ -76,8 +76,7 @@ Dependencies that need a note:
   - MIT: metacubex/tailscale-wireguard-go (WireGuard LLC), metacubex/bart, fxamacker/cbor, x448/float16,
     josharian/native, jsimonetti/rtnetlink, mdlayher/netlink, mdlayher/socket, tailscale/certstore,
     tailscale/go-winio;
-  - Apache-2.0: metacubex/gvisor, golang/groupcache, google/btree, pires/go-proxyproto, safchain/ethtool,
-    go4.org/mem;
+  - Apache-2.0: golang/groupcache, pires/go-proxyproto, safchain/ethtool, go4.org/mem;
   - GPL-3.0: metacubex/randv2.
 - **`assets/ca-certificates.crt`** is embedded into the core as the CA bundle. The file in this repository is empty;
   CI fills it before building (Concord's `Check` job, and FlClash's build jobs for the copy they check out). If it is

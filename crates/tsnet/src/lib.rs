@@ -10,6 +10,7 @@
 
 use std::ffi::{c_char, c_void};
 use std::io;
+use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -23,14 +24,14 @@ mod stage;
 #[cfg(feature = "test-support")]
 mod test_support;
 
-pub use host::{Conns, Event, Host, Io, LoadError};
+pub use host::{Conns, Event, Host, Io, LoadError, Through};
 #[cfg(any(test, feature = "test-support"))]
 pub use rx_ring::testing as rx_ring_testing;
 pub use rx_ring::{RX_SLOTS, RX_STRIDE, RxRing};
 #[cfg(feature = "test-support")]
 pub use test_support::{StubFfiHooks, clear_stub_library_hooks, install_stub_library};
 
-const ABI_VERSION: i32 = 8;
+const ABI_VERSION: i32 = 9;
 /// The most packets one `Node::send_gso` or RX ring slot carries (`CTS_BATCH`).
 pub const BATCH: usize = 128;
 const EVENT_STATE: i32 = 1;
@@ -46,6 +47,10 @@ const CONTROL_TIMEOUT: i32 = 2;
 const IO_TIMEOUT: i64 = -1;
 const IO_FAILED: i64 = -2;
 const IO_CLOSED: i64 = -3;
+const CONN_DATAGRAM: i32 = 1;
+const CONN_TAILNET: i32 = 2;
+/// Where peers reach the node's `PeerAPI`; `go/cts.h`'s `CTS_PEERAPI_PORT`.
+pub const PEERAPI_PORT: u16 = 1;
 const IO_READ: i32 = 1;
 const IO_WRITE: i32 = 2;
 
@@ -91,6 +96,7 @@ type RxSpaceFn = rx_ring::SpaceRingFn;
 type SendFn = unsafe extern "C" fn(i64, *const *const u8, *const usize, *const u16, usize) -> usize;
 type QueryFn = unsafe extern "C" fn(i64, u64, *const u8, usize) -> i32;
 type ControlFn = unsafe extern "C" fn(i64, u64, *const c_char, usize) -> i32;
+type PeerApiFn = unsafe extern "C" fn(i64, i64, *const c_char, usize, *const c_char, usize) -> i32;
 type LinkFn = unsafe extern "C" fn(i64);
 type StopFn = unsafe extern "C" fn(i64);
 
@@ -104,6 +110,7 @@ pub struct Library {
     send: SendFn,
     query_dns: QueryFn,
     control: ControlFn,
+    serve_peerapi: PeerApiFn,
     link_changed: LinkFn,
     stop: StopFn,
     _lib: Option<libloading::Library>,
@@ -220,6 +227,7 @@ impl Library {
         let send_ptr = get_ptr("cts_send")?;
         let query_ptr = get_ptr("cts_query_dns")?;
         let control_ptr = get_ptr("cts_control")?;
+        let peerapi_ptr = get_ptr("cts_serve_peerapi")?;
         let link_ptr = get_ptr("cts_link_changed")?;
         let stop_ptr = get_ptr("cts_stop")?;
         // SAFETY: ABI version and RX ring layout matched above; each remaining symbol matches its
@@ -233,6 +241,7 @@ impl Library {
                 send: std::mem::transmute::<*const c_void, SendFn>(send_ptr),
                 query_dns: std::mem::transmute::<*const c_void, QueryFn>(query_ptr),
                 control: std::mem::transmute::<*const c_void, ControlFn>(control_ptr),
+                serve_peerapi: std::mem::transmute::<*const c_void, PeerApiFn>(peerapi_ptr),
                 link_changed: std::mem::transmute::<*const c_void, LinkFn>(link_ptr),
                 stop: std::mem::transmute::<*const c_void, StopFn>(stop_ptr),
             }
@@ -248,6 +257,7 @@ struct Bound {
     send: SendFn,
     query_dns: QueryFn,
     control: ControlFn,
+    serve_peerapi: PeerApiFn,
     link_changed: LinkFn,
     stop: StopFn,
 }
@@ -266,6 +276,7 @@ impl Bound {
             send: self.send,
             query_dns: self.query_dns,
             control: self.control,
+            serve_peerapi: self.serve_peerapi,
             link_changed: self.link_changed,
             stop: self.stop,
             _lib: lib,
@@ -426,6 +437,23 @@ impl Node {
     pub fn control(&self, id: u64, request: &str) -> bool {
         // SAFETY: Go copies the request before it returns.
         unsafe { (self.lib.control)(self.handle, id, request.as_ptr().cast(), request.len()) == 0 }
+    }
+
+    /// Hands the node the stream `conn` of `Host::conns`, which a peer at `remote` opened to
+    /// `local`'s `PeerAPI`. The node owns it when this returns true.
+    pub fn serve_peerapi(&self, conn: i64, remote: SocketAddr, local: SocketAddr) -> bool {
+        let (remote, local) = (remote.to_string(), local.to_string());
+        // SAFETY: Go copies both addresses before it returns.
+        unsafe {
+            (self.lib.serve_peerapi)(
+                self.handle,
+                conn,
+                remote.as_ptr().cast(),
+                remote.len(),
+                local.as_ptr().cast(),
+                local.len(),
+            ) == 0
+        }
     }
 
     /// The device's network changed under the node; it reopens its sockets and finds its paths
@@ -629,7 +657,7 @@ fn timeout(ns: i64, unit: fn(u64) -> Duration) -> Option<Duration> {
 
 unsafe extern "C" fn on_conn_open(
     user: *const c_void,
-    datagram: i32,
+    flags: i32,
     addr: *const c_char,
     addr_len: usize,
     timeout_ms: i64,
@@ -639,9 +667,15 @@ unsafe extern "C" fn on_conn_open(
         let addr = unsafe { text(addr, addr_len) };
         // SAFETY: `user` belongs to a live node.
         let conns = unsafe { shared(user) }.host.conns();
+        let through = if flags & CONN_TAILNET == 0 {
+            Through::DialerProxy
+        } else {
+            Through::Tailnet
+        };
         conns
             .open(
-                datagram != 0,
+                through,
+                flags & CONN_DATAGRAM != 0,
                 addr,
                 timeout(timeout_ms, Duration::from_millis),
             )
@@ -738,8 +772,8 @@ mod tests {
         let Err(err) = bound else {
             panic!("expected version mismatch");
         };
-        assert!(matches!(err, LoadError::Version { found: 7 }));
-        assert!(err.to_string().contains("ABI 7"));
+        assert!(matches!(err, LoadError::Version { found: 8 }));
+        assert!(err.to_string().contains("ABI 8"));
         assert!(err.to_string().contains(&format!("needs {ABI_VERSION}")));
         assert!(!unloaded.load(Ordering::SeqCst));
     }
@@ -885,6 +919,16 @@ mod tests {
     unsafe extern "C" fn stub_control(_: i64, _: u64, _: *const c_char, _: usize) -> i32 {
         0
     }
+    unsafe extern "C" fn stub_peerapi(
+        _: i64,
+        _: i64,
+        _: *const c_char,
+        _: usize,
+        _: *const c_char,
+        _: usize,
+    ) -> i32 {
+        0
+    }
     unsafe extern "C" fn stub_link(_: i64) {}
     unsafe extern "C" fn stub_stop(_: i64) {}
 
@@ -936,6 +980,7 @@ mod tests {
             "cts_send" => Ok(stub_send as *const c_void),
             "cts_query_dns" => Ok(stub_query as *const c_void),
             "cts_control" => Ok(stub_control as *const c_void),
+            "cts_serve_peerapi" => Ok(stub_peerapi as *const c_void),
             "cts_link_changed" => Ok(stub_link as *const c_void),
             "cts_stop" => Ok(stub_stop as *const c_void),
             other => Err(LoadError::Symbol {
@@ -944,7 +989,7 @@ mod tests {
                 cause: "unexpected symbol".to_string(),
             }),
         });
-        assert!(res.is_ok(), "matching ABI v8 layout should bind cleanly");
+        assert!(res.is_ok(), "matching ABI v9 layout should bind cleanly");
     }
 
     #[test]
@@ -993,7 +1038,13 @@ mod tests {
             fn conns(&self) -> &dyn Conns {
                 struct RecordingConns;
                 impl Conns for RecordingConns {
-                    fn open(&self, _: bool, _: &str, _: Option<Duration>) -> Option<i64> {
+                    fn open(
+                        &self,
+                        _: Through,
+                        _: bool,
+                        _: &str,
+                        _: Option<Duration>,
+                    ) -> Option<i64> {
                         None
                     }
                     fn read(&self, _: i64, _: &mut [u8], _: &mut [u8]) -> (Io, usize) {
@@ -1023,6 +1074,7 @@ mod tests {
             "cts_send" => Ok(stub_send as *const c_void),
             "cts_query_dns" => Ok(stub_query as *const c_void),
             "cts_control" => Ok(stub_control as *const c_void),
+            "cts_serve_peerapi" => Ok(stub_peerapi as *const c_void),
             "cts_link_changed" => Ok(stub_link as *const c_void),
             "cts_stop" => Ok(stub_stop_record as *const c_void),
             other => Err(LoadError::Symbol {

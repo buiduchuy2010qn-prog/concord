@@ -17,21 +17,22 @@ import (
 	"unsafe"
 )
 
-// via carries the node's own connections (control, DERP, WireGuard's UDP) through Concord
+// via carries the node's own connections through Concord: control, DERP and WireGuard's UDP
 // when the node has a dialer-proxy, as mihomo hands tsnet's SystemDialer and
-// SystemPacketListener to a dialer that honours it.
+// SystemPacketListener to a dialer that honours it, and always those to tailnet addresses,
+// which the library has no network stack for.
 type via struct {
 	cb   *C.cts_callbacks
 	gate *gate
 }
 
-var errViaFailed = errors.New("concord: the connection through the dialer-proxy failed")
+var errViaFailed = errors.New("concord: the connection Concord carries for the node failed")
 
 func newVia(cb *C.cts_callbacks, g *gate) *via {
 	return &via{cb: cb, gate: g}
 }
 
-func (v *via) open(ctx context.Context, datagram bool, address string) (viaEnd, error) {
+func (v *via) open(ctx context.Context, flags C.int32_t, address string) (viaEnd, error) {
 	if !v.gate.enter() {
 		return viaEnd{}, net.ErrClosed
 	}
@@ -40,12 +41,8 @@ func (v *via) open(ctx context.Context, datagram bool, address string) (viaEnd, 
 	if deadline, ok := ctx.Deadline(); ok {
 		timeout = max(time.Until(deadline).Milliseconds(), 0)
 	}
-	dg := C.int32_t(0)
-	if datagram {
-		dg = 1
-	}
 	p, l := cstr(address)
-	id := C.cts_call_conn_open(v.cb, dg, p, l, C.int64_t(timeout))
+	id := C.cts_call_conn_open(v.cb, flags, p, l, C.int64_t(timeout))
 	if id <= 0 {
 		return viaEnd{}, errViaFailed
 	}
@@ -53,7 +50,7 @@ func (v *via) open(ctx context.Context, datagram bool, address string) (viaEnd, 
 }
 
 func (v *via) dial(ctx context.Context, network, address string) (net.Conn, error) {
-	end, err := v.open(ctx, false, address)
+	end, err := v.open(ctx, 0, address)
 	if err != nil {
 		return nil, err
 	}
@@ -66,11 +63,27 @@ func (v *via) listenPacket(ctx context.Context, network, address string) (net.Pa
 	if network == "udp6" {
 		local, hint = &net.UDPAddr{IP: net.IPv6zero}, "[::]:0"
 	}
-	end, err := v.open(ctx, true, hint)
+	end, err := v.open(ctx, C.CTS_CONN_DATAGRAM, hint)
 	if err != nil {
 		return nil, err
 	}
 	return &viaPacketConn{viaEnd: end, local: local}, nil
+}
+
+// dialTailnet is tsnet's TailnetDial: a connection to dst from the node's own addresses.
+func (v *via) dialTailnet(ctx context.Context, network string, dst netip.AddrPort) (net.Conn, error) {
+	flags := C.int32_t(C.CTS_CONN_TAILNET)
+	if network == "udp" {
+		flags |= C.CTS_CONN_DATAGRAM
+	}
+	end, err := v.open(ctx, flags, dst.String())
+	if err != nil {
+		return nil, err
+	}
+	if network == "udp" {
+		return &viaUDPConn{viaPacketConn{viaEnd: end, local: &net.UDPAddr{}}, dst}, nil
+	}
+	return &viaConn{viaEnd: end, remote: viaAddr{network, dst.String()}}, nil
 }
 
 type viaEnd struct {
@@ -221,3 +234,21 @@ func (c *viaPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 }
 
 func (c *viaPacketConn) LocalAddr() net.Addr { return c.local }
+
+// viaUDPConn is a session connected to one peer: it hears no one else.
+type viaUDPConn struct {
+	viaPacketConn
+	peer netip.AddrPort
+}
+
+func (c *viaUDPConn) Read(p []byte) (int, error) {
+	for {
+		n, from, err := c.ReadFromUDPAddrPort(p)
+		if err != nil || from == c.peer {
+			return n, err
+		}
+	}
+}
+
+func (c *viaUDPConn) Write(p []byte) (int, error) { return c.WriteToUDPAddrPort(p, c.peer) }
+func (c *viaUDPConn) RemoteAddr() net.Addr        { return net.UDPAddrFromAddrPort(c.peer) }

@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-#define CTS_ABI_VERSION 8
+#define CTS_ABI_VERSION 9
 
 #define CTS_CONTROL_OK 0
 #define CTS_CONTROL_FAILED 1
@@ -140,6 +140,12 @@ static inline void *cts_calloc(size_t count, size_t size) {
 #define CTS_IO_TIMEOUT -1
 #define CTS_IO_FAILED -2
 #define CTS_IO_CLOSED -3
+/* conn_open flags. */
+#define CTS_CONN_DATAGRAM 1
+#define CTS_CONN_TAILNET 2
+/* The port the node advertises for its PeerAPI (vendor/tailscale/ipn/ipnlocal/peerapi.go's fake
+   listener). Concord's stack listens on it and hands what it accepts to cts_serve_peerapi. */
+#define CTS_PEERAPI_PORT 1
 /* conn_deadline directions. */
 #define CTS_IO_READ 1
 #define CTS_IO_WRITE 2
@@ -160,10 +166,12 @@ typedef struct cts_callbacks {
     int64_t (*lookup)(void *user, const char *host, size_t host_len, char *out, size_t out_cap);
     /* Whether Concord logs at debug now, which is when tsnet's own log is worth sending. */
     int32_t (*verbose)(void *user);
-    /* The node's own connections when it has a dialer-proxy; see via.go. conn_open opens a stream
-       to addr (datagram 0) or a UDP session (datagram 1) and returns its id, or 0 when it failed
-       or timeout_ms (< 0 for none) passed. Blocks. */
-    int64_t (*conn_open)(void *user, int32_t datagram, const char *addr, size_t addr_len,
+    /* The node's own connections that Concord carries; see via.go. conn_open opens a stream to
+       addr, or a UDP session with CTS_CONN_DATAGRAM, and returns its id, or 0 when it failed or
+       timeout_ms (< 0 for none) passed. With CTS_CONN_TAILNET addr is in the tailnet and the
+       connection comes from the node's own addresses; without it the dialer-proxy carries it.
+       Blocks. */
+    int64_t (*conn_open)(void *user, int32_t flags, const char *addr, size_t addr_len,
                          int64_t timeout_ms);
     /* Waits for data and returns how much it copied; 0 is the end of a stream. A session also
        writes the sender as "ip:port" to from, whose capacity *from_len gives, and sets *from_len. */
@@ -189,7 +197,9 @@ typedef struct cts_callbacks {
    and >0 is the TCP GSO segment payload size; the caller gives it only where payload > segment),
    cts_query_dns (-1 when the node is gone),
    cts_control (a JSON request of control.go, answered through control_reply; -1 when the node is
-   gone), cts_link_changed and cts_stop. */
+   gone), cts_serve_peerapi (a stream a peer opened to the PeerAPI, as a conn id and the two
+   "ip:port" ends; the node owns the conn from a 0, and -1 leaves it with the caller),
+   cts_link_changed and cts_stop. */
 
 static inline void cts_call_readable(const cts_callbacks *cb) { cb->readable(cb->user); }
 
@@ -218,9 +228,9 @@ static inline void cts_call_dns_answer(const cts_callbacks *cb, uint64_t id, con
     cb->dns_answer(cb->user, id, msg, len, err, err_len);
 }
 
-static inline int64_t cts_call_conn_open(const cts_callbacks *cb, int32_t datagram,
-                                         const char *addr, size_t addr_len, int64_t timeout_ms) {
-    return cb->conn_open(cb->user, datagram, addr, addr_len, timeout_ms);
+static inline int64_t cts_call_conn_open(const cts_callbacks *cb, int32_t flags, const char *addr,
+                                         size_t addr_len, int64_t timeout_ms) {
+    return cb->conn_open(cb->user, flags, addr, addr_len, timeout_ms);
 }
 
 static inline int64_t cts_call_conn_read(const cts_callbacks *cb, int64_t conn, uint8_t *buf,

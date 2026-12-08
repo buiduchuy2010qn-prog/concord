@@ -1,4 +1,5 @@
-//! The node's own connections through its `dialer-proxy`. Bytes and packets wait in fixed
+//! The node's own connections that Concord carries: those through its `dialer-proxy`, and
+//! those to tailnet addresses, made on the node's stack. Bytes and packets wait in fixed
 //! buffers made on the runtime, so the Go threads that read and write them only copy and wait,
 //! as `Inbox` does for the tailnet's packets: glibc gives each thread that allocates an arena of
 //! its own.
@@ -8,31 +9,40 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use concord_common::mesh::TAILSCALE;
 use concord_common::sync::lock;
 use concord_common::{
-    Address, BoxStream, DialCx, DialEnv, Initiator, PacketBuf, PacketSession, Tasks, recv_packet,
-    send_packet,
+    Address, BoxStream, DialEnv, PacketBuf, PacketSession, Tasks, recv_packet, send_packet,
 };
-use concord_tsnet::{Conns, Io};
+use concord_tsnet::{Conns, Io, Through};
 
 use crate::service::wait_on;
+use crate::tunnel::Tunnel;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
+
+mod dial;
+mod peerapi;
+
+use dial::{Carry, Dial};
 
 /// One buffer: a WireGuard packet, a DNS answer within EDNS's usual 4096 bytes, or a read
 /// from a stream. A larger packet is dropped, as a smaller socket buffer would.
 const SLOT: usize = 4096;
 /// Buffers each way for WireGuard's UDP.
 const PACKET_SLOTS: usize = concord_tsnet::BATCH;
+/// Buffers each way for a UDP session to the tailnet, which carries one DNS exchange.
+const TAILNET_PACKET_SLOTS: usize = 4;
 /// Buffers each way for a stream (control, DERP), which waits on its reader: Go reads a stream
 /// one call at a time, so a second buffer would only queue ahead of it.
 const STREAM_SLOTS: usize = 1;
+/// Connections in the table past which a peer's is turned away: each one the library reads holds
+/// an OS thread, and Go ends the process at its 10000th.
+pub(crate) const PEERAPI_PIPE_LIMIT: usize = 1024;
 /// mihomo's TCP dial timeout, for a dial whose context sets none.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Base unit of tailscale's `util/backoff` (`min(n² * 10 ms, max)` with 0.5–1.5x jitter).
@@ -50,6 +60,8 @@ pub(crate) struct Via {
     /// `None` when the node has no dialer-proxy, and the library opens its own sockets.
     proxy: Option<Arc<str>>,
     env: Arc<ArcSwap<DialEnv>>,
+    /// The tunnel on the node's addresses, once it has some.
+    tunnel: Mutex<Weak<Tunnel>>,
     tasks: Tasks,
     pipes: Mutex<ViaPipes>,
     next: AtomicI64,
@@ -72,6 +84,7 @@ impl Via {
             node,
             proxy,
             env,
+            tunnel: Mutex::new(Weak::new()),
             stop: tasks.child_token(),
             tasks,
             pipes: Mutex::new(ViaPipes {
@@ -80,6 +93,30 @@ impl Via {
             }),
             next: AtomicI64::new(1),
         }
+    }
+
+    /// Gives `pipe` an id and pumps it until it closes; `None` once the table is sealed.
+    fn register<F>(&self, pipe: Arc<Pipe>, pumping: impl FnOnce(Arc<Pipe>) -> F) -> Option<i64>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let mut pipes = lock(&self.pipes);
+        if pipes.sealed {
+            drop(pipes);
+            pipe.close();
+            return None;
+        }
+        let conn = self.next.fetch_add(1, Ordering::Relaxed);
+        pipes.map.insert(conn, pipe.clone());
+        let stop = self.stop.clone();
+        let pumped = pumping(pipe.clone());
+        self.tasks.spawn(async move {
+            tokio::select! {
+                () = stop.cancelled() => pipe.close(),
+                () = pumped => {}
+            }
+        });
+        Some(conn)
     }
 
     /// Seals this connection table against new registrations and pumps (Step 2 of teardown).
@@ -94,14 +131,26 @@ impl Via {
 }
 
 impl Conns for Via {
-    fn open(&self, datagram: bool, addr: &str, timeout: Option<Duration>) -> Option<i64> {
+    fn open(
+        &self,
+        through: Through,
+        datagram: bool,
+        addr: &str,
+        timeout: Option<Duration>,
+    ) -> Option<i64> {
         if lock(&self.pipes).sealed {
             return None;
         }
+        let carry = match through {
+            Through::DialerProxy => Carry::Proxy {
+                proxy: self.proxy.clone()?,
+                env: self.env.clone(),
+            },
+            Through::Tailnet => Carry::Tailnet(lock(&self.tunnel).upgrade()?),
+        };
         let dial = Dial {
             node: self.node.clone(),
-            proxy: self.proxy.clone()?,
-            env: self.env.clone(),
+            carry,
             dst: Address::parse(addr)?,
             datagram,
         };
@@ -111,31 +160,25 @@ impl Conns for Via {
         let (pipe, carrier) = match wait_on(&self.tasks, opened) {
             Some(Ok(opened)) => opened,
             Some(Err(err)) => {
-                tracing::warn!(
-                    "[Tailscale]({}) dialing {addr} through a dialer-proxy failed: {err}",
-                    self.node
-                );
+                match through {
+                    Through::DialerProxy => tracing::warn!(
+                        "[Tailscale]({}) dialing {addr} through a dialer-proxy failed: {err}",
+                        self.node
+                    ),
+                    // The node asks a resolver over UDP and TCP at once: one failing is usual.
+                    Through::Tailnet => tracing::debug!(
+                        "[Tailscale]({}) dialing {addr} in the tailnet failed: {err}",
+                        self.node
+                    ),
+                }
                 return None;
             }
             _ => return None,
         };
-        let mut pipes = lock(&self.pipes);
-        if pipes.sealed {
-            drop(pipes);
-            pipe.close();
-            drop(carrier);
-            return None;
-        }
-        let conn = self.next.fetch_add(1, Ordering::Relaxed);
-        pipes.map.insert(conn, pipe.clone());
-        let stop = self.stop.clone();
-        self.tasks.spawn(async move {
-            tokio::select! {
-                () = stop.cancelled() => pipe.close(),
-                () = pump(&pipe, carrier, &dial) => {}
-            }
-        });
-        Some(conn)
+        self.register(
+            pipe,
+            |pipe| async move { pump(&pipe, carrier, &dial).await },
+        )
     }
 
     fn read(&self, conn: i64, buf: &mut [u8], from: &mut [u8]) -> (Io, usize) {
@@ -174,67 +217,6 @@ impl Conns for Via {
         for (_, pipe) in drained {
             pipe.close();
         }
-    }
-}
-
-/// A connection the node asked for, opened on the runtime.
-#[derive(Clone)]
-struct Dial {
-    node: Arc<str>,
-    proxy: Arc<str>,
-    env: Arc<ArcSwap<DialEnv>>,
-    dst: Address,
-    datagram: bool,
-}
-
-impl Dial {
-    async fn run_bounded<T>(
-        stop: CancellationToken,
-        timeout: Duration,
-        work: impl Future<Output = io::Result<T>>,
-    ) -> io::Result<T> {
-        match stop
-            .run_until_cancelled_owned(tokio::time::timeout(timeout, work))
-            .await
-        {
-            Some(Ok(opened)) => opened,
-            Some(Err(elapsed)) => Err(elapsed.into()),
-            None => Err(io::ErrorKind::ConnectionAborted.into()),
-        }
-    }
-
-    async fn open(
-        self,
-        stop: CancellationToken,
-        timeout: Duration,
-    ) -> io::Result<(Arc<Pipe>, Carrier)> {
-        let gone = stop.child_token();
-        Self::run_bounded(stop, timeout, self.connect(gone)).await
-    }
-
-    async fn open_packets(
-        &self,
-        stop: CancellationToken,
-        timeout: Duration,
-    ) -> io::Result<Arc<dyn PacketSession>> {
-        Self::run_bounded(stop, timeout, self.connect_packets()).await
-    }
-
-    async fn connect_packets(&self) -> io::Result<Arc<dyn PacketSession>> {
-        let env = self.env.load_full();
-        let cx = DialCx::new(&env, Initiator::Proxy, None).barring(TAILSCALE);
-        env.nodes.associate_via(&self.proxy, &cx, &self.dst).await
-    }
-
-    async fn connect(&self, gone: CancellationToken) -> io::Result<(Arc<Pipe>, Carrier)> {
-        let carrier = if self.datagram {
-            Carrier::Packets(self.connect_packets().await?)
-        } else {
-            let env = self.env.load_full();
-            let cx = DialCx::new(&env, Initiator::Proxy, None).barring(TAILSCALE);
-            Carrier::Stream(env.nodes.dial_via(&self.proxy, &cx, &self.dst).await?)
-        };
-        Ok((Arc::new(Pipe::new(self.datagram, gone)), carrier))
     }
 }
 
@@ -371,8 +353,7 @@ struct Pipe {
 }
 
 impl Pipe {
-    fn new(datagram: bool, gone: CancellationToken) -> Pipe {
-        let slots = if datagram { PACKET_SLOTS } else { STREAM_SLOTS };
+    fn new(datagram: bool, slots: usize, gone: CancellationToken) -> Pipe {
         Pipe {
             state: Mutex::new(State {
                 datagram,
@@ -613,17 +594,23 @@ impl ReconnectBackoff {
 async fn pump(pipe: &Pipe, carrier: Carrier, dial: &Dial) {
     match carrier {
         Carrier::Stream(stream) => pump_stream(pipe, stream).await,
-        Carrier::Packets(session) => {
-            pump_packets_with_backoff(
-                &dial.node,
-                pipe,
-                session,
-                ReconnectBackoff::new(RECONNECT_UNIT, RECONNECT_MAX),
-                rand::random::<f64>,
-                || dial.open_packets(pipe.gone.clone(), OPEN_TIMEOUT),
-            )
-            .await;
-        }
+        Carrier::Packets(session) => match dial.carry {
+            // It ends with its tunnel, which no reconnect brings back.
+            Carry::Tailnet(_) => {
+                pump_packets_once(pipe, session).await;
+            }
+            Carry::Proxy { .. } => {
+                pump_packets_with_backoff(
+                    &dial.node,
+                    pipe,
+                    session,
+                    ReconnectBackoff::new(RECONNECT_UNIT, RECONNECT_MAX),
+                    rand::random::<f64>,
+                    || dial.open_packets(pipe.gone.clone(), OPEN_TIMEOUT),
+                )
+                .await;
+            }
+        },
     }
     pipe.finish();
 }
@@ -800,7 +787,7 @@ mod tests {
     #[tokio::test]
     async fn a_stream_carries_both_ways_and_reports_its_end() {
         let (near, mut far) = tokio::io::duplex(1024);
-        let pipe = Arc::new(Pipe::new(false, CancellationToken::new()));
+        let pipe = Arc::new(Pipe::new(false, STREAM_SLOTS, CancellationToken::new()));
         let pumped = pipe.clone();
         tokio::spawn(async move {
             pump_stream(&pumped, Box::new(near)).await;
@@ -836,7 +823,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_deadline_ends_a_waiting_read_and_closing_ends_the_rest() {
-        let pipe = Arc::new(Pipe::new(false, CancellationToken::new()));
+        let pipe = Arc::new(Pipe::new(false, STREAM_SLOTS, CancellationToken::new()));
         pipe.deadline(
             true,
             false,
@@ -862,7 +849,7 @@ mod tests {
 
     #[tokio::test]
     async fn packets_keep_their_peer_and_an_oversized_one_is_dropped() {
-        let pipe = Pipe::new(true, CancellationToken::new());
+        let pipe = Pipe::new(true, PACKET_SLOTS, CancellationToken::new());
         assert!(matches!(
             pipe.write(b"hello", "192.0.2.1:41641"),
             Io::Done(5)
@@ -988,7 +975,7 @@ mod tests {
 
         let (first, first_in, mut first_out) = MockPackets::pair();
         let (second, second_in, mut second_out) = MockPackets::pair();
-        let pipe = Arc::new(Pipe::new(true, CancellationToken::new()));
+        let pipe = Arc::new(Pipe::new(true, PACKET_SLOTS, CancellationToken::new()));
         let _guard = CloseOnDrop(pipe.clone());
 
         let (attempt_tx, mut attempt_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1104,7 +1091,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn closing_a_udp_pipe_during_reconnect_backoff_ends_immediately() {
         let (first, first_in, _first_out) = MockPackets::pair();
-        let pipe = Arc::new(Pipe::new(true, CancellationToken::new()));
+        let pipe = Arc::new(Pipe::new(true, PACKET_SLOTS, CancellationToken::new()));
         let pumped = pipe.clone();
         let pump_task = tokio::spawn(async move {
             pump_packets_with_backoff(
@@ -1135,7 +1122,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn closing_a_udp_pipe_while_reconnecting_ends_immediately() {
         let (first, first_in, _first_out) = MockPackets::pair();
-        let pipe = Arc::new(Pipe::new(true, CancellationToken::new()));
+        let pipe = Arc::new(Pipe::new(true, PACKET_SLOTS, CancellationToken::new()));
         let started = Arc::new(Notify::new());
         let started_cb = started.clone();
         let pumped = pipe.clone();
@@ -1174,7 +1161,7 @@ mod tests {
         let (flappy, flappy_in, _flappy_out) = MockPackets::pair();
         let (healthy, healthy_in, _healthy_out) = MockPackets::pair();
         let (fourth, _fourth_in, _fourth_out) = MockPackets::pair();
-        let pipe = Arc::new(Pipe::new(true, CancellationToken::new()));
+        let pipe = Arc::new(Pipe::new(true, PACKET_SLOTS, CancellationToken::new()));
 
         let (attempt_tx, mut attempt_rx) = tokio::sync::mpsc::unbounded_channel();
         let sessions = Arc::new(Mutex::new(VecDeque::<Arc<dyn PacketSession>>::from([

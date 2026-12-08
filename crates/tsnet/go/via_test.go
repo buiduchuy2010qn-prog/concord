@@ -132,7 +132,7 @@ func TestWireGuardReceiveExitsAfterRepeatedViaFailures(t *testing.T) {
 	var failedLogs atomic.Int64
 
 	setTestViaOps(&testViaOps{
-		open: func(datagram bool, addr string, timeout int64) int64 { return 1 },
+		open: func(flags int32, addr string, timeout int64) int64 { return 1 },
 		read: func(conn int64, buf []byte) (int64, string) {
 			reads.Add(1)
 			if failMode.Load() {
@@ -187,7 +187,7 @@ func TestViaPacketConnCloseEndsBlockedReadWithNetErrClosed(t *testing.T) {
 	var closeOnce sync.Once
 
 	setTestViaOps(&testViaOps{
-		open: func(datagram bool, addr string, timeout int64) int64 { return 1 },
+		open: func(flags int32, addr string, timeout int64) int64 { return 1 },
 		read: func(conn int64, buf []byte) (int64, string) {
 			close(reading)
 			<-closed
@@ -221,7 +221,7 @@ func TestViaPacketConnCloseEndsBlockedReadWithNetErrClosed(t *testing.T) {
 
 func TestViaPacketConnHostClosedReturnsNetErrClosed(t *testing.T) {
 	setTestViaOps(&testViaOps{
-		open:  func(datagram bool, addr string, timeout int64) int64 { return 1 },
+		open:  func(flags int32, addr string, timeout int64) int64 { return 1 },
 		read:  func(conn int64, buf []byte) (int64, string) { return testIoClosed, "" },
 		write: func(conn int64, data []byte, to string) int64 { return testIoClosed },
 		close: func(conn int64) {},
@@ -250,7 +250,7 @@ func TestWireGuardReceiveSurvivesReconnectWaitAndStopsOnClose(t *testing.T) {
 	var failedLogs atomic.Int64
 
 	setTestViaOps(&testViaOps{
-		open: func(datagram bool, addr string, timeout int64) int64 { return 1 },
+		open: func(flags int32, addr string, timeout int64) int64 { return 1 },
 		read: func(conn int64, buf []byte) (int64, string) {
 			select {
 			case pkt := <-deliver:

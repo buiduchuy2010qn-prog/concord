@@ -83,6 +83,17 @@ unsafe extern "C" fn stub_control(_: i64, _: u64, _: *const c_char, _: usize) ->
     0
 }
 
+unsafe extern "C" fn stub_peerapi(
+    _: i64,
+    _: i64,
+    _: *const c_char,
+    _: usize,
+    _: *const c_char,
+    _: usize,
+) -> i32 {
+    -1
+}
+
 unsafe extern "C" fn stub_link(_: i64) {}
 
 unsafe extern "C" fn stub_stop(handle: i64) {
@@ -110,6 +121,7 @@ pub fn install_stub_library(hooks: StubFfiHooks) -> Result<&'static Library, Loa
         "cts_send" => Ok(stub_send as *const c_void),
         "cts_query_dns" => Ok(stub_query as *const c_void),
         "cts_control" => Ok(stub_control as *const c_void),
+        "cts_serve_peerapi" => Ok(stub_peerapi as *const c_void),
         "cts_link_changed" => Ok(stub_link as *const c_void),
         "cts_stop" => Ok(stub_stop as *const c_void),
         other => Err(LoadError::Symbol {

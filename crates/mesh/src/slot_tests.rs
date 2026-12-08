@@ -18,6 +18,7 @@ use crate::slot_view::{NameVerdict, canonical_dir_key};
 use crate::testing::{test_env, test_platform};
 use crate::tunnel::{Bridge, Start};
 use concord_common::mesh::NameClaim;
+use concord_tsnet::Through;
 
 impl TailnetSlot {
     pub(crate) fn needs_login_url(&self) -> Option<String> {
@@ -1536,9 +1537,11 @@ async fn node_slot_gates_and_via_seal_reject_after_revoke() {
 
     // Before revoke, Via::open succeeds against the configured proxy and spawns a tracked pump.
     let conns_before = attempt.conns.clone();
-    let opened = tokio::task::spawn_blocking(move || conns_before.open(false, "1.1.1.1:443", None))
-        .await
-        .unwrap();
+    let opened = tokio::task::spawn_blocking(move || {
+        conns_before.open(Through::DialerProxy, false, "1.1.1.1:443", None)
+    })
+    .await
+    .unwrap();
     let conn_id = opened.expect("Via::open must succeed before attempt.revoke() seals Via");
     attempt.conns.close(conn_id);
 
@@ -1549,10 +1552,11 @@ async fn node_slot_gates_and_via_seal_reject_after_revoke() {
         std::io::ErrorKind::BrokenPipe
     );
     let conns_after = attempt.conns.clone();
-    let after_revoke =
-        tokio::task::spawn_blocking(move || conns_after.open(false, "1.1.1.1:443", None))
-            .await
-            .unwrap();
+    let after_revoke = tokio::task::spawn_blocking(move || {
+        conns_after.open(Through::DialerProxy, false, "1.1.1.1:443", None)
+    })
+    .await
+    .unwrap();
     assert_eq!(
         after_revoke, None,
         "Via::open must be rejected once attempt.revoke() seals Via"
@@ -2392,10 +2396,12 @@ async fn stop_drained_and_next_admit_wait_for_via_pump_and_driver_after_go_stopp
             .is_ok()
     );
     let conns_open = attempt_a.conns.clone();
-    let _conn_id = tokio::task::spawn_blocking(move || conns_open.open(false, "1.1.1.1:443", None))
-        .await
-        .unwrap()
-        .expect("Via::open must spawn carrier pump on node_tasks");
+    let _conn_id = tokio::task::spawn_blocking(move || {
+        conns_open.open(Through::DialerProxy, false, "1.1.1.1:443", None)
+    })
+    .await
+    .unwrap()
+    .expect("Via::open must spawn carrier pump on node_tasks");
 
     receipts.record(&dir_a, attempt_a.receipt.clone());
     attempt_a.revoke();

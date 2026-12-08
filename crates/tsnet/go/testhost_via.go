@@ -13,13 +13,14 @@ import (
 )
 
 const (
-	testIoFailed = int64(C.CTS_IO_FAILED)
-	testIoClosed = int64(C.CTS_IO_CLOSED)
+	testIoFailed    = int64(C.CTS_IO_FAILED)
+	testIoClosed    = int64(C.CTS_IO_CLOSED)
+	testPeerAPIPort = uint16(C.CTS_PEERAPI_PORT)
 )
 
 type testViaOps struct {
 	readable func()
-	open     func(datagram bool, addr string, timeout int64) int64
+	open     func(flags int32, addr string, timeout int64) int64
 	read     func(conn int64, buf []byte) (n int64, from string)
 	write    func(conn int64, data []byte, to string) int64
 	close    func(conn int64)
@@ -68,6 +69,12 @@ func cts_test_go_readable() {
 	}
 }
 
+func testServePeerAPI(h, conn int64, remote, local string) int32 {
+	r, rl := cstr(remote)
+	l, ll := cstr(local)
+	return int32(cts_serve_peerapi(C.int64_t(h), C.int64_t(conn), r, rl, l, ll))
+}
+
 func setTestViaOps(ops *testViaOps) {
 	testViaMu.Lock()
 	testViaCur = ops
@@ -84,7 +91,7 @@ func currentTestViaOps() *testViaOps {
 //export cts_test_go_via_open
 func cts_test_go_via_open(d C.int32_t, a *C.char, l C.size_t, t C.int64_t) C.int64_t {
 	if ops := currentTestViaOps(); ops != nil && ops.open != nil {
-		return C.int64_t(ops.open(d != 0, C.GoStringN(a, C.int(l)), int64(t)))
+		return C.int64_t(ops.open(int32(d), C.GoStringN(a, C.int(l)), int64(t)))
 	}
 	return 0
 }

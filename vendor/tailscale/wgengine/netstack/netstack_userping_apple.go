@@ -1,7 +1,9 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-//go:build darwin || ios
+// Concord: netstack can be left out.
+//
+//go:build (darwin || ios) && !ts_omit_netstack
 
 package netstack
 

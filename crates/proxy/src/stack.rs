@@ -27,9 +27,7 @@ use concord_netstack::wire::{
     BuildError, IpView, L4Checksum, L4Kind, Parsed, build_echo_reply, build_udp, parse_packet,
     parse_udp,
 };
-use concord_netstack::{
-    Admit, Egress, Gather, NetReadHalf, NetStream, NetWriteHalf, TcpConfig, TcpStack,
-};
+use concord_netstack::{Admit, Egress, Gather, NetReadHalf, NetWriteHalf, TcpConfig, TcpStack};
 use gotatun::packet::{Ip, Packet};
 use gotatun::tun::{IpSend, MtuWatcher};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -39,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::util::lock;
 
-pub use concord_netstack::{Congestion, INLINE_RX_SUPPORTED};
+pub use concord_netstack::{Congestion, INLINE_RX_SUPPORTED, NetStream};
 
 #[cfg(test)]
 mod serve;
@@ -464,6 +462,13 @@ impl Stack {
         })
     }
 
+    /// The connections peers open to `port` from now on, until the stack stops.
+    pub fn listen_tcp(&self, port: u16) -> mpsc::UnboundedReceiver<NetStream> {
+        let (accepted, streams) = mpsc::unbounded_channel();
+        lock(&self.inner).listeners.insert(port, accepted);
+        streams
+    }
+
     pub fn bind_udp(self: &Arc<Self>) -> io::Result<UdpPort> {
         let mut inner = lock(&self.inner);
         let mut port = inner.port();
@@ -504,6 +509,7 @@ impl Drop for Stopped {
                 direct.close_and_return();
             }
             inner.tcp.shutdown();
+            inner.listeners.clear();
             for slot in inner.udp.values_mut() {
                 if let Some(waker) = slot.waker.take() {
                     waker.wake();

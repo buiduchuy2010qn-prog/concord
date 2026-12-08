@@ -1,5 +1,5 @@
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,6 +24,7 @@ pub(super) trait NodeOps: Send + 'static {
     fn take_rx(&mut self, wake: Arc<Notify>) -> Option<Box<dyn DirectRx>>;
     fn query_dns(&self, id: u64, query: &[u8]) -> bool;
     fn control(&self, id: u64, request: &str) -> bool;
+    fn serve_peerapi(&self, conn: i64, remote: SocketAddr, local: SocketAddr) -> bool;
     fn link_changed(&self);
 }
 
@@ -42,6 +43,10 @@ impl NodeOps for Node {
 
     fn control(&self, id: u64, request: &str) -> bool {
         Node::control(self, id, request)
+    }
+
+    fn serve_peerapi(&self, conn: i64, remote: SocketAddr, local: SocketAddr) -> bool {
+        Node::serve_peerapi(self, conn, remote, local)
     }
 
     fn link_changed(&self) {
@@ -129,6 +134,16 @@ impl NodeOps for ManagedNode {
             Self::Stub { .. } => false,
             #[cfg(test)]
             Self::Mock(node) => node.control(id, request),
+        }
+    }
+
+    fn serve_peerapi(&self, conn: i64, remote: SocketAddr, local: SocketAddr) -> bool {
+        match self {
+            Self::Real(node) => node.serve_peerapi(conn, remote, local),
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Stub { .. } => false,
+            #[cfg(test)]
+            Self::Mock(node) => node.serve_peerapi(conn, remote, local),
         }
     }
 
@@ -833,6 +848,8 @@ pub(super) mod tests {
         pub(in super::super) on_send: Mutex<Option<SendHook>>,
         pub(in super::super) on_dns: Mutex<Option<DnsHook>>,
         pub(in super::super) on_control: Mutex<Option<ControlHook>>,
+        pub(in super::super) on_peerapi:
+            Mutex<Option<tokio::sync::mpsc::UnboundedSender<(i64, SocketAddr, SocketAddr)>>>,
     }
 
     pub(in super::super) struct MockNode {
@@ -876,6 +893,12 @@ pub(super) mod tests {
             lock(&self.state.on_control)
                 .as_ref()
                 .is_some_and(|cb| cb(id, request))
+        }
+
+        fn serve_peerapi(&self, conn: i64, remote: SocketAddr, local: SocketAddr) -> bool {
+            lock(&self.state.on_peerapi)
+                .as_ref()
+                .is_some_and(|tx| tx.send((conn, remote, local)).is_ok())
         }
 
         fn link_changed(&self) {

@@ -5594,6 +5594,11 @@ func (b *LocalBackend) handlePeerAPIConn(remote, local netip.AddrPort, c net.Con
 	return
 }
 
+// Concord: ServePeerAPIConn is handlePeerAPIConn for a connection netstack did not accept.
+func (b *LocalBackend) ServePeerAPIConn(remote, local netip.AddrPort, c net.Conn) {
+	b.handlePeerAPIConn(remote, local, c)
+}
+
 func (b *LocalBackend) isLocalIP(ip netip.Addr) bool {
 	nm := b.NetMapNoPeers()
 	return nm != nil && views.SliceContains(nm.GetAddresses(), netip.PrefixFrom(ip, ip.BitLen()))

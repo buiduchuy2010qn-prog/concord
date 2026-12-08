@@ -330,6 +330,10 @@ type Server struct {
 	// This field must be set before calling Start.
 	Tun tun.Device
 
+	// Concord: TailnetDial, if set, makes the node's own connections to tailnet addresses (DNS
+	// forwarding, PeerAPI) in netstack's place. network is "tcp" or "udp".
+	TailnetDial func(ctx context.Context, network string, dst netip.AddrPort) (net.Conn, error)
+
 	initOnce            sync.Once
 	initErr             error
 	lb                  *ipnlocal.LocalBackend
@@ -946,6 +950,9 @@ func (s *Server) start() (reterr error) {
 		return ok
 	}
 	s.dialer.NetstackDialTCP = func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
+		if s.TailnetDial != nil { // Concord
+			return s.TailnetDial(ctx, "tcp", dst)
+		}
 		// Note: don't just return ns.DialContextTCP or we'll return
 		// *gonet.TCPConn(nil) instead of a nil interface which trips up
 		// callers.
@@ -958,6 +965,9 @@ func (s *Server) start() (reterr error) {
 		return tcpConn, nil
 	}
 	s.dialer.NetstackDialUDP = func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
+		if s.TailnetDial != nil { // Concord
+			return s.TailnetDial(ctx, "udp", dst)
+		}
 		// Note: don't just return ns.DialContextUDP or we'll return
 		// *gonet.UDPConn(nil) instead of a nil interface which trips up
 		// callers.
@@ -2361,6 +2371,12 @@ func (s *Server) CapturePcap(ctx context.Context, pcapFile string) error {
 // This is not a stable API, nor are the APIs of the returned subsystems.
 func (s *Server) Sys() *tsd.System {
 	return s.sys
+}
+
+// Concord: ServePeerAPI serves a connection a peer made to the node's PeerAPI at local, where
+// netstack is left out. It takes c, and the server must have started.
+func (s *Server) ServePeerAPI(remote, local netip.AddrPort, c net.Conn) {
+	s.lb.ServePeerAPIConn(remote, local, c)
 }
 
 // Logout logs the node out on its LocalBackend, so the error keeps the cause the

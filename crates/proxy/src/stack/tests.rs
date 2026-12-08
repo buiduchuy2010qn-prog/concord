@@ -85,6 +85,22 @@ fn tcp_packet_with_options(
 }
 
 #[tokio::test]
+async fn a_stopped_stack_ends_its_listeners() {
+    let wired = Stack::start(
+        &StackConfig {
+            addrs: vec![ADDR.into()],
+            mtu: 1280,
+            gso: false,
+        },
+        &crate::testing::test_tasks(),
+    );
+    let mut accepted = wired.stack.listen_tcp(1);
+    wired.driver.stop();
+    let ended = tokio::time::timeout(Duration::from_secs(5), accepted.recv()).await;
+    assert!(matches!(ended, Ok(None)));
+}
+
+#[tokio::test]
 async fn answers_pings_to_its_own_addresses_only() {
     let wired = Stack::start(
         &StackConfig {

@@ -526,9 +526,9 @@ func cts_start(config *C.char, length C.size_t, cb *C.cts_callbacks, why *C.char
 		cancel()
 		return refuse("allocating RX ring failed", why, whyLen)
 	}
+	n.via = newVia(cb, g)
 	dial, listenPacket := n.dial, n.listenPacket
 	if cfg.Via {
-		n.via = newVia(cb, g)
 		dial, listenPacket = n.via.dial, n.via.listenPacket
 	}
 	n.server = &tsnet.Server{
@@ -540,6 +540,7 @@ func cts_start(config *C.char, length C.size_t, cb *C.cts_callbacks, why *C.char
 		Tun:                  n.tun,
 		SystemDialer:         dial,
 		SystemPacketListener: listenPacket,
+		TailnetDial:          n.via.dialTailnet,
 		ExtraRootCAs:         roots,
 		LookupHook:           n.lookupAddrs,
 		UserLogf: func(format string, args ...any) {
@@ -630,6 +631,27 @@ func cts_query_dns(h C.int64_t, id C.uint64_t, query *C.uint8_t, length C.size_t
 			return
 		}
 		C.cts_call_dns_answer(n.cb, id, (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(answer))), C.size_t(len(answer)), nil, 0)
+	}()
+	return 0
+}
+
+//export cts_serve_peerapi
+func cts_serve_peerapi(h C.int64_t, conn C.int64_t, remote *C.char, remoteLen C.size_t, local *C.char, localLen C.size_t) C.int32_t {
+	from, fromErr := netip.ParseAddrPort(C.GoStringN(remote, C.int(remoteLen)))
+	to, toErr := netip.ParseAddrPort(C.GoStringN(local, C.int(localLen)))
+	n := lookup(h)
+	if fromErr != nil || toErr != nil || n == nil || !n.gate.enter() {
+		return -1
+	}
+	go func() {
+		defer n.gate.leave()
+		c := &viaConn{viaEnd: viaEnd{v: n.via, id: conn, closed: new(atomic.Bool)}, remote: viaAddr{"tcp", from.String()}}
+		<-n.startDone
+		if !n.started {
+			c.Close()
+			return
+		}
+		n.server.ServePeerAPI(from, to, c)
 	}()
 	return 0
 }

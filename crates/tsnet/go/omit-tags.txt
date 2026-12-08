@@ -48,3 +48,4 @@ ts_omit_runtimemetrics
 ts_omit_serviceclientprefs
 ts_omit_tundevstats
 ts_omit_unixsocketidentity
+ts_omit_netstack

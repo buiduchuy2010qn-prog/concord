@@ -51,12 +51,27 @@ pub trait Host: Send + Sync + 'static {
     fn conns(&self) -> &dyn Conns;
 }
 
-/// The node's own connections when it has a dialer-proxy (`go/via.go`): control, DERP and
-/// WireGuard's UDP, which Concord carries. `open` blocks and may allocate; the others carry
-/// traffic and, like `Host::readable`, must not allocate.
+/// Where a connection the node asks for goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Through {
+    /// Control, DERP and WireGuard's UDP, which the node's dialer-proxy carries.
+    DialerProxy,
+    /// An address in the tailnet (a split DNS resolver, a peer's `PeerAPI`), reached from the
+    /// node's own addresses.
+    Tailnet,
+}
+
+/// The node's own connections that Concord carries (`go/via.go`). `open` blocks and may
+/// allocate; the others carry traffic and, like `Host::readable`, must not allocate.
 pub trait Conns: Send + Sync {
     /// A stream to `addr`, or a UDP session when `datagram`; `None` when it failed.
-    fn open(&self, datagram: bool, addr: &str, timeout: Option<Duration>) -> Option<i64>;
+    fn open(
+        &self,
+        through: Through,
+        datagram: bool,
+        addr: &str,
+        timeout: Option<Duration>,
+    ) -> Option<i64>;
     /// Waits for data and copies it into `buf`; `Done(0)` is the end of a stream. A session
     /// writes the sender as text into `from` and returns its length with the count.
     fn read(&self, conn: i64, buf: &mut [u8], from: &mut [u8]) -> (Io, usize);
