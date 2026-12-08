@@ -24,7 +24,7 @@ pub(crate) async fn test_encrypt_handshake(
     Ok(Box::new(client.handshake(io).await?))
 }
 pub(crate) use self::stream::{CMD_MUX, CMD_TCP, CMD_UDP, FLOW_VISION, Vision};
-use self::stream::{ResponseSkip, request_header};
+use self::stream::{request_header, response_skip};
 use crate::addr_codec::{MAX_ADDR_LEN, PACKET_ADDR};
 use crate::ctx::{BuildCtx, BuildError};
 use crate::dgram::{Decoded, Decoder, Encoder, StreamSession};
@@ -62,9 +62,7 @@ impl Vless {
                     read, write, header, self.user,
                 )));
             }
-            return Ok(Box::new(ResponseSkip::new(HeadFirst::new(
-                encrypted, header,
-            ))));
+            return Ok(Box::new(response_skip(HeadFirst::new(encrypted, header))));
         }
         if self.vision {
             if self.link.tls.is_none() || !self.link.stack.is_empty() {
@@ -76,7 +74,7 @@ impl Vless {
             return Ok(Box::new(Vision::new(tls, header, self.user)?));
         }
         let io = self.link.open(cx).await?;
-        Ok(Box::new(ResponseSkip::new(HeadFirst::new(io, header))))
+        Ok(Box::new(response_skip(HeadFirst::new(io, header))))
     }
 }
 

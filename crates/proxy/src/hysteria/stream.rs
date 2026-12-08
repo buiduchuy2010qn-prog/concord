@@ -2,8 +2,9 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
-use concord_common::{BoxRead, BoxWrite, CoreError, Stream};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use concord_common::CoreError;
+use concord_common::layered::{HeadRead, ReadLayer};
+use tokio::io::{AsyncRead, ReadBuf};
 
 use super::wire::{RESPONSE_LEN, parse_response_head};
 
@@ -22,21 +23,20 @@ enum Phase {
 
 /// With `fast-open` the request leaves before the server has answered; the
 /// answer is read, and a refusal reported, on the first read.
-pub(super) struct FastOpen<S> {
-    inner: S,
+pub(super) struct FastOpenHead {
     phase: Phase,
 }
 
-impl<S> FastOpen<S> {
-    pub(super) fn new(inner: S) -> Self {
-        FastOpen {
-            inner,
+pub(super) fn fast_open<S>(inner: S) -> HeadRead<S, FastOpenHead> {
+    HeadRead::new(
+        inner,
+        FastOpenHead {
             phase: Phase::Head {
                 buf: [0; RESPONSE_LEN],
                 filled: 0,
             },
-        }
-    }
+        },
+    )
 }
 
 fn refused(message: &[u8]) -> io::Error {
@@ -47,7 +47,7 @@ fn refused(message: &[u8]) -> io::Error {
     .into()
 }
 
-fn fill<S: AsyncRead + Unpin>(
+fn fill<S: AsyncRead + Unpin + ?Sized>(
     inner: &mut S,
     cx: &mut Context<'_>,
     buf: &mut [u8],
@@ -68,26 +68,26 @@ fn fill<S: AsyncRead + Unpin>(
     Poll::Ready(Ok(()))
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for FastOpen<S> {
-    fn poll_read(
-        self: Pin<&mut Self>,
+impl ReadLayer for FastOpenHead {
+    fn poll_read<R: AsyncRead + Unpin + ?Sized>(
+        &mut self,
+        inner: &mut R,
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
         loop {
-            match &mut this.phase {
-                Phase::Open => return Pin::new(&mut this.inner).poll_read(cx, out),
+            match &mut self.phase {
+                Phase::Open => return Pin::new(&mut *inner).poll_read(cx, out),
                 Phase::Head { buf, filled } => {
-                    ready!(fill(&mut this.inner, cx, buf, filled))?;
+                    ready!(fill(inner, cx, buf, filled))?;
                     let (response, message_len) = parse_response_head(buf);
                     if message_len == 0 {
                         if !response.ok {
                             return Poll::Ready(Err(refused(b"")));
                         }
-                        this.phase = Phase::Open;
+                        self.phase = Phase::Open;
                     } else {
-                        this.phase = Phase::Message {
+                        self.phase = Phase::Message {
                             ok: response.ok,
                             buf: vec![0; message_len],
                             filled: 0,
@@ -95,42 +95,14 @@ impl<S: AsyncRead + Unpin> AsyncRead for FastOpen<S> {
                     }
                 }
                 Phase::Message { ok, buf, filled } => {
-                    ready!(fill(&mut this.inner, cx, buf, filled))?;
+                    ready!(fill(inner, cx, buf, filled))?;
                     if !*ok {
                         return Poll::Ready(Err(refused(buf)));
                     }
-                    this.phase = Phase::Open;
+                    self.phase = Phase::Open;
                 }
             }
         }
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for FastOpen<S> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        data: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, data)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
-    }
-}
-
-impl<S: Stream> Stream for FastOpen<S> {
-    concord_common::stream_policy!(own: into_split;
-        default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
-    fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
-        let FastOpen { inner, phase } = *self;
-        let (read, write) = Box::new(inner).into_split();
-        (Box::new(FastOpen { inner: read, phase }), write)
     }
 }
 
@@ -143,7 +115,7 @@ mod tests {
     #[tokio::test]
     async fn data_behind_the_response_is_kept() {
         let (near, mut far) = duplex(4096);
-        let mut stream = FastOpen::new(near);
+        let mut stream = fast_open(near);
         far.write_all(&[1, 0, 0, 0, 0, 0, 2, b'o', b'k', b'h', b'i'])
             .await
             .unwrap();
@@ -155,7 +127,7 @@ mod tests {
     #[tokio::test]
     async fn the_halves_work_at_once_and_shutdown_keeps_reading() {
         let (near, mut far) = duplex(4096);
-        let stream: concord_common::BoxStream = Box::new(FastOpen::new(near));
+        let stream: concord_common::BoxStream = Box::new(fast_open(near));
         let (mut read, mut write) = stream.into_split();
         let reader = tokio::spawn(async move {
             let mut got = Vec::new();
@@ -182,7 +154,7 @@ mod tests {
     #[tokio::test]
     async fn a_refusal_surfaces_on_the_first_read() {
         let (near, mut far) = duplex(4096);
-        let mut stream = FastOpen::new(near);
+        let mut stream = fast_open(near);
         far.write_all(&[0, 0, 0, 0, 0, 0, 3, b'n', b'o', b'!'])
             .await
             .unwrap();
@@ -198,7 +170,7 @@ mod tests {
     #[tokio::test]
     async fn a_response_trickling_in_still_parses() {
         let (near, mut far) = duplex(4096);
-        let mut stream = FastOpen::new(near);
+        let mut stream = fast_open(near);
         let reader = tokio::spawn(async move {
             let mut got = [0u8; 3];
             stream.read_exact(&mut got).await.unwrap();
@@ -215,7 +187,7 @@ mod tests {
     #[tokio::test]
     async fn writes_go_through_before_the_answer() {
         let (near, mut far) = duplex(4096);
-        let mut stream = FastOpen::new(near);
+        let mut stream = fast_open(near);
         stream.write_all(b"early").await.unwrap();
         let mut got = [0u8; 5];
         far.read_exact(&mut got).await.unwrap();

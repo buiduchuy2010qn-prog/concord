@@ -20,7 +20,7 @@ use concord_quic::{
 use quinn::congestion::ControllerFactory;
 
 use self::realm::Realm;
-use self::stream::Hy2Stream;
+use self::stream::hy2_stream;
 use self::udp::{Hub, Hy2Packets};
 use crate::ctx::{BuildCtx, BuildError};
 use crate::lazy::{HeadFirst, Kick};
@@ -227,7 +227,7 @@ impl Outbound for Hysteria2 {
         let (conn, send, recv) = self.open_stream(cx).await?;
         let head = wire::tcp_request(&dst.to_string());
         let stream = HeadFirst::new(QuicStream::new(send, recv, Box::new(conn)), head);
-        Ok(Box::new(Kick::new(Hy2Stream::new(stream))))
+        Ok(Box::new(Kick::new(hy2_stream(stream))))
     }
 
     async fn associate(

@@ -1023,3 +1023,179 @@ async fn brutal_asks_each_session_once_per_pick() {
     lock(&client.pool).sessions.push(session);
     assert!(matches!(client.try_pick_reusable(), PoolPick::NeedDial(_)));
 }
+
+/// Once the stream request is out, an owned write moves its storage into the HTTP/2 DATA
+/// frame instead of being copied through `poll_write`.
+#[tokio::test]
+async fn an_owned_write_reaches_the_h2_stream_once_the_request_is_out() {
+    use concord_common::Stream;
+    use concord_common::stream_buffer::ReadBufferOptions;
+    use tokio::io::AsyncWrite;
+
+    use crate::h2io::{H2Body, Incoming};
+
+    let (near, far) = duplex(1 << 16);
+    let (received_tx, received_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(far).await.unwrap();
+        let (request, mut respond) = conn.accept().await.unwrap().unwrap();
+        respond
+            .send_response(http::Response::new(()), false)
+            .unwrap();
+        tokio::spawn(async move {
+            let mut body = request.into_body();
+            let mut got = Vec::new();
+            while let Some(data) = body.data().await {
+                let data = data.unwrap();
+                got.extend_from_slice(&data);
+                body.flow_control().release_capacity(data.len()).unwrap();
+            }
+            let _ = received_tx.send(got);
+        });
+        while conn.accept().await.is_some() {}
+    });
+    let (mut sender, connection) = h2::client::handshake(near).await.unwrap();
+    let client = tokio::spawn(connection);
+    let (response, send) = sender.send_request(http::Request::new(()), false).unwrap();
+    let response = response.await.unwrap();
+    let body: BoxStream = Box::new(H2Body::new(send, Incoming::Body(response.into_body())));
+    let destination = Address::new("1.2.3.4", 80);
+    let mut stream = client_stream(body, MuxStreamKind::Tcp, &destination).unwrap();
+    std::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_write(cx, &[]))
+        .await
+        .unwrap();
+    let options =
+        ReadBufferOptions::for_copy(Default::default(), stream.write_requirements()).unwrap();
+    let mut buffer = options.take();
+    buffer.spare_mut()[..4].copy_from_slice(b"data");
+    buffer.advance(4).unwrap();
+    let n = std::future::poll_fn(|cx| stream.poll_write_buffer(cx, &mut buffer))
+        .await
+        .unwrap();
+    assert_eq!(n, 4);
+    assert_eq!(
+        buffer.tailroom(),
+        0,
+        "the buffer kept its storage, so the write was copied"
+    );
+    stream.shutdown().await.unwrap();
+    let request = encode_stream_request(MuxStreamKind::Tcp, &destination).unwrap();
+    assert_eq!(received_rx.await.unwrap(), [&request[..], b"data"].concat());
+    client.abort();
+    server.abort();
+}
+
+/// Takes plain writes up to a byte budget and appends owned buffers whole, so the order the
+/// bytes arrive in shows which path each write took.
+struct Budgeted {
+    budget: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    written: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl AsyncRead for Budgeted {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Pending
+    }
+}
+
+impl tokio::io::AsyncWrite for Budgeted {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        use std::sync::atomic::Ordering;
+        let take = data.len().min(self.budget.load(Ordering::Relaxed));
+        if take == 0 {
+            return std::task::Poll::Pending;
+        }
+        self.budget.fetch_sub(take, Ordering::Relaxed);
+        lock(&self.written).extend_from_slice(&data[..take]);
+        std::task::Poll::Ready(Ok(take))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl concord_common::Stream for Budgeted {
+    fn poll_write_buffer(
+        &mut self,
+        _: &mut std::task::Context<'_>,
+        buffer: &mut concord_common::stream_buffer::StreamBuffer,
+    ) -> std::task::Poll<io::Result<usize>> {
+        let n = buffer.len();
+        lock(&self.written).extend_from_slice(buffer.take_owned().as_slice());
+        std::task::Poll::Ready(Ok(n))
+    }
+}
+
+#[test]
+fn an_owned_write_waits_for_the_request_and_first_write_to_drain() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Waker};
+
+    use concord_common::Stream;
+    use concord_common::stream_buffer::{ReadBufferOptions, StreamBuffer};
+    use tokio::io::AsyncWrite;
+
+    fn owned<S: Stream>(stream: &S, data: &[u8]) -> StreamBuffer {
+        let options =
+            ReadBufferOptions::for_copy(Default::default(), stream.write_requirements()).unwrap();
+        let mut buffer = options.take();
+        buffer.spare_mut()[..data.len()].copy_from_slice(data);
+        buffer.advance(data.len()).unwrap();
+        buffer
+    }
+
+    let destination = Address::new("1.2.3.4", 80);
+    let request = encode_stream_request(MuxStreamKind::Tcp, &destination).unwrap();
+    let budget = Arc::new(AtomicUsize::new(request.len() + 2));
+    let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inner: BoxStream = Box::new(Budgeted {
+        budget: budget.clone(),
+        written: written.clone(),
+    });
+    let mut stream = client_stream(inner, MuxStreamKind::Tcp, &destination).unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let mut first = owned(&stream, b"first");
+    let wrote = stream.poll_write_buffer(&mut cx, &mut first);
+    assert!(
+        matches!(wrote, std::task::Poll::Ready(Ok(5))),
+        "got {wrote:?}"
+    );
+    budget.store(usize::MAX, Ordering::Relaxed);
+    let mut second = owned(&stream, b"second");
+    let wrote = stream.poll_write_buffer(&mut cx, &mut second);
+    assert!(
+        matches!(wrote, std::task::Poll::Ready(Ok(6))),
+        "got {wrote:?}"
+    );
+    let flushed = std::pin::Pin::new(&mut stream).poll_flush(&mut cx);
+    assert!(
+        matches!(flushed, std::task::Poll::Ready(Ok(()))),
+        "got {flushed:?}"
+    );
+
+    assert_eq!(
+        *lock(&written),
+        [&request[..], b"first", b"second"].concat()
+    );
+}

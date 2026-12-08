@@ -319,6 +319,10 @@ impl WriteLayer for HeadFirst {
         ready!(this.out.poll_drain(io, cx))?;
         Pin::new(io).poll_shutdown(cx)
     }
+
+    fn passes_owned(&self) -> bool {
+        self.request.is_none() && self.out.is_empty() && self.out.is_active()
+    }
 }
 
 #[cfg(test)]

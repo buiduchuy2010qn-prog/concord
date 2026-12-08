@@ -148,6 +148,9 @@ UDP-over-TCP. Their reference is a sing-box client arm (`NAME=singbox:PATH`, a r
 `with_naive_outbound`), not mihomo, which has no naive outbound. sing-box's client cannot skip certificate
 verification, so it trusts the bench server's certificate; Concord skips verification as it does for the other cases.
 
+`vless-h2-tls` is served by sing-box's VLESS inbound over its HTTP transport, since mihomo's VLESS listener has no
+HTTP/2 transport, so it needs `--sing-box` as well; the clients are Concord and mihomo as usual.
+
 A second Linux machine on the same host may take the link-bound runs while the main VM measures: a plan whose
 `--link` sets a rate (`lossy`, `wan`, or `rate=` of at most 300 Mbit/s) and that runs only `tcp-down`, `tcp-up`,
 `tcp-multi`, `tcp-rr`, `tcp-crr`, `udp-stream` and `udp-rr`. Loopback, a plain or `ts=usec` veth, `idle`, `startup`

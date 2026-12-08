@@ -20,7 +20,7 @@ use quinn::TransportConfig;
 use quinn::congestion::ControllerFactory;
 
 use self::conn::Pool;
-use self::stream::{V4Response, check_response};
+use self::stream::{check_response, v4_response};
 use self::udp::{Relay, TuicPackets, UdpMode};
 use self::wire::Version;
 use crate::ctx::{BuildCtx, BuildError};
@@ -74,7 +74,7 @@ impl Tuic {
         if self.fast_open {
             let stream =
                 HeadFirst::new(QuicStream::new(send, recv, Box::new((live, counted))), head);
-            return Ok(Box::new(Kick::new(V4Response::new(
+            return Ok(Box::new(Kick::new(v4_response(
                 stream,
                 self.request_timeout,
             ))));

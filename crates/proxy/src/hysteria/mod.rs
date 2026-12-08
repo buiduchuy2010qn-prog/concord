@@ -23,7 +23,7 @@ use concord_quic::{
 use quinn::VarInt;
 use tokio::io::AsyncWriteExt;
 
-use self::stream::FastOpen;
+use self::stream::fast_open;
 use self::udp::{Hub, Hy1Packets};
 use self::wire::{client_hello, client_request, read_server_hello, read_server_response};
 use crate::ctx::{BuildCtx, BuildError};
@@ -155,7 +155,7 @@ impl Outbound for Hysteria {
             .request(cx, false, &dst.host_string(), dst.port())
             .await?;
         if self.fast_open {
-            return Ok(Box::new(FastOpen::new(stream)));
+            return Ok(Box::new(fast_open(stream)));
         }
         let response = read_server_response(&mut stream).await?;
         if !response.ok {

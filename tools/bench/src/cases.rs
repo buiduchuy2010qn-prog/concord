@@ -6,6 +6,8 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+mod singbox;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Spec {
     pub name: &'static str,
@@ -96,6 +98,12 @@ pub const ALL: &[Spec] = &[
         "vmess aes-128-gcm over gRPC and TLS",
     ),
     spec("vless-tls", true, "vless over TLS"),
+    spec("vless-grpc-tls", false, "vless over gRPC and TLS"),
+    spec(
+        "vless-h2-tls",
+        false,
+        "vless over HTTP/2 and TLS (sing-box server, needs --sing-box)",
+    ),
     spec("vless-jls", true, "vless over TCP JLS"),
     spec(
         "vless-encryption",
@@ -297,6 +305,7 @@ pub fn needs_mihomo(spec: Spec) -> bool {
             | "hysteria-brutal"
             | "naive"
             | "naive-quic"
+            | "vless-h2-tls"
             | "masque-l4"
             | "openvpn"
             | "openvpn-tcp"
@@ -305,7 +314,10 @@ pub fn needs_mihomo(spec: Spec) -> bool {
 }
 
 pub fn needs_singbox(spec: Spec) -> bool {
-    matches!(spec.name, "hysteria-brutal" | "naive" | "naive-quic")
+    matches!(
+        spec.name,
+        "hysteria-brutal" | "naive" | "naive-quic" | "vless-h2-tls"
+    )
 }
 
 /// The case needs a second listener: the TLS server its handshake is relayed to.
@@ -356,7 +368,7 @@ pub fn build(spec: Spec, host: &str, port: u16, decoy: u16, certs: &Path) -> Cas
             ..Case::bare(spec)
         };
     }
-    if let Some(case) = singbox_case(spec, host, port, certs) {
+    if let Some(case) = singbox::case(spec, host, port, certs) {
         return case;
     }
     if let Some(case) = crate::tailscale::case(spec, host, port) {
@@ -450,12 +462,7 @@ pub fn build(spec: Spec, host: &str, port: u16, decoy: u16, certs: &Path) -> Cas
             ),
             json!({"uuid": UUID, "tls": true, "servername": "localhost", "jls-opts": {"username": "name", "password": "secret"}}),
         ),
-        "vless-tls" => (
-            "vless",
-            "vless",
-            format!("    users:\n      - username: a\n        uuid: {UUID}\n{tls}"),
-            json!({"uuid": UUID, "tls": true, "servername": "localhost", "skip-cert-verify": true}),
-        ),
+        "vless-tls" | "vless-grpc-tls" => vless_tls_case(&tls, spec.name == "vless-grpc-tls"),
         "vless-encryption" | "vless-encryption-0rtt" => {
             let rtt = if spec.name.ends_with("0rtt") {
                 "0rtt"
@@ -602,6 +609,19 @@ fn merge(mut base: Value, more: &Value) -> Value {
     base
 }
 
+fn vless_tls_case(tls: &str, grpc: bool) -> (&'static str, &'static str, String, Value) {
+    let mut server = format!("    users:\n      - username: a\n        uuid: {UUID}\n");
+    let mut client =
+        json!({"uuid": UUID, "tls": true, "servername": "localhost", "skip-cert-verify": true});
+    if grpc {
+        server.push_str("    grpc-service-name: gun\n");
+        client["network"] = json!("grpc");
+        client["grpc-opts"] = json!({"grpc-service-name": "gun"});
+    }
+    server.push_str(tls);
+    ("vless", "vless", server, client)
+}
+
 fn tuic_case(
     tls: &str,
     insecure: &Value,
@@ -615,46 +635,6 @@ fn tuic_case(
     }
     server.push_str(tls);
     ("tuic", "tuic", server, merge(client, insecure))
-}
-
-/// A case whose server is sing-box: Hysteria v1, which mihomo cannot serve, and NaiveProxy.
-fn singbox_case(spec: Spec, host: &str, port: u16, certs: &Path) -> Option<Case> {
-    if spec.name == "hysteria-brutal" {
-        return Some(Case {
-            singbox_listener: Some(json!({
-                "type": "hysteria", "tag": spec.name, "listen": host, "listen_port": port,
-                "up_mbps": 100, "down_mbps": 100,
-                "users": [{"name": "bench", "auth_str": "hy1-pw"}],
-                "tls": {"enabled": true, "alpn": ["hysteria"],
-                    "certificate_path": certs.join("cert.pem"), "key_path": certs.join("key.pem")}
-            })),
-            proxy: Some(json!({
-                "name": spec.name, "type": "hysteria", "server": host, "port": port,
-                "udp": true, "auth-str": "hy1-pw", "up": "100", "down": "100",
-                "sni": "localhost", "skip-cert-verify": true
-            })),
-            ..Case::bare(spec)
-        });
-    }
-    if matches!(spec.name, "naive" | "naive-quic") {
-        let quic = spec.name == "naive-quic";
-        return Some(Case {
-            singbox_listener: Some(json!({
-                "type": "naive", "tag": spec.name, "listen": host, "listen_port": port,
-                "network": if quic { "udp" } else { "tcp" },
-                "users": [{"username": "bench", "password": "naive-pw"}],
-                "tls": {"enabled": true,
-                    "certificate_path": certs.join("cert.pem"), "key_path": certs.join("key.pem")}
-            })),
-            proxy: Some(json!({
-                "name": spec.name, "type": "naive", "server": host, "port": port, "quic": quic,
-                "username": "bench", "password": "naive-pw", "udp": true, "udp-over-tcp": true,
-                "sni": "localhost", "skip-cert-verify": true
-            })),
-            ..Case::bare(spec)
-        });
-    }
-    None
 }
 
 /// Also names the server's address, for a client that dials its TLS name. Valid for days, not

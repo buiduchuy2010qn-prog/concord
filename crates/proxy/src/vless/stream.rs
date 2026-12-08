@@ -4,6 +4,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, ready};
 
+use concord_common::layered::{HeadRead, ReadLayer};
 use concord_common::{Address, BoxRead, BoxWrite, Stream};
 use concord_tls::{TlsConn, TlsRead, TlsWrite};
 use concord_transport::Outgoing;
@@ -51,49 +52,45 @@ enum Response {
 
 /// Reads and drops the `[version][addons length][addons]` that a VLESS server
 /// sends before the first payload byte.
-pub(crate) struct ResponseSkip<S> {
-    inner: S,
+pub(crate) struct ResponseHead {
     state: Response,
 }
 
-impl<S> ResponseSkip<S> {
-    pub(crate) fn new(inner: S) -> Self {
-        ResponseSkip {
-            inner,
+impl ResponseHead {
+    /// A server's request header was read before the stream was wrapped.
+    #[cfg(feature = "server")]
+    fn passed() -> Self {
+        ResponseHead {
+            state: Response::Done,
+        }
+    }
+}
+
+pub(crate) fn response_skip<S>(inner: S) -> HeadRead<S, ResponseHead> {
+    HeadRead::new(
+        inner,
+        ResponseHead {
             state: Response::Head {
                 buf: [0; 2],
                 have: 0,
             },
-        }
-    }
-
-    /// A server's request header was read before the stream was wrapped.
-    #[cfg(feature = "server")]
-    fn passed(inner: S) -> Self {
-        ResponseSkip {
-            inner,
-            state: Response::Done,
-        }
-    }
-
-    fn get_mut(&mut self) -> &mut S {
-        &mut self.inner
-    }
+        },
+    )
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for ResponseSkip<S> {
-    fn poll_read(
-        self: Pin<&mut Self>,
+impl ReadLayer for ResponseHead {
+    fn poll_read<R: AsyncRead + Unpin + ?Sized>(
+        &mut self,
+        inner: &mut R,
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
         loop {
-            match &mut this.state {
+            match &mut self.state {
                 Response::Head { buf, have } => {
                     let tail = buf.get_mut(*have..).unwrap_or_default();
                     let mut read = ReadBuf::new(tail);
-                    ready!(Pin::new(&mut this.inner).poll_read(cx, &mut read))?;
+                    ready!(Pin::new(&mut *inner).poll_read(cx, &mut read))?;
                     let n = read.filled().len();
                     if n == 0 {
                         return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
@@ -107,7 +104,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for ResponseSkip<S> {
                                 "unexpected response version",
                             )));
                         }
-                        this.state = if addons == 0 {
+                        self.state = if addons == 0 {
                             Response::Done
                         } else {
                             Response::Skip(usize::from(addons))
@@ -118,49 +115,17 @@ impl<S: AsyncRead + Unpin> AsyncRead for ResponseSkip<S> {
                     let mut scratch = [0u8; 256];
                     let take = (*left).min(scratch.len());
                     let mut read = ReadBuf::new(scratch.get_mut(..take).unwrap_or_default());
-                    ready!(Pin::new(&mut this.inner).poll_read(cx, &mut read))?;
+                    ready!(Pin::new(&mut *inner).poll_read(cx, &mut read))?;
                     let n = read.filled().len();
                     if n == 0 || n >= *left {
-                        this.state = Response::Done;
+                        self.state = Response::Done;
                     } else {
                         *left -= n;
                     }
                 }
-                Response::Done => return Pin::new(&mut this.inner).poll_read(cx, out),
+                Response::Done => return Pin::new(&mut *inner).poll_read(cx, out),
             }
         }
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for ResponseSkip<S> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        data: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, data)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
-    }
-}
-
-impl<S: Stream> Stream for ResponseSkip<S> {
-    concord_common::stream_policy!(inner;
-        forward: peer_addr;
-        default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer,
-            tcp, needs_handshake, direct, into_tcp;
-        own: into_split);
-
-    fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
-        let ResponseSkip { inner, state } = *self;
-        let (read, write) = Box::new(inner).into_split();
-        (Box::new(ResponseSkip { inner: read, state }), write)
     }
 }
 
@@ -329,7 +294,7 @@ pub(crate) struct Vision<R = TlsRead, W = TlsWrite> {
 }
 
 struct VisionReader<R> {
-    io: ResponseSkip<R>,
+    io: HeadRead<R, ResponseHead>,
     user: [u8; 16],
     filter: Arc<Mutex<Filter>>,
     read_process: bool,
@@ -374,7 +339,7 @@ impl Vision {
     pub(crate) fn serve(tls: TlsConn, response: Vec<u8>, user: [u8; 16]) -> io::Result<Self> {
         let (read, write) = halves(tls)?;
         Ok(Self::over(
-            ResponseSkip::passed(read),
+            HeadRead::new(read, ResponseHead::passed()),
             HeadFirst::new(write, response),
             user,
         ))
@@ -388,7 +353,7 @@ impl Vision {
     ) -> Vision<super::encryption::EncryptedRead, super::encryption::EncryptedWrite> {
         let (read, write) = encrypted.into_halves();
         Vision::over(
-            ResponseSkip::passed(read),
+            HeadRead::new(read, ResponseHead::passed()),
             HeadFirst::new(write, response),
             user,
         )
@@ -407,10 +372,10 @@ fn halves(tls: TlsConn) -> io::Result<(TlsRead, TlsWrite)> {
 
 impl<R, W> Vision<R, W> {
     pub(super) fn from_halves(read: R, write: W, header: Vec<u8>, user: [u8; 16]) -> Self {
-        Self::over(ResponseSkip::new(read), HeadFirst::new(write, header), user)
+        Self::over(response_skip(read), HeadFirst::new(write, header), user)
     }
 
-    fn over(read: ResponseSkip<R>, write: HeadFirst<W>, user: [u8; 16]) -> Self {
+    fn over(read: HeadRead<R, ResponseHead>, write: HeadFirst<W>, user: [u8; 16]) -> Self {
         let filter = Arc::new(Mutex::new(Filter::new()));
         Vision {
             reader: VisionReader {
@@ -716,10 +681,91 @@ mod tests {
 
     use super::*;
 
+    #[derive(Default)]
+    struct Sent {
+        sliced: Vec<u8>,
+        owned: Vec<Vec<u8>>,
+    }
+
+    /// A transport that records whether bytes reached it as slices or as owned buffers.
+    struct Transport(Arc<Mutex<Sent>>);
+
+    impl AsyncRead for Transport {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for Transport {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            concord_common::sync::lock(&self.0)
+                .sliced
+                .extend_from_slice(data);
+            Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Stream for Transport {
+        fn poll_write_buffer(
+            &mut self,
+            _: &mut Context<'_>,
+            buffer: &mut concord_common::stream_buffer::StreamBuffer,
+        ) -> Poll<io::Result<usize>> {
+            let n = buffer.len();
+            concord_common::sync::lock(&self.0)
+                .owned
+                .push(buffer.take_owned().as_slice().to_vec());
+            Poll::Ready(Ok(n))
+        }
+    }
+
+    /// The stack `Vless::connect` builds over its transport.
+    #[tokio::test]
+    async fn an_owned_write_reaches_the_transport_once_the_header_is_out() {
+        let sent = Arc::new(Mutex::new(Sent::default()));
+        let mut stream = crate::lazy::Kick::new(response_skip(HeadFirst::new(
+            Transport(sent.clone()),
+            b"HDR".to_vec(),
+        )));
+        stream.write_all(b"first").await.unwrap();
+        stream.flush().await.unwrap();
+        let options = concord_common::stream_buffer::ReadBufferOptions::for_copy(
+            Default::default(),
+            stream.write_requirements(),
+        )
+        .unwrap();
+        let mut buffer = options.take();
+        buffer.spare_mut()[..4].copy_from_slice(b"next");
+        buffer.advance(4).unwrap();
+        let n = std::future::poll_fn(|cx| stream.poll_write_buffer(cx, &mut buffer))
+            .await
+            .unwrap();
+        assert_eq!(n, 4);
+        let sent = concord_common::sync::lock(&sent);
+        assert_eq!(sent.sliced, b"HDRfirst");
+        assert_eq!(sent.owned, [b"next".to_vec()]);
+    }
+
     #[tokio::test]
     async fn the_response_skip_splits_without_sharing_state() {
         let (near, mut far) = tokio::io::duplex(64);
-        let skip: concord_common::BoxStream = Box::new(ResponseSkip::new(near));
+        let skip: concord_common::BoxStream = Box::new(response_skip(near));
         let (mut read, mut write) = skip.into_split();
         let reader = tokio::spawn(async move {
             let mut got = Vec::new();
@@ -841,7 +887,7 @@ mod tests {
             flush_blocked,
         };
         let vision = Vision::over(
-            ResponseSkip::new(tokio::io::empty()),
+            response_skip(tokio::io::empty()),
             HeadFirst::new(wire, Vec::new()),
             [1; 16],
         );
