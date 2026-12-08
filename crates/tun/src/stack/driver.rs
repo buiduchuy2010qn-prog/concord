@@ -1,5 +1,8 @@
 mod dispatch;
 mod rx;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "test setup and assertions")]
+mod shutdown_tests;
 mod tx;
 
 use std::collections::VecDeque;
@@ -7,7 +10,7 @@ use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use concord_common::Tasks;
@@ -29,7 +32,7 @@ use super::stats::report;
 use super::udp::{TABLE_LIMIT, UdpTable};
 use super::{DnsConfig, FlowSink, StackOptions};
 use crate::device::{Device, MAX_BATCH};
-use tx::{BlockedFrame, PoolEgress};
+use tx::{BlockedFrame, DeviceEgress, PoolEgress};
 
 const RX_BATCH: usize = 64;
 const RX_BATCH_START: usize = 8;
@@ -390,9 +393,21 @@ impl<D: Device> Driver<D> {
         }
     }
 
+    /// The pool closes first, so the flush sends only what is already queued however fast
+    /// other writers fill it. Runs outside the coop budget: `Drop` may come from a task that
+    /// has spent it, and the device refuses a write charged to a spent budget.
     fn shutdown(&mut self) {
-        self.tcp.shutdown();
         self.pool.close();
+        {
+            let stop = std::pin::pin!(tokio::task::coop::unconstrained(poll_fn(|cx| {
+                self.flush(cx);
+                let checksum = self.pool.checksum;
+                let mut egress = DeviceEgress::new(&self.dev, checksum, self.options.mtu);
+                self.tcp.shutdown(&mut egress);
+                Poll::Ready(())
+            })));
+            let _ = stop.poll(&mut Context::from_waker(Waker::noop()));
+        }
     }
 }
 
@@ -796,7 +811,9 @@ mod owner_tests {
                 "an active receiver keeps storage"
             );
             assert_eq!(driver.rx_buf[0], 0x7b);
-            driver.tcp.shutdown();
+            driver
+                .tcp
+                .shutdown(&mut DeviceEgress::new(&driver.dev, L4Checksum::Full, 1500));
             driver.retire_rx();
             if extended {
                 assert_ne!(driver.rx_buf.as_ptr(), previous);

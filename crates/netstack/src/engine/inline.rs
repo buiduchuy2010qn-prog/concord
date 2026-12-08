@@ -652,8 +652,8 @@ mod tests {
             let ref_aw = ack_and_window(&ref_sink, expected_ack).expect("normal ACK missing");
             assert_eq!(got_aw, ref_aw, "fallback ACK/window must match normal path");
             assert!(got_aw.1 > 0, "fallback ACK must advertise positive window");
-            h.tcp.shutdown();
-            ref_h.tcp.shutdown();
+            h.tcp.shutdown(&mut Sink::default());
+            ref_h.tcp.shutdown(&mut Sink::default());
             assert_eq!(h.handle.as_ref().unwrap().moved().0, 12);
             assert_eq!(ref_h.handle.as_ref().unwrap().moved().0, 12);
         }
@@ -714,7 +714,7 @@ mod tests {
         let ref_aw = ack_and_window(&ref_sink, expected_ack).expect("normal ACK missing");
         assert_eq!(got_aw, ref_aw, "inline ACK/window must match normal path");
         assert_eq!(h.handle.as_ref().unwrap().moved().0, 12);
-        ref_h.tcp.shutdown();
+        ref_h.tcp.shutdown(&mut Sink::default());
         assert_eq!(ref_h.handle.as_ref().unwrap().moved().0, 12);
     }
 
@@ -769,7 +769,7 @@ mod tests {
         }
         let (_, win) = ack_and_window(&sink, expected_ack).expect("combined ACK missing");
         assert!(win > 0);
-        h.tcp.shutdown();
+        h.tcp.shutdown(&mut Sink::default());
         assert_eq!(h.handle.as_ref().unwrap().moved().0, 20);
     }
 
@@ -889,7 +889,7 @@ mod tests {
                 crate::attach::try_write(socket, &[io::IoSlice::new(&data[..write_len])])
             }));
             // Shut down stack BEFORE next poll(): already-written prefix must not be lost.
-            h.tcp.shutdown();
+            h.tcp.shutdown(&mut Sink::default());
             let mut got = vec![0u8; write_len];
             h.peer_sock.read_exact(&mut got).unwrap();
             assert_eq!(&got, &payload[..write_len]);

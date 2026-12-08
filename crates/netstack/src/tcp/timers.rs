@@ -85,7 +85,7 @@ impl Tcb {
         wakes: &mut Wakes,
     ) {
         if self.close_at.is_some_and(|at| at <= now) {
-            if matches!(self.state, State::TimeWait | State::FinWait2) {
+            if self.state == State::TimeWait {
                 self.close(state, wakes, None);
             } else {
                 self.abort(state, wakes, io::ErrorKind::TimedOut);

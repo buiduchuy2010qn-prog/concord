@@ -746,23 +746,34 @@ impl TcpStack {
         !self.blocked.is_empty()
     }
 
-    /// Closes every connection; their streams fail with `ConnectionReset`.
-    pub fn shutdown(&mut self) {
+    /// Closes every connection and resets its peer unless it is in TIME_WAIT; their streams
+    /// fail with `ConnectionReset`.
+    pub fn shutdown(&mut self, egress: &mut dyn Egress) {
         self.claim_pending_inline_for_shutdown();
         self.inline.disable();
-        for slot in &mut self.slots {
-            if let Some(conn) = slot.conn.take() {
-                let mut state = conn.shared.lock();
-                let unclaimed = state.attach.take();
-                if let Some(socket) = conn.socket.as_deref() {
-                    socket.close(&mut state, Err(io::ErrorKind::ConnectionReset));
-                } else if let Some(socket) = unclaimed.as_deref() {
-                    socket.close(&mut state, Err(io::ErrorKind::ConnectionReset));
-                }
-                state.passthrough = None;
-                for waker in state.fail(io::ErrorKind::ConnectionReset) {
+        let kind = io::ErrorKind::ConnectionReset;
+        for index in 0..self.slots.len() {
+            let Some(mut conn) = self.slots.get_mut(index).and_then(|slot| slot.conn.take()) else {
+                continue;
+            };
+            let mut state = conn.shared.lock();
+            let unclaimed = state.attach.take();
+            if let Some(socket) = conn.socket.as_deref() {
+                socket.close(&mut state, Err(kind));
+            } else if let Some(socket) = unclaimed.as_deref() {
+                socket.close(&mut state, Err(kind));
+            }
+            state.passthrough = None;
+            if conn.tcb.is_time_wait() {
+                for waker in state.fail(kind) {
                     self.wakes.add(waker);
                 }
+            } else {
+                conn.tcb.abort(&mut state, &mut self.wakes, kind);
+            }
+            drop(state);
+            if let Some((local, remote, reset)) = conn.tcb.take_reset() {
+                self.send_reset(egress, local, remote, reset);
             }
         }
         self.by_addr.clear();

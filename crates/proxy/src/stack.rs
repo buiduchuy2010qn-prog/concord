@@ -494,6 +494,16 @@ impl Stack {
     }
 }
 
+/// Nothing drains the transmit queue once the stack stops, so the resets `TcpStack::shutdown`
+/// builds are not sent.
+struct Unsent;
+
+impl Egress for Unsent {
+    fn send(&mut self, _: &mut dyn FnMut(&mut [u8]) -> Option<usize>) -> bool {
+        false
+    }
+}
+
 /// Sole owner of `DirectRx` close/return, TCP shutdown, UDP waiter wakeup, and `finished`
 /// publication. Constructed before spawning so dropping an unpolled driver future still cleans up.
 struct Stopped {
@@ -508,7 +518,7 @@ impl Drop for Stopped {
             if let Some(direct) = inner.direct.take() {
                 direct.close_and_return();
             }
-            inner.tcp.shutdown();
+            inner.tcp.shutdown(&mut Unsent);
             inner.listeners.clear();
             for slot in inner.udp.values_mut() {
                 if let Some(waker) = slot.waker.take() {

@@ -1,5 +1,5 @@
 use super::*;
-use crate::wire::{FLAG_RST, TcpSegment};
+use crate::wire::{FLAG_ACK, FLAG_RST, TcpSegment};
 
 fn segments(wire: &mut Wire) -> Vec<(u8, usize)> {
     std::mem::take(&mut wire.packets)
@@ -571,5 +571,35 @@ async fn attached_download_bounds_readahead_when_peer_window_closes() {
     assert!(
         client_task.await.unwrap() == payload,
         "remaining download bytes resume and arrive intact once peer reads"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_orphaned_fin_wait_2_is_reset_when_its_timer_ends() {
+    let (mut link, mut client, mut server) = established().await;
+    server.shutdown().await.unwrap();
+    while link.step() {}
+    drop(server);
+    let start = tokio::time::Instant::now();
+    let mut reset = None;
+    while reset.is_none() && start.elapsed() < Duration::from_secs(120) {
+        link.server.poll(&mut link.to_client);
+        for packet in std::mem::take(&mut link.to_client.packets) {
+            let Ok(Parsed::Packet(view)) = parse_packet(&packet) else {
+                panic!("stack emitted a bad packet");
+            };
+            let flags = parse_tcp(view.l4).unwrap().flags;
+            assert_eq!(flags, FLAG_RST | FLAG_ACK, "only the reset leaves");
+            reset = Some((start.elapsed().as_secs(), packet));
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let (at, packet) = reset.expect("the orphan is reset");
+    assert_eq!(at, 60);
+    assert!(link.server.is_empty());
+    link.deliver(false, &packet);
+    assert!(
+        client.write_all(b"x").await.is_err(),
+        "the peer took the reset"
     );
 }

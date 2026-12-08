@@ -1,6 +1,6 @@
 use std::io::{self, IoSlice};
 use std::sync::atomic::Ordering;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 
 use concord_netstack::Egress;
 use concord_netstack::wire::{L4Checksum, L4Kind, Parsed, parse_packet, parse_tcp};
@@ -79,6 +79,39 @@ impl<D: Device> Egress for PoolEgress<'_, D> {
             .try_send_parts(parts.get(..count).unwrap_or_default(), segment)
             .is_ok();
         self.direct
+    }
+}
+
+/// Writes each packet to the device at once and drops it when the device does not take it
+/// then: for the resets a stopping stack sends, which no later pass would flush.
+pub(super) struct DeviceEgress<'a, D> {
+    dev: &'a D,
+    checksum: L4Checksum,
+    buf: Vec<u8>,
+}
+
+impl<'a, D: Device> DeviceEgress<'a, D> {
+    pub(super) fn new(dev: &'a D, checksum: L4Checksum, mtu: usize) -> Self {
+        DeviceEgress {
+            dev,
+            checksum,
+            buf: vec![0; mtu],
+        }
+    }
+}
+
+impl<D: Device> Egress for DeviceEgress<'_, D> {
+    fn checksum(&self) -> L4Checksum {
+        self.checksum
+    }
+
+    fn send(&mut self, build: &mut dyn FnMut(&mut [u8]) -> Option<usize>) -> bool {
+        if let Some(packet) = build(&mut self.buf).and_then(|len| self.buf.get(..len)) {
+            let _ = self
+                .dev
+                .poll_send(&mut Context::from_waker(Waker::noop()), packet);
+        }
+        true
     }
 }
 

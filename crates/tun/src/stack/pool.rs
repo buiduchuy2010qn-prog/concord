@@ -254,7 +254,6 @@ impl TxPool {
     pub fn close(&self) {
         let mut state = self.lock();
         state.closed = true;
-        state.filled.clear();
         let waiters = std::mem::take(&mut state.waiters);
         drop(state);
         waiters.into_iter().for_each(|waiter| waiter.waker.wake());
