@@ -27,6 +27,9 @@ rustls-pki-types = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+tokio = { workspace = true, features = ["process"] }
+
 [target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
 tikv-jemalloc-sys = { workspace = true, optional = true }
 

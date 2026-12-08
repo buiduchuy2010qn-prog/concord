@@ -121,19 +121,6 @@ mod manager {
         dns: Option<super::super::system_dns::Registration>,
     }
 
-    #[cfg(target_os = "macos")]
-    async fn flush_dns_cache() {
-        let _ = tokio::process::Command::new("/usr/bin/dscacheutil")
-            .env_clear()
-            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-            .arg("-flushcache")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .await;
-    }
-
     /// sing-tun replaces a route already there (`tun_darwin.go:543-551`).
     fn add(manager: &mut RouteManager, route: &Route) -> io::Result<()> {
         match manager.add(route) {
@@ -206,7 +193,7 @@ mod manager {
                     }
                     Op::Delete => self.dns = None,
                 }
-                flush_dns_cache().await;
+                let _ = concord_platform::run_quiet("/usr/bin/dscacheutil", &["-flushcache"]).await;
                 return Ok(());
             }
             let Step::Route(spec) = step else {

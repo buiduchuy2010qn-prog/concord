@@ -16,7 +16,7 @@ testing = ["concord-netstack/testing"]
 
 [dependencies]
 concord-common = { workspace = true, features = ["io"] }
-tokio = { workspace = true, features = ["net", "time", "io-util", "macros", "rt", "sync", "process"] }
+tokio = { workspace = true, features = ["net", "time", "io-util", "macros", "rt", "sync"] }
 tokio-util = { workspace = true }
 async-trait = { workspace = true }
 futures-util = { workspace = true }

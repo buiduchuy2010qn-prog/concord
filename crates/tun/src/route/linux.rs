@@ -426,15 +426,7 @@ mod netlink {
     }
 
     async fn run(program: &str, args: &[&str]) -> io::Result<()> {
-        let status = tokio::process::Command::new(program)
-            .env_clear()
-            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .await?;
+        let status = concord_platform::run_quiet(program, args).await?;
         status.success().then_some(()).ok_or_else(|| {
             io::Error::other(format!("{program} {} failed: {status}", args.join(" ")))
         })

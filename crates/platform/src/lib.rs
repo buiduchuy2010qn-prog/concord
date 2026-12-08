@@ -20,6 +20,8 @@ mod netinfo;
 mod nosplice;
 mod observer;
 pub mod owner;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod process;
 #[cfg(unix)]
 mod sigpipe;
 mod sockopt;
@@ -63,6 +65,8 @@ pub use netinfo::{interface_addrs, interface_by_name, parse_resolv_conf};
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub use nosplice::SplicePipe;
 pub use observer::SocketObserver;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use process::run_quiet;
 #[cfg(unix)]
 pub use sigpipe::ignore_sigpipe;
 pub use sockopt::{

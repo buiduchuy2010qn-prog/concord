@@ -11,10 +11,10 @@
   from `proxy`, `dns::UpstreamDialer` lets DNS dial through the tunnel, `group::Fetcher` lets providers download through
   it, and `common::intercept` connects MITM. Add a trait at the lower layer rather than an upward dependency.
 - Each concern has one owner, and a change lands there: socket creation and `protect` in `concord-net::Sockets` and
-  `concord-platform`; platform `cfg` in `concord-platform` and `concord-tun`; traffic metering in the tunnel's
-  connection table; config parsing in `concord-config`, which produces typed definitions and no runtime objects;
-  lifecycle and apply in `concord-engine`; wire types in `concord-proto`. Do not add a second source of truth
-  elsewhere.
+  `concord-platform`; starting a child process in `concord_platform::run_quiet`; platform `cfg` in `concord-platform`
+  and `concord-tun`; traffic metering in the tunnel's connection table; config parsing in `concord-config`, which
+  produces typed definitions and no runtime objects; lifecycle and apply in `concord-engine`; wire types in
+  `concord-proto`. Do not add a second source of truth elsewhere.
 - `clippy.toml` forbids `TcpStream::connect`, `UdpSocket::bind`, `lookup_host` and `to_socket_addrs`: every outbound
   socket goes through `Sockets`, or Android skips `protect` and `getaddrinfo` loops back into the VPN. It also
   forbids `Mutex::lock`, `RwLock::read` and `RwLock::write`: `concord_common::sync` takes the guard back from a lock
