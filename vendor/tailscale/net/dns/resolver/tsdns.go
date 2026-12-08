@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/tailscale/control/controlknobs"
@@ -248,7 +249,18 @@ type Resolver struct {
 	ipToHost       map[netip.Addr]dnsname.FQDN
 	subdomainHosts set.Set[dnsname.FQDN]
 	magicHosts     MagicDNSHosts // or nil if none installed
+
+	// Concord: peers' queries in flight; see HandlePeerDNSQuery.
+	activePeerQueries atomic.Int32
 }
+
+// Concord: maxActivePeerQueries is dns.maxActiveQueries, the bound on queries the
+// Manager answers at once, for the queries peers send to the PeerAPI, which
+// upstream does not bound: each holds carried connections and their buffers in
+// Concord until it ends.
+const maxActivePeerQueries = 256
+
+var errPeerQueriesFull = errors.New("too many peer DNS queries in flight")
 
 // MagicDNSHosts is a live source of MagicDNS host records, installed
 // via [Resolver.SetMagicDNSHosts].
@@ -501,6 +513,11 @@ func (r *Resolver) HandlePeerDNSQuery(ctx context.Context, q []byte, from netip.
 		return nil, feature.ErrUnavailable
 	}
 	metricDNSExitProxyQuery.Add(1)
+	if n := r.activePeerQueries.Add(1); n > maxActivePeerQueries {
+		r.activePeerQueries.Add(-1)
+		return nil, errPeerQueriesFull
+	}
+	defer r.activePeerQueries.Add(-1)
 	ch := make(chan packet, 1)
 
 	resp := parseExitNodeQuery(q)

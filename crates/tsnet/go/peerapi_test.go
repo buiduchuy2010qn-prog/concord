@@ -3,9 +3,7 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"net"
 	"net/netip"
 	"reflect"
 	"strings"
@@ -16,8 +14,6 @@ import (
 
 	"github.com/metacubex/tailscale/ipn/store/mem"
 	"github.com/metacubex/tailscale/tsnet"
-	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/hpack"
 )
 
 func TestAPeersPeerAPIRequestIsServedOnTheConnectionConcordHandsIn(t *testing.T) {
@@ -56,14 +52,29 @@ func TestAPeersPeerAPIRequestIsServedOnTheConnectionConcordHandsIn(t *testing.T)
 	}()
 
 	var mu sync.Mutex
-	var once sync.Once
+	var once, parkedOnce sync.Once
 	request := "GET / HTTP/1.1\r\nHost: peer\r\nConnection: close\r\n\r\n"
 	var response strings.Builder
-	closed := make(chan struct{})
+	closed, parked := make(chan struct{}), make(chan struct{})
+	arrived, registered := false, false
+	// The request arrives only after the node waits for it, and Concord's wake finds the end by
+	// its conn id.
+	go func() {
+		<-parked
+		_, found := ends.Load(int64(7))
+		mu.Lock()
+		arrived, registered = true, found
+		mu.Unlock()
+		testConnReady(7, true, false)
+	}()
 	setTestViaOps(&testViaOps{
 		read: func(_ int64, buf []byte) (int64, string) {
 			mu.Lock()
 			defer mu.Unlock()
+			if !arrived {
+				parkedOnce.Do(func() { close(parked) })
+				return testIoAgain, ""
+			}
 			sent := copy(buf, request)
 			request = request[sent:]
 			return int64(sent), ""
@@ -88,66 +99,10 @@ func TestAPeersPeerAPIRequestIsServedOnTheConnectionConcordHandsIn(t *testing.T)
 	}
 	mu.Lock()
 	defer mu.Unlock()
+	if !registered {
+		t.Fatal("the PeerAPI connection's end was not registered while it waited for Concord")
+	}
 	if got := response.String(); !strings.Contains(got, "200 OK") || !strings.Contains(got, "The Peer") {
 		t.Fatalf("PeerAPI did not answer the peer: %q", got)
-	}
-}
-
-// A request that waits on Concord holds OS threads, so the connections Concord bounds must not
-// each carry many.
-func TestAPeersPeerAPIConnectionServesOneRequestAtATime(t *testing.T) {
-	testReset()
-	harness, err := startExitFilterHarness("dropped.test", "kept.test", "100.64.0.2")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer harness.close()
-	self := netip.MustParseAddr("100.64.0.1")
-	var port uint16
-	for deadline := time.Now().Add(5 * time.Second); port == 0 && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
-		port, _ = harness.lb.GetPeerAPIPort(self)
-	}
-	peer, node := net.Pipe()
-	defer peer.Close()
-	peer.SetDeadline(time.Now().Add(10 * time.Second))
-	harness.lb.ServePeerAPIConn(netip.MustParseAddrPort("100.64.0.2:50000"), netip.AddrPortFrom(self, port), node)
-
-	var requests bytes.Buffer
-	requests.WriteString(http2.ClientPreface)
-	framer := http2.NewFramer(&requests, nil)
-	framer.WriteSettings()
-	var block bytes.Buffer
-	for _, stream := range []uint32{1, 3} {
-		block.Reset()
-		encoder := hpack.NewEncoder(&block)
-		for _, field := range [][2]string{{":method", "POST"}, {":scheme", "http"}, {":authority", "peer"}, {":path", "/dns-query"}, {"content-type", "application/dns-message"}} {
-			encoder.WriteField(hpack.HeaderField{Name: field[0], Value: field[1]})
-		}
-		// The body never ends, so the first request stays in flight.
-		framer.WriteHeaders(http2.HeadersFrameParam{StreamID: stream, BlockFragment: block.Bytes(), EndHeaders: true})
-	}
-	go peer.Write(requests.Bytes())
-
-	answers := http2.NewFramer(nil, peer)
-	var limit uint32
-	for {
-		frame, err := answers.ReadFrame()
-		if err != nil {
-			t.Fatalf("the second request was not refused (limit %d): %v", limit, err)
-		}
-		switch frame := frame.(type) {
-		case *http2.SettingsFrame:
-			if v, ok := frame.Value(http2.SettingMaxConcurrentStreams); ok {
-				limit = v
-				if limit != 1 {
-					t.Fatalf("the node takes %d requests at a time on one connection", limit)
-				}
-			}
-		case *http2.RSTStreamFrame:
-			if frame.StreamID != 3 || limit != 1 {
-				t.Fatalf("stream %d was reset, limit %d", frame.StreamID, limit)
-			}
-			return
-		}
 	}
 }

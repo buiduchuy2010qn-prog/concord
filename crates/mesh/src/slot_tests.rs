@@ -2397,7 +2397,9 @@ async fn stop_drained_and_next_admit_wait_for_via_pump_and_driver_after_go_stopp
     );
     let conns_open = attempt_a.conns.clone();
     let _conn_id = tokio::task::spawn_blocking(move || {
-        conns_open.open(Through::DialerProxy, false, "1.1.1.1:443", None)
+        let conn = conns_open.open(Through::DialerProxy, false, "1.1.1.1:443", None)?;
+        let opened = crate::via::settled::status(&*conns_open, conn);
+        matches!(opened, concord_tsnet::Io::Done(0)).then_some(conn)
     })
     .await
     .unwrap()

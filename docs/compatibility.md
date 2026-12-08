@@ -396,8 +396,8 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   Tailnet DNS queries are answered from the node's effective DNS snapshot
   without falling back to the tailnet's default resolvers. Tailscale's service addresses `100.100.100.100` and
   `fd7a:115c:a1e0::53` are not served: the `TAILSCALE` outbound refuses them, with or without an exit node, so a DNS
-  server written as `100.100.100.100#TAILSCALE` does not answer. A peer's PeerAPI connection is served one request at
-  a time, and its connections are dropped once the node holds 1024. A node without `hostname` uses the device's system
+  server written as `100.100.100.100#TAILSCALE` does not answer. A node answers at most 256 of its peers' DNS
+  queries (exit-node and PeerAPI `/dns-query`) at once, across all peers, and fails the rest at once. A node without `hostname` uses the device's system
   hostname (matching the official Tailscale client) rather than the executable name. A node with no `auth-key` and no saved
   login fails its dials at once with the login URL and logs it at warning level; hosts observe node state, login URLs,
   peers and traffic counters through `mesh.status` and `mesh.watch` (reporting `stopped` when disabled; this replaces

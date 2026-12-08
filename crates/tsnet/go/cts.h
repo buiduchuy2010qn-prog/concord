@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-#define CTS_ABI_VERSION 9
+#define CTS_ABI_VERSION 10
 
 #define CTS_CONTROL_OK 0
 #define CTS_CONTROL_FAILED 1
@@ -136,8 +136,8 @@ static inline void *cts_calloc(size_t count, size_t size) {
    again whenever it differs from the last one sent. */
 #define CTS_EVENT_NETMAP 8
 
-/* conn_read and conn_write results below zero. */
-#define CTS_IO_TIMEOUT -1
+/* conn_status, conn_read and conn_write results below zero. */
+#define CTS_IO_AGAIN -1
 #define CTS_IO_FAILED -2
 #define CTS_IO_CLOSED -3
 /* conn_open flags. */
@@ -146,10 +146,9 @@ static inline void *cts_calloc(size_t count, size_t size) {
 /* The port the node advertises for its PeerAPI (vendor/tailscale/ipn/ipnlocal/peerapi.go's fake
    listener). Concord's stack listens on it and hands what it accepts to cts_serve_peerapi. */
 #define CTS_PEERAPI_PORT 1
-/* conn_deadline directions. */
+/* cts_conn_ready directions. */
 #define CTS_IO_READ 1
 #define CTS_IO_WRITE 2
-#define CTS_IO_BOTH 3
 
 typedef struct cts_callbacks {
     void *user;
@@ -166,23 +165,28 @@ typedef struct cts_callbacks {
     int64_t (*lookup)(void *user, const char *host, size_t host_len, char *out, size_t out_cap);
     /* Whether Concord logs at debug now, which is when tsnet's own log is worth sending. */
     int32_t (*verbose)(void *user);
-    /* The node's own connections that Concord carries; see via.go. conn_open opens a stream to
-       addr, or a UDP session with CTS_CONN_DATAGRAM, and returns its id, or 0 when it failed or
-       timeout_ms (< 0 for none) passed. With CTS_CONN_TAILNET addr is in the tailnet and the
-       connection comes from the node's own addresses; without it the dialer-proxy carries it.
-       Blocks. */
+    /* The node's own connections that Concord carries; see via.go. None of these waits: where a
+       call cannot go on yet it returns CTS_IO_AGAIN, and Concord calls cts_conn_ready with the
+       conn and that direction once it can, which is about once a packet or read while the
+       reader keeps up. A conn has at most one caller waiting in each direction. Conn ids are
+       unique in the process. */
+    /* Starts opening a stream to addr, or a UDP session with CTS_CONN_DATAGRAM, and returns its
+       id at once, or 0 when it cannot be opened. With CTS_CONN_TAILNET addr is in the tailnet and
+       the connection comes from the node's own addresses; without it the dialer-proxy carries
+       it. Opening gives up after timeout_ms (< 0 for Concord's own limit). */
     int64_t (*conn_open)(void *user, int32_t flags, const char *addr, size_t addr_len,
                          int64_t timeout_ms);
-    /* Waits for data and returns how much it copied; 0 is the end of a stream. A session also
-       writes the sender as "ip:port" to from, whose capacity *from_len gives, and sets *from_len. */
+    /* 0 once the conn opened, CTS_IO_AGAIN while it is opening (ready as CTS_IO_WRITE), or why
+       it will not. */
+    int64_t (*conn_status)(void *user, int64_t conn);
+    /* Returns how much it copied; 0 is the end of a stream. A session also writes the sender as
+       "ip:port" to from, whose capacity *from_len gives, and sets *from_len. */
     int64_t (*conn_read)(void *user, int64_t conn, uint8_t *buf, size_t cap, char *from,
                          size_t *from_len);
-    /* Waits for room and returns how much it took: part of a stream's bytes, or a whole packet
-       for a session, sent to "ip:port" to. */
+    /* Returns how much it took: part of a stream's bytes, or a whole packet for a session, sent
+       to "ip:port" to. */
     int64_t (*conn_write)(void *user, int64_t conn, const uint8_t *buf, size_t len, const char *to,
                           size_t to_len);
-    /* Waiting reads, writes or both give up timeout_ns from now; < 0 means never. */
-    void (*conn_deadline)(void *user, int64_t conn, int32_t dir, int64_t timeout_ns);
     void (*conn_close)(void *user, int64_t conn);
     /* What a cts_control request came to: result is a CTS_CONTROL_*; text is the JSON of an OK
        and the error otherwise, possibly empty. */
@@ -199,7 +203,8 @@ typedef struct cts_callbacks {
    cts_control (a JSON request of control.go, answered through control_reply; -1 when the node is
    gone), cts_serve_peerapi (a stream a peer opened to the PeerAPI, as a conn id and the two
    "ip:port" ends; the node owns the conn from a 0, and -1 leaves it with the caller),
-   cts_link_changed and cts_stop. */
+   cts_conn_ready (a conn of conn_open's or cts_serve_peerapi's can go on in the CTS_IO_*
+   directions given; any thread may call it, at any time), cts_link_changed and cts_stop. */
 
 static inline void cts_call_readable(const cts_callbacks *cb) { cb->readable(cb->user); }
 
@@ -244,9 +249,8 @@ static inline int64_t cts_call_conn_write(const cts_callbacks *cb, int64_t conn,
     return cb->conn_write(cb->user, conn, buf, len, to, to_len);
 }
 
-static inline void cts_call_conn_deadline(const cts_callbacks *cb, int64_t conn, int32_t dir,
-                                          int64_t timeout_ns) {
-    cb->conn_deadline(cb->user, conn, dir, timeout_ns);
+static inline int64_t cts_call_conn_status(const cts_callbacks *cb, int64_t conn) {
+    return cb->conn_status(cb->user, conn);
 }
 
 static inline void cts_call_conn_close(const cts_callbacks *cb, int64_t conn) {

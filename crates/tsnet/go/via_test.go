@@ -181,44 +181,6 @@ func TestWireGuardReceiveExitsAfterRepeatedViaFailures(t *testing.T) {
 	}
 }
 
-func TestViaPacketConnCloseEndsBlockedReadWithNetErrClosed(t *testing.T) {
-	reading := make(chan struct{})
-	closed := make(chan struct{})
-	var closeOnce sync.Once
-
-	setTestViaOps(&testViaOps{
-		open: func(flags int32, addr string, timeout int64) int64 { return 1 },
-		read: func(conn int64, buf []byte) (int64, string) {
-			close(reading)
-			<-closed
-			return testIoFailed, ""
-		},
-		close: func(conn int64) {
-			closeOnce.Do(func() { close(closed) })
-		},
-	})
-	defer setTestViaOps(nil)
-
-	raw, err := testVia().listenPacket(context.Background(), "udp4", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	pc := raw.(*viaPacketConn)
-	errCh := make(chan error, 1)
-	go func() {
-		var buf [64]byte
-		_, _, err := pc.ReadFromUDPAddrPort(buf[:])
-		errCh <- err
-	}()
-	<-reading
-	if err := pc.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-errCh; !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("ReadFromUDPAddrPort after Close = %v, want net.ErrClosed", err)
-	}
-}
-
 func TestViaPacketConnHostClosedReturnsNetErrClosed(t *testing.T) {
 	setTestViaOps(&testViaOps{
 		open:  func(flags int32, addr string, timeout int64) int64 { return 1 },
@@ -299,5 +261,127 @@ func TestWireGuardReceiveSurvivesReconnectWaitAndStopsOnClose(t *testing.T) {
 	dev.Close()
 	if failedLogs.Load() != 0 {
 		t.Fatalf("expected 0 receive errors across reconnect wait and Close, got %d", failedLogs.Load())
+	}
+}
+
+func waitFor(t *testing.T, what string, done <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(2 * time.Second):
+		t.Fatalf("%s still waits", what)
+		return nil
+	}
+}
+
+func TestADialEndsWithItsContextAndDropsTheConn(t *testing.T) {
+	var closed atomic.Int64
+	setTestViaOps(&testViaOps{
+		open:   func(flags int32, addr string, timeout int64) int64 { return 41 },
+		status: func(conn int64) int64 { return testIoAgain },
+		close:  func(conn int64) { closed.Store(conn) },
+	})
+	defer setTestViaOps(nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := testVia().dial(ctx, "tcp", "192.0.2.1:443")
+		done <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	if err := waitFor(t, "a cancelled dial", done); !errors.Is(err, context.Canceled) {
+		t.Fatalf("dial after cancel = %v, want context.Canceled", err)
+	}
+	if closed.Load() != 41 {
+		t.Fatalf("closed conn %d, want 41", closed.Load())
+	}
+	if _, found := ends.Load(int64(41)); found {
+		t.Fatal("a cancelled dial stays registered")
+	}
+}
+
+func TestAFailedDialLeavesNothingBehind(t *testing.T) {
+	var closed atomic.Int64
+	setTestViaOps(&testViaOps{
+		open:   func(flags int32, addr string, timeout int64) int64 { return 42 },
+		status: func(conn int64) int64 { return testIoFailed },
+		close:  func(conn int64) { closed.Store(conn) },
+	})
+	defer setTestViaOps(nil)
+
+	if _, err := testVia().dial(context.Background(), "tcp", "192.0.2.1:443"); !errors.Is(err, errViaFailed) {
+		t.Fatalf("dial = %v, want errViaFailed", err)
+	}
+	if closed.Load() != 42 {
+		t.Fatalf("closed conn %d, want 42", closed.Load())
+	}
+	if _, found := ends.Load(int64(42)); found {
+		t.Fatal("a failed dial stays registered")
+	}
+}
+
+func TestADialGoesOnWhenConcordSaysItOpened(t *testing.T) {
+	var opened atomic.Bool
+	setTestViaOps(&testViaOps{
+		open: func(flags int32, addr string, timeout int64) int64 { return 43 },
+		status: func(conn int64) int64 {
+			if opened.Load() {
+				return 0
+			}
+			return testIoAgain
+		},
+		close: func(conn int64) {},
+	})
+	defer setTestViaOps(nil)
+
+	done := make(chan error, 1)
+	go func() {
+		c, err := testVia().dial(context.Background(), "tcp", "192.0.2.1:443")
+		if c != nil {
+			c.Close()
+		}
+		done <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	opened.Store(true)
+	testConnReady(43, false, true)
+	if err := waitFor(t, "an opened dial", done); err != nil {
+		t.Fatalf("dial = %v", err)
+	}
+}
+
+func TestADeadlineAndCloseEndAReadConcordCannotServe(t *testing.T) {
+	setTestViaOps(&testViaOps{
+		open:  func(flags int32, addr string, timeout int64) int64 { return 44 },
+		read:  func(conn int64, buf []byte) (int64, string) { return testIoAgain, "" },
+		close: func(conn int64) {},
+	})
+	defer setTestViaOps(nil)
+
+	c, err := testVia().dial(context.Background(), "tcp", "192.0.2.1:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.SetReadDeadline(time.Now().Add(30 * time.Millisecond))
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.Read(make([]byte, 8))
+		done <- err
+	}()
+	if err := waitFor(t, "a read past its deadline", done); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("read past its deadline = %v, want os.ErrDeadlineExceeded", err)
+	}
+	c.SetReadDeadline(time.Time{})
+	go func() {
+		_, err := c.Read(make([]byte, 8))
+		done <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	c.Close()
+	if err := waitFor(t, "a read on a closed conn", done); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("read after Close = %v, want net.ErrClosed", err)
 	}
 }

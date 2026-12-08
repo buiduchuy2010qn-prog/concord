@@ -6,7 +6,7 @@ use concord_common::sync::lock;
 use concord_proxy::stack::NetStream;
 use concord_tsnet::{Conns, PEERAPI_PORT};
 
-use super::{PEERAPI_PIPE_LIMIT, Pipe, STREAM_SLOTS, Via, pump_stream};
+use super::{Pipe, STREAM_SLOTS, Via, pump_stream};
 use crate::attempt::NodeSlot;
 use crate::launch::NodeOps;
 use crate::tunnel::Tunnel;
@@ -27,15 +27,10 @@ impl Via {
     }
 
     fn serve(&self, node: &NodeSlot, peer: NetStream) {
-        if lock(&self.pipes).map.len() >= PEERAPI_PIPE_LIMIT {
-            return;
-        }
         let (remote, local) = (peer.peer_addr(), peer.local_addr());
         let pipe = Arc::new(Pipe::new(false, STREAM_SLOTS, self.stop.child_token()));
-        let pumping = |pipe: Arc<Pipe>| async move {
-            pump_stream(&pipe, Box::new(peer)).await;
-            pipe.finish();
-        };
+        pipe.opened();
+        let pumping = |pipe: Arc<Pipe>| async move { pump_stream(&pipe, Box::new(peer)).await };
         if let Some(conn) = self.register(pipe, pumping)
             && !matches!(
                 node.with(|node| node.serve_peerapi(conn, remote, local)),

@@ -699,6 +699,8 @@ pub(crate) mod tests {
     use crate::testing::test_env;
     use concord_tsnet::{Io, Through};
 
+    use crate::via::settled;
+
     #[tokio::test]
     async fn a_login_url_is_published_and_held_for_the_next_dial() {
         let env = test_env();
@@ -1274,13 +1276,13 @@ pub(crate) mod tests {
             let udp = conns
                 .open(Through::Tailnet, true, RESOLVER, limit)
                 .expect("a UDP session in the tailnet");
+            assert!(matches!(settled::status(conns, udp), Io::Done(0)));
             assert!(matches!(
-                conns.write(udp, b"question", RESOLVER),
+                settled::write(conns, udp, b"question", RESOLVER),
                 Io::Done(8)
             ));
-            conns.deadline(udp, true, true, limit);
             let (mut buf, mut from) = ([0; 64], [0; 64]);
-            let (io, from_len) = conns.read(udp, &mut buf, &mut from);
+            let (io, from_len) = settled::read(conns, udp, &mut buf, &mut from);
             assert!(matches!(io, Io::Done(6)));
             assert_eq!(&buf[..6], b"answer");
             assert_eq!(&from[..from_len], RESOLVER.as_bytes());
@@ -1289,7 +1291,11 @@ pub(crate) mod tests {
             let tcp = conns
                 .open(Through::Tailnet, false, RESOLVER, limit)
                 .expect("a TCP stream in the tailnet");
-            assert!(matches!(conns.write(tcp, b"query", ""), Io::Done(5)));
+            assert!(matches!(settled::status(conns, tcp), Io::Done(0)));
+            assert!(matches!(
+                settled::write(conns, tcp, b"query", ""),
+                Io::Done(5)
+            ));
         })
         .await
         .unwrap();
@@ -1340,9 +1346,8 @@ pub(crate) mod tests {
         let node_side = bridge.clone();
         tokio::task::spawn_blocking(move || {
             let conns = node_side.conns();
-            conns.deadline(session, true, true, Some(wait));
             let (mut buf, mut from) = ([0; 64], [0; 64]);
-            let (io, _) = conns.read(session, &mut buf, &mut from);
+            let (io, _) = settled::read(conns, session, &mut buf, &mut from);
             assert!(matches!(io, Io::Failed), "the session must not wait on");
             conns.close(session);
         })
@@ -1459,11 +1464,16 @@ pub(crate) mod tests {
         let node_side = peer.bridge.clone();
         tokio::task::spawn_blocking(move || {
             let conns = node_side.conns();
-            conns.deadline(conn, true, true, Some(wait));
             let mut buf = [0; 64];
-            assert!(matches!(conns.read(conn, &mut buf, &mut []).0, Io::Done(7)));
+            assert!(matches!(
+                settled::read(conns, conn, &mut buf, &mut []).0,
+                Io::Done(7)
+            ));
             assert_eq!(&buf[..7], b"request");
-            assert!(matches!(conns.write(conn, b"response", ""), Io::Done(8)));
+            assert!(matches!(
+                settled::write(conns, conn, b"response", ""),
+                Io::Done(8)
+            ));
         })
         .await
         .unwrap();
@@ -1476,44 +1486,49 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_peer_is_turned_away_once_the_node_holds_its_limit_of_connections() {
-        let wait = Duration::from_secs(5);
-        let mut peer = PeerSide::new("ts-peerapi-limit");
-        let own_dial = move |bridge: Arc<Bridge>| {
-            bridge
-                .conns()
-                .open(Through::Tailnet, true, "100.64.0.9:53", Some(wait))
-        };
+    async fn opening_returns_before_the_dial_and_closing_ends_it() {
+        let mut peer = PeerSide::new("ts-dial-close");
         let node_side = peer.bridge.clone();
-        tokio::task::spawn_blocking(move || {
-            for _ in 0..crate::via::PEERAPI_PIPE_LIMIT {
-                own_dial(node_side.clone()).expect("a connection of the node's own");
-            }
+        let (conn, took) = tokio::task::spawn_blocking(move || {
+            let started = std::time::Instant::now();
+            let conn = node_side
+                .conns()
+                .open(Through::Tailnet, false, "100.64.0.9:80", None);
+            (conn, started.elapsed())
         })
         .await
         .unwrap();
+        let conn = conn.expect("a dial the node may make");
+        assert!(took < Duration::from_millis(200), "open waited {took:?}");
+        let syn = tokio::time::timeout(Duration::from_secs(5), peer.sent.recv())
+            .await
+            .expect("the dial sends its SYN")
+            .unwrap();
+        assert_eq!(
+            syn[33] & 0x12,
+            0x02,
+            "a SYN, which the peer leaves unanswered"
+        );
+        let waker = concord_tsnet::test_waker(conn);
+        assert!(matches!(
+            peer.bridge.conns().status(conn, waker),
+            Io::Pending
+        ));
 
-        peer.connect(b"request").await;
-        tokio::time::timeout(wait, async {
-            loop {
-                tokio::select! {
-                    _ = peer.served.recv() => panic!("handed to the node past the limit"),
-                    packet = peer.sent.recv() => {
-                        if packet.unwrap()[33] & 0x05 != 0 {
-                            break;
-                        }
-                    }
-                }
+        let dialing = peer._tracked.tracker.len();
+        peer.bridge.conns().close(conn);
+        assert!(concord_tsnet::wait_wake(conn, Duration::from_secs(1)));
+        assert!(matches!(
+            peer.bridge.conns().status(conn, waker),
+            Io::Closed
+        ));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while peer._tracked.tracker.len() >= dialing {
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .expect("the peer's connection is closed");
-
-        let node_side = peer.bridge.clone();
-        tokio::task::spawn_blocking(move || own_dial(node_side))
-            .await
-            .unwrap()
-            .expect("the node's own dials are not limited");
+        .expect("closing the conn ends its dial");
         peer.bridge.conns().close_all();
     }
 

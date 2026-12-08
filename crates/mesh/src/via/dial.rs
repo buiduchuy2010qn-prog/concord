@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::tunnel::Tunnel;
 
-use super::{Carrier, PACKET_SLOTS, Pipe, STREAM_SLOTS, TAILNET_PACKET_SLOTS};
+use super::{Carrier, PACKET_SLOTS, STREAM_SLOTS, TAILNET_PACKET_SLOTS};
 
 /// A connection the node asked for, opened on the runtime.
 #[derive(Clone)]
@@ -40,12 +40,32 @@ impl Dial {
     }
 
     pub(super) async fn open(
-        self,
-        stop: CancellationToken,
+        &self,
+        gone: &CancellationToken,
         timeout: Duration,
-    ) -> io::Result<(Arc<Pipe>, Carrier)> {
-        let gone = stop.child_token();
-        Self::run_bounded(stop, timeout, self.connect(gone)).await
+    ) -> io::Result<Carrier> {
+        Self::run_bounded(gone.clone(), timeout, self.connect()).await
+    }
+
+    pub(super) fn slots(&self) -> usize {
+        match (&self.carry, self.datagram) {
+            (_, false) => STREAM_SLOTS,
+            (Carry::Proxy { .. }, true) => PACKET_SLOTS,
+            (Carry::Tailnet(_), true) => TAILNET_PACKET_SLOTS,
+        }
+    }
+
+    pub(super) fn failed(&self, err: &io::Error) {
+        let (node, dst) = (&self.node, &self.dst);
+        match self.carry {
+            Carry::Proxy { .. } => tracing::warn!(
+                "[Tailscale]({node}) dialing {dst} through a dialer-proxy failed: {err}"
+            ),
+            // The node asks a resolver over UDP and TCP at once: one failing is usual.
+            Carry::Tailnet(_) => {
+                tracing::debug!("[Tailscale]({node}) dialing {dst} in the tailnet failed: {err}");
+            }
+        }
     }
 
     pub(super) async fn open_packets(
@@ -88,18 +108,12 @@ impl Dial {
         }
     }
 
-    async fn connect(&self, gone: CancellationToken) -> io::Result<(Arc<Pipe>, Carrier)> {
-        let carrier = if self.datagram {
+    async fn connect(&self) -> io::Result<Carrier> {
+        Ok(if self.datagram {
             Carrier::Packets(self.connect_packets().await?)
         } else {
             Carrier::Stream(self.connect_stream().await?)
-        };
-        let slots = match (&self.carry, self.datagram) {
-            (_, false) => STREAM_SLOTS,
-            (Carry::Proxy { .. }, true) => PACKET_SLOTS,
-            (Carry::Tailnet(_), true) => TAILNET_PACKET_SLOTS,
-        };
-        Ok((Arc::new(Pipe::new(self.datagram, slots, gone)), carrier))
+        })
     }
 }
 

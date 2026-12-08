@@ -1,12 +1,16 @@
 use std::ffi::{c_char, c_void};
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use concord_common::sync::lock;
 
 use crate::rx_ring::{RawRxLayout, RawRxRing};
-use crate::{ABI_VERSION, Callbacks, LIBRARY_NAME, Library, LoadError, kept_on_error};
+use crate::{
+    ABI_VERSION, Callbacks, IO_READ, IO_WRITE, LIBRARY_NAME, Library, LoadError, Waker,
+    kept_on_error,
+};
 
 /// Callbacks for an in-process stub `Library` that exercises real `Node::start` / `Node::drop`
 /// (`cts_start`, `cts_rx_ring_acquire`, `cts_rx_ring_release`, `cts_stop`) without loading Go.
@@ -96,6 +100,53 @@ unsafe extern "C" fn stub_peerapi(
 
 unsafe extern "C" fn stub_link(_: i64) {}
 
+/// What `test_waker`'s conns were woken for, as `IO_READ`/`IO_WRITE` bits not yet taken.
+static WOKEN: Mutex<Vec<(i64, i32)>> = Mutex::new(Vec::new());
+static WOKEN_CHANGED: Condvar = Condvar::new();
+
+unsafe extern "C" fn record_ready(conn: i64, dir: i32) {
+    lock(&WOKEN).push((conn, dir));
+    WOKEN_CHANGED.notify_all();
+}
+
+/// A `Waker` for `conn` as the library's would be, whose wakes `take_wakes` and `wait_wake`
+/// report. Conn ids are unique in the process, so tests running at once do not see each other's.
+pub fn test_waker(conn: i64) -> Waker {
+    Waker::new(record_ready, conn)
+}
+
+/// The directions `conn` was woken for since last asked, as (read, write).
+pub fn take_wakes(conn: i64) -> (bool, bool) {
+    let mut woken = lock(&WOKEN);
+    let mut dir = 0;
+    woken.retain(|&(c, d)| {
+        if c == conn {
+            dir |= d;
+        }
+        c != conn
+    });
+    (dir & IO_READ != 0, dir & IO_WRITE != 0)
+}
+
+/// Waits up to `limit` for `conn` to be woken, as the library's caller would, and takes it.
+pub fn wait_wake(conn: i64, limit: Duration) -> bool {
+    let until = Instant::now() + limit;
+    let mut woken = lock(&WOKEN);
+    loop {
+        if woken.iter().any(|&(c, _)| c == conn) {
+            woken.retain(|&(c, _)| c != conn);
+            return true;
+        }
+        let Some(left) = until.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        woken = WOKEN_CHANGED
+            .wait_timeout(woken, left)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+    }
+}
+
 unsafe extern "C" fn stub_stop(handle: i64) {
     let cb = lock(hooks_slot()).as_ref().map(|h| h.on_stop.clone());
     if let Some(cb) = cb {
@@ -124,6 +175,7 @@ pub fn install_stub_library(hooks: StubFfiHooks) -> Result<&'static Library, Loa
         "cts_serve_peerapi" => Ok(stub_peerapi as *const c_void),
         "cts_link_changed" => Ok(stub_link as *const c_void),
         "cts_stop" => Ok(stub_stop as *const c_void),
+        "cts_conn_ready" => Ok(record_ready as *const c_void),
         other => Err(LoadError::Symbol {
             name: LIBRARY_NAME.to_string(),
             symbol: other,

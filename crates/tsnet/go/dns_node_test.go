@@ -802,3 +802,42 @@ func TestSetConfigHookPublishesOnlyInstalledConfigs(t *testing.T) {
 		t.Fatalf("a revoked hook still fired: %d", len(afterFail))
 	}
 }
+
+func TestAPeerGetsAtMost256QueriesInFlightAndTheRestAreRefusedAtOnce(t *testing.T) {
+	const inFlight = 256
+	_, _, manager := startDNSNode(t)
+	r := manager.Resolver()
+	q := question(t, "example.com.", dnsmessage.TypeA)
+	from := netip.MustParseAddrPort("100.64.0.2:5353")
+	release := make(chan struct{})
+	var parked, ended sync.WaitGroup
+	parked.Add(inFlight)
+	for range inFlight {
+		ended.Add(1)
+		go func() {
+			defer ended.Done()
+			r.HandlePeerDNSQuery(context.Background(), q, from, func(string) bool {
+				parked.Done()
+				<-release
+				return false
+			})
+		}()
+	}
+	parked.Wait()
+	reached := false
+	_, err := r.HandlePeerDNSQuery(context.Background(), q, from, func(string) bool {
+		reached = true
+		return false
+	})
+	close(release)
+	ended.Wait()
+	if err == nil || reached {
+		t.Fatalf("query %d was taken (reached=%v, err=%v)", inFlight+1, reached, err)
+	}
+	if _, err := r.HandlePeerDNSQuery(context.Background(), q, from, func(string) bool {
+		reached = true
+		return false
+	}); err != nil || !reached {
+		t.Fatalf("a query after the others ended was refused: %v", err)
+	}
+}

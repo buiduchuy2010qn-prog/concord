@@ -1,34 +1,34 @@
 //! The node's own connections that Concord carries: those through its `dialer-proxy`, and
 //! those to tailnet addresses, made on the node's stack. Bytes and packets wait in fixed
-//! buffers made on the runtime, so the Go threads that read and write them only copy and wait,
-//! as `Inbox` does for the tailnet's packets: glibc gives each thread that allocates an arena of
-//! its own.
+//! buffers made on the runtime once a connection opened, so the Go threads that read and write
+//! them only copy, as `Inbox` does for the tailnet's packets: glibc gives each thread that
+//! allocates an arena of its own. No call from Go waits: one that cannot go on returns
+//! `Io::Pending`, and the conn's `Waker` tells Go once it can.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use concord_common::sync::lock;
 use concord_common::{
     Address, BoxStream, DialEnv, PacketBuf, PacketSession, Tasks, recv_packet, send_packet,
 };
-use concord_tsnet::{Conns, Io, Through};
+use concord_tsnet::{Conns, Io, Through, Waker};
 
-use crate::service::wait_on;
 use crate::tunnel::Tunnel;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 mod dial;
 mod peerapi;
+mod pipe;
 
 use dial::{Carry, Dial};
+use pipe::{Pipe, copy};
 
 /// One buffer: a WireGuard packet, a DNS answer within EDNS's usual 4096 bytes, or a read
 /// from a stream. A larger packet is dropped, as a smaller socket buffer would.
@@ -40,15 +40,15 @@ const TAILNET_PACKET_SLOTS: usize = 4;
 /// Buffers each way for a stream (control, DERP), which waits on its reader: Go reads a stream
 /// one call at a time, so a second buffer would only queue ahead of it.
 const STREAM_SLOTS: usize = 1;
-/// Connections in the table past which a peer's is turned away: each one the library reads holds
-/// an OS thread, and Go ends the process at its 10000th.
-pub(crate) const PEERAPI_PIPE_LIMIT: usize = 1024;
 /// mihomo's TCP dial timeout, for a dial whose context sets none.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Base unit of tailscale's `util/backoff` (`min(n² * 10 ms, max)` with 0.5–1.5x jitter).
 const RECONNECT_UNIT: Duration = Duration::from_millis(10);
 /// Upper bound of tailscale's DERP reconnect backoff (`magicsock/derp.go`).
 const RECONNECT_MAX: Duration = Duration::from_secs(5);
+
+/// Conn ids, unique in the process: Go finds a conn's end by its id alone.
+static NEXT_CONN: AtomicI64 = AtomicI64::new(1);
 
 struct ViaPipes {
     sealed: bool,
@@ -64,13 +64,21 @@ pub(crate) struct Via {
     tunnel: Mutex<Weak<Tunnel>>,
     tasks: Tasks,
     pipes: Mutex<ViaPipes>,
-    next: AtomicI64,
     stop: CancellationToken,
 }
 
 enum Carrier {
     Stream(BoxStream),
     Packets(Arc<dyn PacketSession>),
+}
+
+/// Ends its pipe however the task holding it ends, a panic included.
+struct Finished(Arc<Pipe>);
+
+impl Drop for Finished {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
 }
 
 impl Via {
@@ -91,12 +99,11 @@ impl Via {
                 sealed: false,
                 map: HashMap::new(),
             }),
-            next: AtomicI64::new(1),
         }
     }
 
-    /// Gives `pipe` an id and pumps it until it closes; `None` once the table is sealed.
-    fn register<F>(&self, pipe: Arc<Pipe>, pumping: impl FnOnce(Arc<Pipe>) -> F) -> Option<i64>
+    /// Gives `pipe` an id and runs `work` on it until it ends; `None` once the table is sealed.
+    fn register<F>(&self, pipe: Arc<Pipe>, work: impl FnOnce(Arc<Pipe>) -> F) -> Option<i64>
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -106,14 +113,16 @@ impl Via {
             pipe.close();
             return None;
         }
-        let conn = self.next.fetch_add(1, Ordering::Relaxed);
+        let conn = NEXT_CONN.fetch_add(1, Ordering::Relaxed);
         pipes.map.insert(conn, pipe.clone());
+        drop(pipes);
         let stop = self.stop.clone();
-        let pumped = pumping(pipe.clone());
+        let worked = work(pipe.clone());
         self.tasks.spawn(async move {
+            let _finished = Finished(pipe.clone());
             tokio::select! {
                 () = stop.cancelled() => pipe.close(),
-                () = pumped => {}
+                () = worked => {}
             }
         });
         Some(conn)
@@ -154,55 +163,44 @@ impl Conns for Via {
             dst: Address::parse(addr)?,
             datagram,
         };
-        let opened = dial
-            .clone()
-            .open(self.stop.clone(), timeout.unwrap_or(OPEN_TIMEOUT));
-        let (pipe, carrier) = match wait_on(&self.tasks, opened) {
-            Some(Ok(opened)) => opened,
-            Some(Err(err)) => {
-                match through {
-                    Through::DialerProxy => tracing::warn!(
-                        "[Tailscale]({}) dialing {addr} through a dialer-proxy failed: {err}",
-                        self.node
-                    ),
-                    // The node asks a resolver over UDP and TCP at once: one failing is usual.
-                    Through::Tailnet => tracing::debug!(
-                        "[Tailscale]({}) dialing {addr} in the tailnet failed: {err}",
-                        self.node
-                    ),
+        let pipe = Arc::new(Pipe::new(datagram, dial.slots(), self.stop.child_token()));
+        let timeout = timeout.unwrap_or(OPEN_TIMEOUT);
+        self.register(pipe, |pipe| async move {
+            match dial.open(&pipe.gone, timeout).await {
+                Ok(carrier) => {
+                    pipe.opened();
+                    pump(&pipe, carrier, &dial).await;
                 }
-                return None;
+                Err(_) if pipe.gone.is_cancelled() => {}
+                Err(err) => dial.failed(&err),
             }
-            _ => return None,
-        };
-        self.register(
-            pipe,
-            |pipe| async move { pump(&pipe, carrier, &dial).await },
-        )
+        })
     }
 
-    fn read(&self, conn: i64, buf: &mut [u8], from: &mut [u8]) -> (Io, usize) {
+    fn status(&self, conn: i64, waker: Waker) -> Io {
         match self.pipe(conn) {
-            Some(pipe) => pipe.read(buf, from),
-            None => (Io::Closed, 0),
-        }
-    }
-
-    fn write(&self, conn: i64, data: &[u8], to: &str) -> Io {
-        match self.pipe(conn) {
-            Some(pipe) => pipe.write(data, to),
+            Some(pipe) => pipe.status(waker),
             None => Io::Closed,
         }
     }
 
-    fn deadline(&self, conn: i64, read: bool, write: bool, after: Option<Duration>) {
-        if let Some(pipe) = self.pipe(conn) {
-            pipe.deadline(read, write, after.map(|after| Instant::now() + after));
+    fn read(&self, conn: i64, buf: &mut [u8], from: &mut [u8], waker: Waker) -> (Io, usize) {
+        match self.pipe(conn) {
+            Some(pipe) => pipe.read(buf, from, waker),
+            None => (Io::Closed, 0),
+        }
+    }
+
+    fn write(&self, conn: i64, data: &[u8], to: &str, waker: Waker) -> Io {
+        match self.pipe(conn) {
+            Some(pipe) => pipe.write(data, to, waker),
+            None => Io::Closed,
         }
     }
 
     fn close(&self, conn: i64) {
-        if let Some(pipe) = lock(&self.pipes).map.remove(&conn) {
+        let pipe = lock(&self.pipes).map.remove(&conn);
+        if let Some(pipe) = pipe {
             pipe.close();
         }
     }
@@ -217,345 +215,6 @@ impl Conns for Via {
         for (_, pipe) in drained {
             pipe.close();
         }
-    }
-}
-
-struct Slot {
-    bytes: Box<[u8]>,
-    start: usize,
-    end: usize,
-    peer: Option<SocketAddr>,
-}
-
-/// One direction: filled buffers in order and the empty ones, never more than were made.
-struct Lane {
-    filled: VecDeque<Slot>,
-    empty: Vec<Box<[u8]>>,
-    deadline: Option<Instant>,
-}
-
-impl Lane {
-    fn new(slots: usize) -> Lane {
-        Lane {
-            filled: VecDeque::with_capacity(slots),
-            empty: (0..slots)
-                .map(|_| vec![0; SLOT].into_boxed_slice())
-                .collect(),
-            deadline: None,
-        }
-    }
-
-    fn fill(&mut self, bytes: Box<[u8]>, len: usize, peer: Option<SocketAddr>) {
-        self.filled.push_back(Slot {
-            bytes,
-            start: 0,
-            end: len,
-            peer,
-        });
-    }
-
-    fn put_bytes(&mut self, data: &[u8]) -> usize {
-        let mut taken = 0;
-        while taken < data.len() {
-            let Some(mut bytes) = self.empty.pop() else {
-                break;
-            };
-            let n = copy(&mut bytes, data.get(taken..).unwrap_or_default());
-            self.fill(bytes, n, None);
-            taken += n;
-        }
-        taken
-    }
-
-    /// A packet larger than a buffer is dropped.
-    fn put_packet(&mut self, data: &[u8], peer: SocketAddr) {
-        if data.len() > SLOT {
-            return;
-        }
-        if let Some(mut bytes) = self.empty.pop() {
-            let n = copy(&mut bytes, data);
-            self.fill(bytes, n, Some(peer));
-        }
-    }
-
-    fn take_bytes(&mut self, buf: &mut [u8]) -> usize {
-        let mut copied = 0;
-        while let Some(slot) = self.filled.front_mut() {
-            let n = copy(
-                buf.get_mut(copied..).unwrap_or_default(),
-                slot.bytes.get(slot.start..slot.end).unwrap_or_default(),
-            );
-            copied += n;
-            slot.start += n;
-            if slot.start < slot.end {
-                break;
-            }
-            self.recycle_front();
-        }
-        copied
-    }
-
-    /// The front packet, cut to `buf`, and the length of its sender written to `from`.
-    fn take_packet(&mut self, buf: &mut [u8], from: &mut [u8]) -> (usize, usize) {
-        let Some(slot) = self.filled.front() else {
-            return (0, 0);
-        };
-        let n = copy(buf, slot.bytes.get(..slot.end).unwrap_or_default());
-        let from_len = write_peer(from, slot.peer);
-        self.recycle_front();
-        (n, from_len)
-    }
-
-    fn recycle_front(&mut self) {
-        if let Some(slot) = self.filled.pop_front() {
-            self.empty.push(slot.bytes);
-        }
-    }
-}
-
-fn copy(into: &mut [u8], from: &[u8]) -> usize {
-    let n = into.len().min(from.len());
-    if let (Some(into), Some(from)) = (into.get_mut(..n), from.get(..n)) {
-        into.copy_from_slice(from);
-    }
-    n
-}
-
-struct State {
-    datagram: bool,
-    inbound: Lane,
-    outbound: Lane,
-    /// The stream ended after what `inbound` holds.
-    eof: bool,
-    /// Datagram carrier is rebuilding its underlying association; reads block and writes drop.
-    reconnecting: bool,
-    /// Closed explicitly by the node or host (`Via::close` / `Via::close_all`).
-    closed: bool,
-    /// Closed by the node, or failed on the network side.
-    done: bool,
-}
-
-enum Wait {
-    Ready,
-    TimedOut,
-    Done,
-}
-
-struct Pipe {
-    state: Mutex<State>,
-    /// Go threads waiting to read or to write.
-    readable: Condvar,
-    writable: Condvar,
-    /// The pump waiting for packets to send or for an empty buffer to receive into.
-    to_send: Notify,
-    to_receive: Notify,
-    gone: CancellationToken,
-}
-
-impl Pipe {
-    fn new(datagram: bool, slots: usize, gone: CancellationToken) -> Pipe {
-        Pipe {
-            state: Mutex::new(State {
-                datagram,
-                inbound: Lane::new(slots),
-                outbound: Lane::new(slots),
-                eof: false,
-                reconnecting: false,
-                closed: false,
-                done: false,
-            }),
-            readable: Condvar::new(),
-            writable: Condvar::new(),
-            to_send: Notify::new(),
-            to_receive: Notify::new(),
-            gone,
-        }
-    }
-
-    /// Waits on `cond` until `ready` or the lane's deadline, on a Go thread.
-    fn wait<'a>(
-        &self,
-        cond: &Condvar,
-        mut state: MutexGuard<'a, State>,
-        lane: fn(&State) -> &Lane,
-        ready: fn(&State) -> bool,
-    ) -> (MutexGuard<'a, State>, Wait) {
-        loop {
-            if ready(&state) {
-                return (state, Wait::Ready);
-            }
-            if state.done {
-                return (state, Wait::Done);
-            }
-            state = match lane(&state).deadline {
-                None => cond.wait(state).unwrap_or_else(PoisonError::into_inner),
-                Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
-                    Some(left) if !left.is_zero() => {
-                        cond.wait_timeout(state, left)
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .0
-                    }
-                    _ => return (state, Wait::TimedOut),
-                },
-            };
-        }
-    }
-
-    fn read(&self, buf: &mut [u8], from: &mut [u8]) -> (Io, usize) {
-        let ready = |s: &State| !s.inbound.filled.is_empty() || s.eof;
-        let (mut state, wait) = self.wait(&self.readable, lock(&self.state), |s| &s.inbound, ready);
-        let read = match wait {
-            Wait::TimedOut => return (Io::TimedOut, 0),
-            Wait::Done => return (if state.closed { Io::Closed } else { Io::Failed }, 0),
-            Wait::Ready if state.datagram => state.inbound.take_packet(buf, from),
-            Wait::Ready => (state.inbound.take_bytes(buf), 0),
-        };
-        drop(state);
-        self.to_receive.notify_one();
-        (Io::Done(read.0), read.1)
-    }
-
-    fn write(&self, data: &[u8], to: &str) -> Io {
-        let ready =
-            |s: &State| !s.done && (!s.outbound.empty.is_empty() || (s.datagram && s.reconnecting));
-        let (mut state, wait) =
-            self.wait(&self.writable, lock(&self.state), |s| &s.outbound, ready);
-        let taken = match wait {
-            Wait::TimedOut => return Io::TimedOut,
-            Wait::Done => return if state.closed { Io::Closed } else { Io::Failed },
-            Wait::Ready if state.datagram => {
-                let Ok(peer) = to.parse() else {
-                    return Io::Failed;
-                };
-                if state.reconnecting {
-                    return Io::Done(data.len());
-                }
-                state.outbound.put_packet(data, peer);
-                data.len()
-            }
-            Wait::Ready => state.outbound.put_bytes(data),
-        };
-        drop(state);
-        self.to_send.notify_one();
-        Io::Done(taken)
-    }
-
-    /// Marks the UDP pipe as rebuilding its underlying session; drops stale queued outbound
-    /// packets and wakes blocked writers so Go senders never stall while the association rebuilds.
-    fn set_reconnecting(&self, reconnecting: bool) {
-        let mut state = lock(&self.state);
-        state.reconnecting = reconnecting;
-        if reconnecting {
-            while state.outbound.filled.front().is_some() {
-                state.outbound.recycle_front();
-            }
-        }
-        drop(state);
-        if reconnecting {
-            self.writable.notify_all();
-        }
-    }
-
-    fn deadline(&self, read: bool, write: bool, at: Option<Instant>) {
-        let mut state = lock(&self.state);
-        if read {
-            state.inbound.deadline = at;
-        }
-        if write {
-            state.outbound.deadline = at;
-        }
-        drop(state);
-        self.readable.notify_all();
-        self.writable.notify_all();
-    }
-
-    fn close(&self) {
-        {
-            let mut state = lock(&self.state);
-            state.closed = true;
-            state.done = true;
-        }
-        self.gone.cancel();
-        self.readable.notify_all();
-        self.writable.notify_all();
-        self.to_send.notify_one();
-        self.to_receive.notify_one();
-    }
-
-    fn finish(&self) {
-        lock(&self.state).done = true;
-        self.gone.cancel();
-        self.readable.notify_all();
-        self.writable.notify_all();
-        self.to_send.notify_one();
-        self.to_receive.notify_one();
-    }
-
-    /// An empty buffer to receive into, once there is one; `None` once the pipe is done.
-    async fn empty_inbound(&self) -> Option<Box<[u8]>> {
-        loop {
-            {
-                let mut state = lock(&self.state);
-                if state.done {
-                    return None;
-                }
-                if let Some(bytes) = state.inbound.empty.pop() {
-                    return Some(bytes);
-                }
-            }
-            self.to_receive.notified().await;
-        }
-    }
-
-    fn received(&self, bytes: Box<[u8]>, len: usize, peer: Option<SocketAddr>) {
-        lock(&self.state).inbound.fill(bytes, len, peer);
-        self.readable.notify_all();
-    }
-
-    fn unused(&self, bytes: Box<[u8]>) {
-        lock(&self.state).inbound.empty.push(bytes);
-    }
-
-    /// The stream ended, cleanly or not; a failure also ends writing.
-    fn ended(&self, failed: bool) {
-        let mut state = lock(&self.state);
-        state.eof |= !failed;
-        state.done |= failed;
-        drop(state);
-        self.readable.notify_all();
-        self.writable.notify_all();
-    }
-
-    /// The next filled buffer to send; `None` once the pipe is done and all sent.
-    async fn next_outbound(&self) -> Option<Slot> {
-        loop {
-            {
-                let mut state = lock(&self.state);
-                if let Some(slot) = state.outbound.filled.pop_front() {
-                    return Some(slot);
-                }
-                if state.done {
-                    return None;
-                }
-            }
-            self.to_send.notified().await;
-        }
-    }
-
-    fn sent(&self, bytes: Box<[u8]>) {
-        lock(&self.state).outbound.empty.push(bytes);
-        self.writable.notify_all();
-    }
-}
-
-fn write_peer(out: &mut [u8], peer: Option<SocketAddr>) -> usize {
-    use std::io::Write as _;
-    let Some(peer) = peer else { return 0 };
-    let room = out.len();
-    let mut cursor = io::Cursor::new(out);
-    match write!(cursor, "{peer}") {
-        Ok(()) => usize::try_from(cursor.position()).unwrap_or(room),
-        Err(_) => 0,
     }
 }
 
@@ -612,7 +271,6 @@ async fn pump(pipe: &Pipe, carrier: Carrier, dial: &Dial) {
             }
         },
     }
-    pipe.finish();
 }
 
 async fn pump_stream(pipe: &Pipe, stream: BoxStream) {
@@ -772,11 +430,98 @@ async fn pump_packets_with_backoff<S, F, Fut>(
     }
 }
 
+/// `Conns` calls made the way Go makes them: retried on each wake until they are not pending.
+#[cfg(test)]
+pub(crate) mod settled {
+    use std::time::Duration;
+
+    use concord_tsnet::{Conns, Io, test_waker, wait_wake};
+
+    pub(crate) fn settle<T>(
+        conn: i64,
+        mut call: impl FnMut() -> T,
+        pending: impl Fn(&T) -> bool,
+    ) -> T {
+        loop {
+            let got = call();
+            if !pending(&got) {
+                return got;
+            }
+            assert!(wait_wake(conn, Duration::from_secs(5)), "never woken");
+        }
+    }
+
+    pub(crate) fn status(conns: &dyn Conns, conn: i64) -> Io {
+        let waker = test_waker(conn);
+        settle(
+            conn,
+            || conns.status(conn, waker),
+            |got| matches!(got, Io::Pending),
+        )
+    }
+
+    pub(crate) fn read(
+        conns: &dyn Conns,
+        conn: i64,
+        buf: &mut [u8],
+        from: &mut [u8],
+    ) -> (Io, usize) {
+        let waker = test_waker(conn);
+        settle(
+            conn,
+            || conns.read(conn, buf, from, waker),
+            |got| matches!(got.0, Io::Pending),
+        )
+    }
+
+    pub(crate) fn write(conns: &dyn Conns, conn: i64, data: &[u8], to: &str) -> Io {
+        let waker = test_waker(conn);
+        settle(
+            conn,
+            || conns.write(conn, data, to, waker),
+            |got| matches!(got, Io::Pending),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::net::SocketAddr;
     use std::sync::atomic::AtomicBool;
 
+    use tokio::sync::Notify;
+
+    use concord_tsnet::test_waker;
+
     use super::*;
+
+    /// A pipe as `Via` would number it, and the waker the library would give its calls.
+    fn numbered(datagram: bool, slots: usize) -> (Arc<Pipe>, i64, Waker) {
+        let conn = NEXT_CONN.fetch_add(1, Ordering::Relaxed);
+        let pipe = Arc::new(Pipe::new(datagram, slots, CancellationToken::new()));
+        (pipe, conn, test_waker(conn))
+    }
+
+    use super::settled::settle;
+
+    fn read_now(pipe: &Pipe, conn: i64, buf: &mut [u8], from: &mut [u8]) -> (Io, usize) {
+        let waker = test_waker(conn);
+        settle(
+            conn,
+            || pipe.read(buf, from, waker),
+            |got| matches!(got.0, Io::Pending),
+        )
+    }
+
+    fn write_now(pipe: &Pipe, conn: i64, data: &[u8], to: &str) -> Io {
+        let waker = test_waker(conn);
+        settle(
+            conn,
+            || pipe.write(data, to, waker),
+            |got| matches!(got, Io::Pending),
+        )
+    }
 
     fn blocking<T: Send + 'static>(
         work: impl FnOnce() -> T + Send + 'static,
@@ -787,7 +532,8 @@ mod tests {
     #[tokio::test]
     async fn a_stream_carries_both_ways_and_reports_its_end() {
         let (near, mut far) = tokio::io::duplex(1024);
-        let pipe = Arc::new(Pipe::new(false, STREAM_SLOTS, CancellationToken::new()));
+        let (pipe, conn, _) = numbered(false, STREAM_SLOTS);
+        pipe.opened();
         let pumped = pipe.clone();
         tokio::spawn(async move {
             pump_stream(&pumped, Box::new(near)).await;
@@ -796,7 +542,9 @@ mod tests {
 
         let writer = pipe.clone();
         assert!(matches!(
-            blocking(move || writer.write(b"ping", "")).await.unwrap(),
+            blocking(move || write_now(&writer, conn, b"ping", ""))
+                .await
+                .unwrap(),
             Io::Done(4)
         ));
         let mut got = [0; 4];
@@ -808,8 +556,8 @@ mod tests {
         let reader = pipe.clone();
         let (first, ended) = blocking(move || {
             let mut buf = [0; 16];
-            let first = reader.read(&mut buf, &mut []);
-            let ended = reader.read(&mut buf, &mut []);
+            let first = read_now(&reader, conn, &mut buf, &mut []);
+            let ended = read_now(&reader, conn, &mut buf, &mut []);
             (
                 matches!(first, (Io::Done(4), 0)) && &buf[..4] == b"pong",
                 ended,
@@ -819,63 +567,6 @@ mod tests {
         .unwrap();
         assert!(first);
         assert!(matches!(ended, (Io::Done(0), 0)));
-    }
-
-    #[tokio::test]
-    async fn a_deadline_ends_a_waiting_read_and_closing_ends_the_rest() {
-        let pipe = Arc::new(Pipe::new(false, STREAM_SLOTS, CancellationToken::new()));
-        pipe.deadline(
-            true,
-            false,
-            Some(Instant::now() + Duration::from_millis(20)),
-        );
-        let reader = pipe.clone();
-        assert!(matches!(
-            blocking(move || reader.read(&mut [0; 8], &mut []))
-                .await
-                .unwrap()
-                .0,
-            Io::TimedOut
-        ));
-
-        pipe.deadline(true, false, None);
-        let reader = pipe.clone();
-        let waiting = blocking(move || reader.read(&mut [0; 8], &mut []).0);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        pipe.close();
-        assert!(matches!(waiting.await.unwrap(), Io::Closed));
-        assert!(matches!(pipe.write(b"late", ""), Io::Closed));
-    }
-
-    #[tokio::test]
-    async fn packets_keep_their_peer_and_an_oversized_one_is_dropped() {
-        let pipe = Pipe::new(true, PACKET_SLOTS, CancellationToken::new());
-        assert!(matches!(
-            pipe.write(b"hello", "192.0.2.1:41641"),
-            Io::Done(5)
-        ));
-        assert!(
-            matches!(pipe.write(&[0; SLOT + 1], "192.0.2.1:41641"), Io::Done(n) if n == SLOT + 1)
-        );
-        let slot = pipe.next_outbound().await.unwrap();
-        assert_eq!(
-            (&slot.bytes[..slot.end], slot.peer),
-            (&b"hello"[..], Some("192.0.2.1:41641".parse().unwrap()))
-        );
-        pipe.sent(slot.bytes);
-        assert!(lock(&pipe.state).outbound.filled.is_empty());
-
-        let bytes = pipe.empty_inbound().await.unwrap();
-        let n = {
-            let mut bytes = bytes;
-            let n = copy(&mut bytes, b"reply");
-            pipe.received(bytes, n, Some("[2001:db8::1]:3478".parse().unwrap()));
-            n
-        };
-        let (mut buf, mut from) = ([0; 16], [0; 64]);
-        let (io, from_len) = pipe.read(&mut buf, &mut from);
-        assert!(matches!(io, Io::Done(len) if len == n));
-        assert_eq!(&from[..from_len], b"[2001:db8::1]:3478");
     }
 
     type Datagram = (Vec<u8>, Address);
@@ -975,7 +666,8 @@ mod tests {
 
         let (first, first_in, mut first_out) = MockPackets::pair();
         let (second, second_in, mut second_out) = MockPackets::pair();
-        let pipe = Arc::new(Pipe::new(true, PACKET_SLOTS, CancellationToken::new()));
+        let (pipe, conn, waker) = numbered(true, PACKET_SLOTS);
+        pipe.opened();
         let _guard = CloseOnDrop(pipe.clone());
 
         let (attempt_tx, mut attempt_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1017,7 +709,7 @@ mod tests {
 
         let peer: SocketAddr = "192.0.2.1:41641".parse().unwrap();
         assert!(matches!(
-            pipe.write(b"before", "192.0.2.1:41641"),
+            pipe.write(b"before", "192.0.2.1:41641", waker),
             Io::Done(6)
         ));
         assert_eq!(first_out.recv().await.unwrap().0, b"before");
@@ -1027,7 +719,7 @@ mod tests {
         let reader = pipe.clone();
         let first_read = blocking(move || {
             let (mut buf, mut from) = ([0; 16], [0; 64]);
-            let (io, fl) = reader.read(&mut buf, &mut from);
+            let (io, fl) = read_now(&reader, conn, &mut buf, &mut from);
             (io, buf, fl)
         })
         .await
@@ -1038,7 +730,7 @@ mod tests {
         let reader = pipe.clone();
         let blocked_read = std::thread::spawn(move || {
             let (mut buf, mut from) = ([0; 32], [0; 64]);
-            let (io, fl) = reader.read(&mut buf, &mut from);
+            let (io, fl) = read_now(&reader, conn, &mut buf, &mut from);
             (io, buf, fl, from)
         });
         let dropped_at = tokio::time::Instant::now();
@@ -1046,14 +738,14 @@ mod tests {
             .send(Err(io::Error::from(io::ErrorKind::ConnectionReset)))
             .unwrap();
         let t0 = attempt_rx.recv().await.unwrap();
-        assert!(lock(&pipe.state).reconnecting);
+        assert!(pipe.reconnecting());
         assert!(first.closed.load(Ordering::Relaxed));
 
         let writer = pipe.clone();
         std::thread::spawn(move || {
             for _ in 0..PACKET_SLOTS + 8 {
                 assert!(matches!(
-                    writer.write(b"drop-during-rebuild", "192.0.2.1:41641"),
+                    writer.write(b"drop-during-rebuild", "192.0.2.1:41641", waker),
                     Io::Done(19)
                 ));
             }
@@ -1079,7 +771,7 @@ mod tests {
         assert_eq!(&from[..fl], b"192.0.2.1:41641");
 
         assert!(matches!(
-            pipe.write(b"ping2", "192.0.2.1:41641"),
+            pipe.write(b"ping2", "192.0.2.1:41641", waker),
             Io::Done(5)
         ));
         assert_eq!(second_out.recv().await.unwrap().0, b"ping2");
@@ -1091,7 +783,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn closing_a_udp_pipe_during_reconnect_backoff_ends_immediately() {
         let (first, first_in, _first_out) = MockPackets::pair();
-        let pipe = Arc::new(Pipe::new(true, PACKET_SLOTS, CancellationToken::new()));
+        let (pipe, _, waker) = numbered(true, PACKET_SLOTS);
+        pipe.opened();
         let pumped = pipe.clone();
         let pump_task = tokio::spawn(async move {
             pump_packets_with_backoff(
@@ -1109,20 +802,24 @@ mod tests {
         first_in
             .send(Err(io::Error::from(io::ErrorKind::ConnectionReset)))
             .unwrap();
-        while !lock(&pipe.state).reconnecting {
+        while !pipe.reconnecting() {
             tokio::task::yield_now().await;
         }
         let closed_at = tokio::time::Instant::now();
         pipe.close();
         pump_task.await.unwrap();
         assert_eq!(closed_at.elapsed(), Duration::ZERO);
-        assert!(matches!(pipe.read(&mut [0; 8], &mut [0; 32]).0, Io::Closed));
+        assert!(matches!(
+            pipe.read(&mut [0; 8], &mut [0; 32], waker).0,
+            Io::Closed
+        ));
     }
 
     #[tokio::test(start_paused = true)]
     async fn closing_a_udp_pipe_while_reconnecting_ends_immediately() {
         let (first, first_in, _first_out) = MockPackets::pair();
-        let pipe = Arc::new(Pipe::new(true, PACKET_SLOTS, CancellationToken::new()));
+        let (pipe, _, _) = numbered(true, PACKET_SLOTS);
+        pipe.opened();
         let started = Arc::new(Notify::new());
         let started_cb = started.clone();
         let pumped = pipe.clone();
@@ -1161,7 +858,8 @@ mod tests {
         let (flappy, flappy_in, _flappy_out) = MockPackets::pair();
         let (healthy, healthy_in, _healthy_out) = MockPackets::pair();
         let (fourth, _fourth_in, _fourth_out) = MockPackets::pair();
-        let pipe = Arc::new(Pipe::new(true, PACKET_SLOTS, CancellationToken::new()));
+        let (pipe, conn, _) = numbered(true, PACKET_SLOTS);
+        pipe.opened();
 
         let (attempt_tx, mut attempt_rx) = tokio::sync::mpsc::unbounded_channel();
         let sessions = Arc::new(Mutex::new(VecDeque::<Arc<dyn PacketSession>>::from([
@@ -1209,7 +907,7 @@ mod tests {
             .send(Ok((b"ok".to_vec(), Address::Socket(peer))))
             .unwrap();
         let reader = pipe.clone();
-        let (io, _) = blocking(move || reader.read(&mut [0; 16], &mut [0; 64]))
+        let (io, _) = blocking(move || read_now(&reader, conn, &mut [0; 16], &mut [0; 64]))
             .await
             .unwrap();
         assert!(matches!(io, Io::Done(2)));

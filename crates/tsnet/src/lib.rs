@@ -24,14 +24,16 @@ mod stage;
 #[cfg(feature = "test-support")]
 mod test_support;
 
-pub use host::{Conns, Event, Host, Io, LoadError, Through};
+pub use host::{Conns, Event, Host, Io, LoadError, Through, Waker};
 #[cfg(any(test, feature = "test-support"))]
 pub use rx_ring::testing as rx_ring_testing;
 pub use rx_ring::{RX_SLOTS, RX_STRIDE, RxRing};
 #[cfg(feature = "test-support")]
-pub use test_support::{StubFfiHooks, clear_stub_library_hooks, install_stub_library};
+pub use test_support::{
+    StubFfiHooks, clear_stub_library_hooks, install_stub_library, take_wakes, test_waker, wait_wake,
+};
 
-const ABI_VERSION: i32 = 9;
+const ABI_VERSION: i32 = 10;
 /// The most packets one `Node::send_gso` or RX ring slot carries (`CTS_BATCH`).
 pub const BATCH: usize = 128;
 const EVENT_STATE: i32 = 1;
@@ -44,7 +46,7 @@ const EVENT_FAILED: i32 = 7;
 const EVENT_NETMAP: i32 = 8;
 const CONTROL_OK: i32 = 0;
 const CONTROL_TIMEOUT: i32 = 2;
-const IO_TIMEOUT: i64 = -1;
+const IO_AGAIN: i64 = -1;
 const IO_FAILED: i64 = -2;
 const IO_CLOSED: i64 = -3;
 const CONN_DATAGRAM: i32 = 1;
@@ -79,11 +81,11 @@ struct Callbacks {
     lookup: unsafe extern "C" fn(*const c_void, *const c_char, usize, *mut c_char, usize) -> i64,
     verbose: unsafe extern "C" fn(*const c_void) -> i32,
     conn_open: unsafe extern "C" fn(*const c_void, i32, *const c_char, usize, i64) -> i64,
+    conn_status: unsafe extern "C" fn(*const c_void, i64) -> i64,
     conn_read:
         unsafe extern "C" fn(*const c_void, i64, *mut u8, usize, *mut c_char, *mut usize) -> i64,
     conn_write:
         unsafe extern "C" fn(*const c_void, i64, *const u8, usize, *const c_char, usize) -> i64,
-    conn_deadline: unsafe extern "C" fn(*const c_void, i64, i32, i64),
     conn_close: unsafe extern "C" fn(*const c_void, i64),
     control_reply: unsafe extern "C" fn(*const c_void, u64, i32, *const c_char, usize),
 }
@@ -99,6 +101,7 @@ type ControlFn = unsafe extern "C" fn(i64, u64, *const c_char, usize) -> i32;
 type PeerApiFn = unsafe extern "C" fn(i64, i64, *const c_char, usize, *const c_char, usize) -> i32;
 type LinkFn = unsafe extern "C" fn(i64);
 type StopFn = unsafe extern "C" fn(i64);
+type ReadyFn = unsafe extern "C" fn(i64, i32);
 
 /// The loaded library. A Go runtime cannot be unloaded, so it stays for the life of the process
 /// once a node needed it; with no node running it holds only idle Go threads and its heap.
@@ -113,6 +116,7 @@ pub struct Library {
     serve_peerapi: PeerApiFn,
     link_changed: LinkFn,
     stop: StopFn,
+    conn_ready: ReadyFn,
     _lib: Option<libloading::Library>,
 }
 
@@ -230,6 +234,7 @@ impl Library {
         let peerapi_ptr = get_ptr("cts_serve_peerapi")?;
         let link_ptr = get_ptr("cts_link_changed")?;
         let stop_ptr = get_ptr("cts_stop")?;
+        let ready_ptr = get_ptr("cts_conn_ready")?;
         // SAFETY: ABI version and RX ring layout matched above; each remaining symbol matches its
         // `go/cts.h` and `go/main.go` signature.
         Ok(unsafe {
@@ -244,6 +249,7 @@ impl Library {
                 serve_peerapi: std::mem::transmute::<*const c_void, PeerApiFn>(peerapi_ptr),
                 link_changed: std::mem::transmute::<*const c_void, LinkFn>(link_ptr),
                 stop: std::mem::transmute::<*const c_void, StopFn>(stop_ptr),
+                conn_ready: std::mem::transmute::<*const c_void, ReadyFn>(ready_ptr),
             }
         })
     }
@@ -260,6 +266,7 @@ struct Bound {
     serve_peerapi: PeerApiFn,
     link_changed: LinkFn,
     stop: StopFn,
+    conn_ready: ReadyFn,
 }
 
 impl Bound {
@@ -279,6 +286,7 @@ impl Bound {
             serve_peerapi: self.serve_peerapi,
             link_changed: self.link_changed,
             stop: self.stop,
+            conn_ready: self.conn_ready,
             _lib: lib,
         }
     }
@@ -302,6 +310,7 @@ fn kept_on_error<L, T>(
 
 struct Shared {
     host: Arc<dyn Host>,
+    ready: ReadyFn,
 }
 
 /// One running node. Dropping it stops the node and waits for its Go side to finish, so drop it
@@ -331,7 +340,10 @@ impl Node {
         config: &str,
         host: Arc<dyn Host>,
     ) -> Result<Node, StartError> {
-        let shared = Box::into_raw(Box::new(Shared { host }));
+        let shared = Box::into_raw(Box::new(Shared {
+            host,
+            ready: lib.conn_ready,
+        }));
         let callbacks = Box::into_raw(Box::new(Callbacks {
             user: shared.cast(),
             readable: on_readable,
@@ -342,9 +354,9 @@ impl Node {
             lookup: on_lookup,
             verbose: on_verbose,
             conn_open: on_conn_open,
+            conn_status: on_conn_status,
             conn_read: on_conn_read,
             conn_write: on_conn_write,
-            conn_deadline: on_conn_deadline,
             conn_close: on_conn_close,
             control_reply: on_control_reply,
         }));
@@ -651,8 +663,8 @@ unsafe extern "C" fn on_verbose(user: *const c_void) -> i32 {
     guarded(0, || i32::from(unsafe { shared(user) }.host.verbose()))
 }
 
-fn timeout(ns: i64, unit: fn(u64) -> Duration) -> Option<Duration> {
-    u64::try_from(ns).ok().map(unit)
+fn timeout(ms: i64) -> Option<Duration> {
+    u64::try_from(ms).ok().map(Duration::from_millis)
 }
 
 unsafe extern "C" fn on_conn_open(
@@ -677,7 +689,7 @@ unsafe extern "C" fn on_conn_open(
                 through,
                 flags & CONN_DATAGRAM != 0,
                 addr,
-                timeout(timeout_ms, Duration::from_millis),
+                timeout(timeout_ms),
             )
             .unwrap_or(0)
     })
@@ -696,7 +708,9 @@ unsafe extern "C" fn on_conn_read(
         // for this call, and `from_len` itself.
         let (buf, from) = unsafe { (bytes_mut(buf, cap), bytes_mut(from.cast(), *from_len)) };
         // SAFETY: `user` belongs to a live node.
-        let (io, written) = unsafe { shared(user) }.host.conns().read(conn, buf, from);
+        let shared = unsafe { shared(user) };
+        let waker = Waker::new(shared.ready, conn);
+        let (io, written) = shared.host.conns().read(conn, buf, from, waker);
         // SAFETY: as above.
         unsafe { *from_len = written };
         io.code()
@@ -715,21 +729,19 @@ unsafe extern "C" fn on_conn_write(
         // SAFETY: Go passes `len` and `to_len` bytes valid for this call.
         let (data, to) = unsafe { (bytes(data, len), text(to, to_len)) };
         // SAFETY: `user` belongs to a live node.
-        unsafe { shared(user) }
-            .host
-            .conns()
-            .write(conn, data, to)
-            .code()
+        let shared = unsafe { shared(user) };
+        let waker = Waker::new(shared.ready, conn);
+        shared.host.conns().write(conn, data, to, waker).code()
     })
 }
 
-unsafe extern "C" fn on_conn_deadline(user: *const c_void, conn: i64, dir: i32, timeout_ns: i64) {
-    guarded((), || {
-        let after = timeout(timeout_ns, Duration::from_nanos);
+unsafe extern "C" fn on_conn_status(user: *const c_void, conn: i64) -> i64 {
+    guarded(IO_FAILED, || {
         // SAFETY: `user` belongs to a live node.
-        let conns = unsafe { shared(user) }.host.conns();
-        conns.deadline(conn, dir & IO_READ != 0, dir & IO_WRITE != 0, after);
-    });
+        let shared = unsafe { shared(user) };
+        let waker = Waker::new(shared.ready, conn);
+        shared.host.conns().status(conn, waker).code()
+    })
 }
 
 unsafe extern "C" fn on_conn_close(user: *const c_void, conn: i64) {
@@ -772,8 +784,11 @@ mod tests {
         let Err(err) = bound else {
             panic!("expected version mismatch");
         };
-        assert!(matches!(err, LoadError::Version { found: 8 }));
-        assert!(err.to_string().contains("ABI 8"));
+        assert!(matches!(err, LoadError::Version { found } if found == ABI_VERSION - 1));
+        assert!(
+            err.to_string()
+                .contains(&format!("ABI {}", ABI_VERSION - 1))
+        );
         assert!(err.to_string().contains(&format!("needs {ABI_VERSION}")));
         assert!(!unloaded.load(Ordering::SeqCst));
     }
@@ -818,10 +833,13 @@ mod tests {
             ("CTS_CONTROL_TIMEOUT", CONTROL_TIMEOUT),
             ("CTS_IO_READ", IO_READ),
             ("CTS_IO_WRITE", IO_WRITE),
+            ("CTS_CONN_DATAGRAM", CONN_DATAGRAM),
+            ("CTS_CONN_TAILNET", CONN_TAILNET),
+            ("CTS_PEERAPI_PORT", i32::from(PEERAPI_PORT)),
         ] {
             assert_eq!(define(name), i64::from(value), "{name}");
         }
-        assert_eq!(define("CTS_IO_TIMEOUT"), IO_TIMEOUT);
+        assert_eq!(define("CTS_IO_AGAIN"), IO_AGAIN);
         assert_eq!(define("CTS_IO_FAILED"), IO_FAILED);
         assert_eq!(define("CTS_IO_CLOSED"), IO_CLOSED);
     }
@@ -856,6 +874,7 @@ mod tests {
         let replies = Arc::new(Replies::default());
         let shared = Shared {
             host: replies.clone(),
+            ready: stub_ready,
         };
         let user = (&raw const shared).cast::<c_void>();
         for (result, text) in [(CONTROL_TIMEOUT, ""), (1, ""), (1, "i/o timeout")] {
@@ -931,6 +950,7 @@ mod tests {
     }
     unsafe extern "C" fn stub_link(_: i64) {}
     unsafe extern "C" fn stub_stop(_: i64) {}
+    unsafe extern "C" fn stub_ready(_: i64, _: i32) {}
 
     #[test]
     fn library_missing_layout_symbol_is_rejected_before_ring_acquire() {
@@ -983,13 +1003,14 @@ mod tests {
             "cts_serve_peerapi" => Ok(stub_peerapi as *const c_void),
             "cts_link_changed" => Ok(stub_link as *const c_void),
             "cts_stop" => Ok(stub_stop as *const c_void),
+            "cts_conn_ready" => Ok(stub_ready as *const c_void),
             other => Err(LoadError::Symbol {
                 name: LIBRARY_NAME.to_string(),
                 symbol: other,
                 cause: "unexpected symbol".to_string(),
             }),
         });
-        assert!(res.is_ok(), "matching ABI v9 layout should bind cleanly");
+        assert!(res.is_ok(), "matching ABI layout should bind cleanly");
     }
 
     #[test]
@@ -1047,13 +1068,15 @@ mod tests {
                     ) -> Option<i64> {
                         None
                     }
-                    fn read(&self, _: i64, _: &mut [u8], _: &mut [u8]) -> (Io, usize) {
-                        (Io::Closed, 0)
-                    }
-                    fn write(&self, _: i64, _: &[u8], _: &str) -> Io {
+                    fn status(&self, _: i64, _: Waker) -> Io {
                         Io::Closed
                     }
-                    fn deadline(&self, _: i64, _: bool, _: bool, _: Option<Duration>) {}
+                    fn read(&self, _: i64, _: &mut [u8], _: &mut [u8], _: Waker) -> (Io, usize) {
+                        (Io::Closed, 0)
+                    }
+                    fn write(&self, _: i64, _: &[u8], _: &str, _: Waker) -> Io {
+                        Io::Closed
+                    }
                     fn close(&self, _: i64) {}
                     fn close_all(&self) {
                         lock(&EVENTS).push("close_all");
@@ -1077,6 +1100,7 @@ mod tests {
             "cts_serve_peerapi" => Ok(stub_peerapi as *const c_void),
             "cts_link_changed" => Ok(stub_link as *const c_void),
             "cts_stop" => Ok(stub_stop_record as *const c_void),
+            "cts_conn_ready" => Ok(stub_ready as *const c_void),
             other => Err(LoadError::Symbol {
                 name: LIBRARY_NAME.to_string(),
                 symbol: other,

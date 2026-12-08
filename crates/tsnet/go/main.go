@@ -645,7 +645,7 @@ func cts_serve_peerapi(h C.int64_t, conn C.int64_t, remote *C.char, remoteLen C.
 	}
 	go func() {
 		defer n.gate.leave()
-		c := &viaConn{viaEnd: viaEnd{v: n.via, id: conn, closed: new(atomic.Bool)}, remote: viaAddr{"tcp", from.String()}}
+		c := &viaConn{viaEnd: n.via.newEnd(conn), remote: viaAddr{"tcp", from.String()}}
 		<-n.startDone
 		if !n.started {
 			c.Close()

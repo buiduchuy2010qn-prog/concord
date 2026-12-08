@@ -256,9 +256,35 @@ Fairness among the four flows is 1.000 in both apps. In this setup the TUN queue
 so upload exercises out-of-order reassembly; before reassembly stopped copying a whole out-of-order range for
 each segment, Concord's upload at MTU 1500 was 17% below SFA's at 29% more CPU per GB.
 
+## Tailscale Node Connections
+
+When a Tailscale node has a dialer-proxy, Concord carries the connections the node makes (control, DERP and
+WireGuard's UDP). A carried connection that has to wait for Concord parks a goroutine rather than holding a thread.
+Unlike the rest of this page, these figures compare Concord with its build from just before that change. Each figure
+is the mean over rounds, which alternate the builds, of the change within the round, with a 95% t interval; it counts
+only when the interval excludes no change, and is a tie otherwise. The download, upload and request/response run
+through a node whose dialer-proxy goes direct. Linux is the VM above. Windows is a Windows 11 ARM64 VM on the same
+machine, over 14 rounds.
+
+| Metric | Linux | Windows |
+|---|---|---|
+| Download, throughput | +2.8% | tie (+1.0%) |
+| Download, CPU per MiB | -4.3% | tie (-0.2%) |
+| Upload, throughput | +37.3% | tie (-1.3%) |
+| Upload, CPU per MiB | -21.2% | +5.2% |
+| Request/response, transactions/s | +6.3% | tie (+8.0%) |
+| Request/response, p50 latency | -6.1% | -3.5% |
+| Request/response, CPU per transaction | -8.7% | -8.2% |
+
+Windows upload costs more CPU per MiB than before. When a carried connection can go on, Concord calls into the
+Tailscale library from one of its own threads, and on Windows Go attaches a runtime thread on every such call and
+detaches it afterwards (about 4.5 µs a call on this VM). An upload makes about 106 of these calls per MiB, about
+0.5 ms of the 0.6 ms per MiB it gained. Before, the same upload woke a blocked thread 430 to 475 times per MiB. Every
+call finds a goroutine waiting, so calling only when one waits would save none of them.
+
 ## Not Covered Yet
 
-- Windows.
+- Windows, apart from the Tailscale node connections above.
 - TUN on macOS: macOS results are through the SOCKS5 port; Linux TUN covers `direct` only.
 - The other protocols and workloads (several flows at once on the SOCKS5 set, idle connections, large profiles), and
   links with added delay or loss.

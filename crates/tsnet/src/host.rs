@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use concord_common::RawSocket;
 
-use crate::{ABI_VERSION, IO_CLOSED, IO_FAILED, IO_TIMEOUT};
+use crate::{ABI_VERSION, IO_AGAIN, IO_CLOSED, IO_FAILED, IO_READ, IO_WRITE, ReadyFn};
 
 /// What the node reports about itself.
 #[derive(Debug)]
@@ -61,10 +61,14 @@ pub enum Through {
     Tailnet,
 }
 
-/// The node's own connections that Concord carries (`go/via.go`). `open` blocks and may
-/// allocate; the others carry traffic and, like `Host::readable`, must not allocate.
+/// The node's own connections that Concord carries (`go/via.go`). No call waits: one that
+/// cannot go on yet returns `Io::Pending` and keeps `waker`, which it wakes once the conn can,
+/// which is about once a packet or read while the reader keeps up. Go keeps at most one caller
+/// waiting in each direction of a conn. `open` may allocate; the others carry traffic and, like
+/// `Host::readable`, must not allocate.
 pub trait Conns: Send + Sync {
-    /// A stream to `addr`, or a UDP session when `datagram`; `None` when it failed.
+    /// Starts opening a stream to `addr`, or a UDP session when `datagram`, and returns its id,
+    /// unique in the process; `None` when it cannot be opened. Opening gives up after `timeout`.
     fn open(
         &self,
         through: Through,
@@ -72,21 +76,22 @@ pub trait Conns: Send + Sync {
         addr: &str,
         timeout: Option<Duration>,
     ) -> Option<i64>;
-    /// Waits for data and copies it into `buf`; `Done(0)` is the end of a stream. A session
-    /// writes the sender as text into `from` and returns its length with the count.
-    fn read(&self, conn: i64, buf: &mut [u8], from: &mut [u8]) -> (Io, usize);
-    /// Waits for room and takes some of a stream's bytes, or a whole packet for `to`.
-    fn write(&self, conn: i64, data: &[u8], to: &str) -> Io;
-    /// Waiting reads, writes or both give up `after` from now, or never.
-    fn deadline(&self, conn: i64, read: bool, write: bool, after: Option<Duration>);
+    /// `Done(0)` once the conn opened, `Pending` while it is opening (woken as writable).
+    fn status(&self, conn: i64, waker: Waker) -> Io;
+    /// Copies data into `buf`; `Done(0)` is the end of a stream. A session writes the sender
+    /// as text into `from` and returns its length with the count.
+    fn read(&self, conn: i64, buf: &mut [u8], from: &mut [u8], waker: Waker) -> (Io, usize);
+    /// Takes some of a stream's bytes, or a whole packet for `to`.
+    fn write(&self, conn: i64, data: &[u8], to: &str, waker: Waker) -> Io;
     fn close(&self, conn: i64);
-    /// Ends every connection, so no call the library waits in outlasts the node.
+    /// Ends every connection and wakes the library's callers waiting on them.
     fn close_all(&self);
 }
 
+#[derive(Debug)]
 pub enum Io {
     Done(usize),
-    TimedOut,
+    Pending,
     Failed,
     Closed,
 }
@@ -95,9 +100,31 @@ impl Io {
     pub(crate) fn code(self) -> i64 {
         match self {
             Io::Done(len) => i64::try_from(len).unwrap_or(IO_FAILED),
-            Io::TimedOut => IO_TIMEOUT,
+            Io::Pending => IO_AGAIN,
             Io::Failed => IO_FAILED,
             Io::Closed => IO_CLOSED,
+        }
+    }
+}
+
+/// How a conn tells the library it can go on (`cts_conn_ready`).
+#[derive(Clone, Copy)]
+pub struct Waker {
+    ready: ReadyFn,
+    conn: i64,
+}
+
+impl Waker {
+    pub(crate) fn new(ready: ReadyFn, conn: i64) -> Waker {
+        Waker { ready, conn }
+    }
+
+    pub fn wake(self, read: bool, write: bool) {
+        let dir = if read { IO_READ } else { 0 } | if write { IO_WRITE } else { 0 };
+        if dir != 0 {
+            // SAFETY: `ready` is the library's `cts_conn_ready` (or a test's), which takes any
+            // conn id from any thread at any time and only signals a channel.
+            unsafe { (self.ready)(self.conn, dir) }
         }
     }
 }
