@@ -48,7 +48,8 @@ struct Session {
     to: Delivery,
     /// Which session under its id this is, so that a pump ends only its own.
     generation: u64,
-    /// Dropped when the session ends or is replaced, cancelling the flow and its pump reads.
+    /// Dropped when the session ends or is replaced, stopping its pump's reads and what
+    /// carries a TCP session.
     _stop: DropGuard,
 }
 
@@ -224,7 +225,6 @@ impl Conn {
         self.generations += 1;
         let generation = self.generations;
         let session_stop = self.cx.tasks.child_token();
-        let session_cx = with_tasks(&self.cx, self.cx.tasks.with_stop(session_stop.clone()));
         let session = Session {
             to: to.clone(),
             generation,
@@ -241,6 +241,7 @@ impl Conn {
         };
         let inbound = self.inbound.clone();
         if network == NETWORK_TCP {
+            let session_cx = with_tasks(&self.cx, self.cx.tasks.with_stop(session_stop.clone()));
             self.cx.tasks.spawn(pump.tcp(session_stop));
             flows::tcp(
                 Box::new(near),
@@ -260,9 +261,10 @@ impl Conn {
                 destination.clone(),
                 inbound,
                 self.peer.src,
-                session_cx.clone(),
+                self.cx.clone(),
             );
-            session_cx.tasks.spawn(association);
+            // Outlives the session, to read what the client wrote before ending it.
+            self.cx.tasks.spawn(association);
         }
         Ok(Some(to))
     }
@@ -503,12 +505,13 @@ mod tests {
     const HOLD: u16 = 9;
 
     /// Echoes a TCP flow to port 7, counts the flows to port 8 that read to their end, keeps
-    /// those to port 9 unread, and sends any other `bye` before closing it; answers each
-    /// datagram with itself, from where it was sent.
+    /// those to port 9 unread, and sends any other `bye` before closing it; records each
+    /// datagram and answers it with itself, from where it was sent.
     #[derive(Clone, Default)]
     struct Echo {
         watched: Arc<AtomicUsize>,
         held: Arc<Mutex<Vec<BoxStream>>>,
+        datagrams: Arc<Mutex<Vec<Vec<u8>>>>,
     }
 
     impl FlowHandler for Echo {
@@ -539,6 +542,7 @@ mod tests {
             reply: &Arc<dyn UdpReply>,
         ) {
             let (reply, data, from) = (reply.clone(), payload.as_slice().to_vec(), flow.dst);
+            lock(&self.datagrams).push(data.clone());
             tokio::spawn(async move {
                 let _ = poll_fn(|cx| reply.poll_write_back(cx, &data, &from)).await;
             });
@@ -682,6 +686,56 @@ mod tests {
         let other = frame(0, STATUS_KEEP, Some((NETWORK_UDP, &second)), Some(b"q2"));
         conn.write_all(&other).await.unwrap();
         assert_eq!(next(&mut conn).await, keep(0, Some(second), b"q2"));
+    }
+
+    #[tokio::test]
+    async fn a_udp_session_ended_as_it_opens_hands_on_its_datagram_and_exits() {
+        let echo = Echo::default();
+        let tracked = Tracked::new();
+        let cx = inbound_cx_on(Arc::new(echo.clone()), tracked.tasks.clone());
+        let (mut client, server) = tokio::io::duplex(1 << 16);
+        let serve_task = tokio::spawn(serving(cx, Box::new(server)));
+        let dns = Address::new("1.1.1.1", 53);
+        let sent = [
+            frame(1, STATUS_NEW, Some((NETWORK_UDP, &dns)), Some(b"query")),
+            frame(1, STATUS_END, None, None),
+        ]
+        .concat();
+        client.write_all(&sent).await.unwrap();
+        within(
+            Duration::from_secs(2),
+            || *lock(&echo.datagrams) == [b"query".to_vec()],
+            "the datagram written before the end was not handed on",
+        )
+        .await;
+        within(
+            Duration::from_secs(2),
+            || tracked.running() == 0,
+            "the ended session's tasks outlived it",
+        )
+        .await;
+        assert!(!serve_task.is_finished(), "the connection ended too");
+    }
+
+    #[tokio::test]
+    async fn a_udp_session_reopened_at_once_hands_on_both_datagrams() {
+        let echo = Echo::default();
+        let mut conn = start_with(&echo);
+        let dns = Address::new("1.1.1.1", 53);
+        let sent = [b"first".as_slice(), b"second"]
+            .map(|data| frame(1, STATUS_NEW, Some((NETWORK_UDP, &dns)), Some(data)))
+            .concat();
+        conn.write_all(&sent).await.unwrap();
+        within(
+            Duration::from_secs(2),
+            || {
+                let mut seen = lock(&echo.datagrams).clone();
+                seen.sort();
+                seen == [b"first".to_vec(), b"second".to_vec()]
+            },
+            "a replaced session's datagram was not handed on",
+        )
+        .await;
     }
 
     #[tokio::test]

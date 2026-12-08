@@ -12,7 +12,7 @@ use concord_config::listener::{SnellServer, SsServer, VmessUser};
 use concord_transport::server::AuthHandle;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::{Flow, PASSWORD, USER, UUID, ends_a_mux_cool_session, opened};
+use super::{Flow, PASSWORD, USER, UUID, opened};
 use crate::server::front::Conn;
 use crate::server::mux::Mux;
 use crate::server::vmess::Vmess;
@@ -22,7 +22,6 @@ use crate::trojan::build_ss_layer;
 use crate::v2ray::user_id;
 use crate::vmess::crypto::command_key;
 use crate::vmess::header::{AuthIdCipher, Request, RequestTarget, seal_request_header};
-use crate::vmess::stream::VmessStream;
 
 /// A VMess header the harness seals is at most this long.
 const MAX_HEADER: u16 = 1024;
@@ -89,11 +88,7 @@ pub(in crate::server) fn sealed(data: &[u8]) -> Option<Served> {
             let (let_go, flows) = opened(&serve, &wire, &[])?;
             let (let_go_in_pieces, in_pieces) = opened(&serve, &wire, &cuts)?;
             assert_eq!(let_go_in_pieces, let_go, "let go apart cut at {cuts:?}");
-            let mux_cool = match (server, Request::decode_header(header)) {
-                (Server::Vmess, Some((request, RequestTarget::Mux))) => vmess_body(request, plain),
-                _ => None,
-            };
-            if !let_go && !mux_cool.as_deref().is_some_and(ends_a_mux_cool_session) {
+            if !let_go {
                 assert_eq!(in_pieces, flows, "flows opened apart cut at {cuts:?}");
             }
             server.check(header, plain, &flows);
@@ -127,23 +122,6 @@ pub(in crate::server) fn sealed(data: &[u8]) -> Option<Served> {
         }
     };
     Some(served)
-}
-
-/// The body a VMess server reads behind a request, as far as it reads before it fails.
-fn vmess_body(request: Request, sent: &[u8]) -> Option<Vec<u8>> {
-    let runtime = runtime().ok()?;
-    runtime.block_on(async {
-        let (mut near, far) = tokio::io::duplex(WIRE);
-        near.write_all(sent).await.ok()?;
-        near.shutdown().await.ok()?;
-        let mut body = VmessStream::server(far, request, Vec::new(), &[0; 16], &[0; 16]).ok()?;
-        let mut read = Vec::new();
-        let mut buf = vec![0; WIRE];
-        while let Ok(n @ 1..) = body.read(&mut buf).await {
-            read.extend_from_slice(buf.get(..n)?);
-        }
-        Some(read)
-    })
 }
 
 #[derive(Clone, Copy)]

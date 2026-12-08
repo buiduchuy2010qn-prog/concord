@@ -22,8 +22,6 @@ use super::mux::Mux;
 use super::trojan::Trojan;
 use super::vless::Vless;
 use crate::hysteria2::wire::read_tcp_request;
-use crate::v2ray::{OPTION_DATA, STATUS_END, STATUS_NEW};
-use crate::vless::CMD_MUX;
 
 mod sealed;
 
@@ -97,8 +95,7 @@ pub(super) fn serve(data: &[u8]) -> Option<Served> {
     let (let_go, flows) = opened(&handle, bytes, &[])?;
     let (let_go_in_pieces, flows_in_pieces) = opened(&handle, bytes, &cuts)?;
     assert_eq!(let_go_in_pieces, let_go, "let go apart cut at {cuts:?}");
-    let mux_cool = (server % 4 == 1).then(|| vless_mux_cool(bytes)).flatten();
-    if !let_go && !mux_cool.is_some_and(ends_a_mux_cool_session) {
+    if !let_go {
         assert_eq!(flows_in_pieces, flows, "flows opened apart cut at {cuts:?}");
     }
     Some(Served::Flows(let_go, flows))
@@ -153,49 +150,6 @@ pub(super) fn opened(serve: Serve<'_>, bytes: &[u8], cuts: &[usize]) -> Option<(
     let mut flows = std::mem::take(&mut *lock(&flows));
     flows.sort();
     Some((let_go, flows))
-}
-
-/// The Mux.Cool frames a VLESS request carries, if it asks for Mux.Cool.
-fn vless_mux_cool(bytes: &[u8]) -> Option<&[u8]> {
-    let addons = usize::from(*bytes.get(17)?);
-    let (&command, frames) = bytes.get(18 + addons..)?.split_first()?;
-    (command == CMD_MUX).then_some(frames)
-}
-
-/// Whether the frames end a session they opened, by its END or by opening its id again.
-/// The server cancels such a session's flow at once, before it has read what came ahead of
-/// the end (F1901), so what reaches the flow depends on when the reads ended.
-pub(super) fn ends_a_mux_cool_session(mut frames: &[u8]) -> bool {
-    let mut open = Vec::new();
-    while let Some((len, rest)) = frames.split_first_chunk::<2>() {
-        let Some((meta, rest)) = rest.split_at_checked(usize::from(u16::from_be_bytes(*len)))
-        else {
-            return false;
-        };
-        let (Some(id), Some(&status), Some(&option)) =
-            (meta.first_chunk::<2>(), meta.get(2), meta.get(3))
-        else {
-            return false;
-        };
-        let id = u16::from_be_bytes(*id);
-        match status {
-            STATUS_NEW if open.contains(&id) => return true,
-            STATUS_NEW => open.push(id),
-            STATUS_END if open.contains(&id) => return true,
-            _ => {}
-        }
-        frames = rest;
-        if option & OPTION_DATA != 0 {
-            let Some((len, rest)) = frames.split_first_chunk::<2>() else {
-                return false;
-            };
-            let Some(rest) = rest.get(usize::from(u16::from_be_bytes(*len))..) else {
-                return false;
-            };
-            frames = rest;
-        }
-    }
-    false
 }
 
 fn trojan() -> Trojan {
