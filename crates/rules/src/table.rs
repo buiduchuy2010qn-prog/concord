@@ -4,7 +4,7 @@ use crate::kind::RuleKind;
 #[derive(Default)]
 pub(crate) struct RuleTable {
     kinds: Box<[RuleKind]>,
-    targets: Box<[u16]>,
+    targets: Box<[u32]>,
     offsets: Box<[usize]>,
     arena: Box<str>,
 }
@@ -18,7 +18,7 @@ impl RuleTable {
         self.kinds.get(idx as usize).copied()
     }
 
-    pub(crate) fn target(&self, idx: u32) -> Option<u16> {
+    pub(crate) fn target(&self, idx: u32) -> Option<u32> {
         self.targets.get(idx as usize).copied()
     }
 
@@ -31,7 +31,7 @@ impl RuleTable {
 
     pub(crate) fn heap_bytes(&self) -> usize {
         self.kinds.len()
-            + self.targets.len() * 2
+            + self.targets.len() * 4
             + self.offsets.len() * size_of::<usize>()
             + self.arena.len()
     }
@@ -40,7 +40,7 @@ impl RuleTable {
 #[derive(Default)]
 pub(crate) struct TableBuilder {
     kinds: Vec<RuleKind>,
-    targets: Vec<u16>,
+    targets: Vec<u32>,
     offsets: Vec<usize>,
     arena: String,
 }
@@ -57,7 +57,7 @@ impl TableBuilder {
         self.arena.get(start..end)
     }
 
-    pub(crate) fn push(&mut self, kind: RuleKind, target: u16, payload: &str) {
+    pub(crate) fn push(&mut self, kind: RuleKind, target: u32, payload: &str) {
         if self.offsets.is_empty() {
             self.offsets.push(0);
         }

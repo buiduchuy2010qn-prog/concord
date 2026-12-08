@@ -1564,7 +1564,7 @@ async fn an_empty_profile_file_changes_nothing() {
     std::fs::write(&empty, "").unwrap();
 
     let file = engine
-        .read_profile_file(empty.to_str().unwrap().to_string(), 1024)
+        .read_profile_file(empty.to_str().unwrap().to_string())
         .await
         .unwrap();
     let refused = engine
@@ -1584,7 +1584,7 @@ async fn a_profile_read_before_the_home_switched_is_refused() {
     let profile = home.path().join("next.yaml");
     std::fs::write(&profile, "mixed-port: 0\nrules:\n  - MATCH,DIRECT\n").unwrap();
     let file = engine
-        .read_profile_file(profile.to_str().unwrap().to_string(), 1024)
+        .read_profile_file(profile.to_str().unwrap().to_string())
         .await
         .unwrap();
     let other = tempfile::tempdir().unwrap();

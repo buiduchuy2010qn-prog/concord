@@ -249,7 +249,7 @@ pub struct RouteProgram {
     /// The rule scripts by the index `Node::Script` names them with.
     pub(crate) scripts: Box<[Box<str>]>,
     pub(crate) url_set: UrlSet,
-    pub(crate) pass_target: Option<u16>,
+    pub(crate) pass_target: Option<u32>,
     pub(crate) stats_active: AtomicBool,
     pub(crate) stats: ArcSwapOption<RuleStats>,
     pub(crate) stats_toggle: Mutex<()>,
@@ -391,8 +391,8 @@ impl RouteProgram {
                 .map_or(0, RuleStats::heap_bytes)
     }
 
-    pub(crate) fn target_name(&self, id: u16) -> &str {
-        self.targets.get(usize::from(id)).map_or("", |t| &**t)
+    pub(crate) fn target_name(&self, id: u32) -> &str {
+        self.targets.get(id as usize).map_or("", |t| &**t)
     }
 
     pub(crate) fn script_name(&self, id: u32) -> &str {

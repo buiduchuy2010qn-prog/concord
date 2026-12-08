@@ -1223,8 +1223,8 @@ async fn rule_provider_mrs_and_file_budget_errors_preserve_error_source_chain() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn config_apply_rejection_preserves_budget_exceeded_source_for_config_and_geo() {
-    use concord_common::budget::{BudgetExceeded, DEFAULT_GEO_LIMIT, DEFAULT_RESOURCE_LIMIT};
+async fn config_apply_rejection_preserves_budget_exceeded_source() {
+    use concord_common::budget::{BudgetExceeded, DEFAULT_GEO_LIMIT};
 
     let (engine, _, home) = running(PROFILE).await;
 
@@ -1241,38 +1241,8 @@ async fn config_apply_rejection_preserves_budget_exceeded_source_for_config_and_
         })
     );
 
-    // 2. Host apply fallback on over-budget main config (decrypt_config -> ConfigError -> BudgetExceeded).
+    // 2. Host apply rejection on over-budget GeoSite.dat (CompileError::Geo -> GeoError -> DatError -> BudgetExceeded).
     let config_path = home.path().join("config.yaml");
-    std::fs::File::create(&config_path)
-        .unwrap()
-        .set_len(DEFAULT_RESOURCE_LIMIT + 1)
-        .unwrap();
-    let cfg_err = engine
-        .setup(crate::SetupRequest {
-            source: crate::ProfileSource::Working,
-            selected: Default::default(),
-            options: Default::default(),
-        })
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(cfg_err, crate::Failure::ConfigRejected { .. }),
-        "expected ConfigRejected, got {cfg_err:?}"
-    );
-    assert!(
-        cfg_err.to_string().contains("length limit exceeded"),
-        "{cfg_err}"
-    );
-    assert_eq!(
-        find_budget_exceeded(&cfg_err),
-        Some(BudgetExceeded {
-            limit: DEFAULT_RESOURCE_LIMIT,
-            attempted: DEFAULT_RESOURCE_LIMIT + 1,
-        }),
-        "{cfg_err}"
-    );
-
-    // 3. Host apply rejection on over-budget GeoSite.dat (CompileError::Geo -> GeoError -> DatError -> BudgetExceeded).
     std::fs::write(
         &config_path,
         "rules:\n  - GEOSITE,cn,DIRECT\n  - MATCH,DIRECT\n",

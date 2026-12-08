@@ -87,7 +87,7 @@ enum CompileMode<'s> {
 struct Cx<'e> {
     env: &'e CompileEnv,
     targets: Vec<Box<str>>,
-    target_ids: HashMap<String, u16>,
+    target_ids: HashMap<String, u32>,
     sub_ids: HashMap<&'e str, u32>,
     empty_sub: u32,
     demands: Demands,
@@ -161,11 +161,11 @@ impl<'e> Cx<'e> {
         Ok(handle.clone())
     }
 
-    fn intern(&mut self, target: &str) -> Result<u16, CompileError> {
+    fn intern(&mut self, target: &str) -> Result<u32, CompileError> {
         if let Some(id) = self.target_ids.get(target) {
             return Ok(*id);
         }
-        let id = u16::try_from(self.targets.len()).map_err(|_| CompileError::TooManyTargets)?;
+        let id = u32::try_from(self.targets.len()).map_err(|_| CompileError::TooManyTargets)?;
         self.targets.push(target.into());
         self.target_ids.insert(target.to_string(), id);
         Ok(id)
@@ -268,7 +268,7 @@ fn compile_from<D: Borrow<RuleDef>>(
     let pass_target = targets
         .iter()
         .position(|name| &**name == "PASS")
-        .map(|i| i as u16);
+        .map(|i| i as u32);
     Ok(RouteProgram {
         progs: progs.into_boxed_slice(),
         sub_rule_names: sub_rules.keys().map(|name| name.as_str().into()).collect(),

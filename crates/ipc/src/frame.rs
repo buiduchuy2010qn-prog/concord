@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use concord_proto::MAX_MESSAGE;
+use concord_proto::{MAX_MESSAGE, MAX_REPLY};
 use concord_rpc::{Incoming, MessageChannel, MessageReader, MessageWriter, SendError};
 use tokio::io::{
     AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf, copy, sink,
@@ -108,16 +108,27 @@ async fn dial_local(address: String) -> io::Result<Socket> {
 /// Messages are `u32` little-endian length, then that many bytes of JSON.
 pub struct FramedChannel<T> {
     io: T,
-    max: u64,
+    max_message: u64,
+    max_reply: u64,
 }
 
 impl<T: Connection> FramedChannel<T> {
+    /// The core's end: it reads requests and writes replies.
     pub fn new(io: T) -> Self {
-        Self::with_limit(io, MAX_MESSAGE)
+        FramedChannel {
+            io,
+            max_message: MAX_MESSAGE,
+            max_reply: MAX_REPLY,
+        }
     }
 
+    /// One limit for both directions.
     pub fn with_limit(io: T, max: u64) -> Self {
-        FramedChannel { io, max }
+        FramedChannel {
+            io,
+            max_message: max,
+            max_reply: max,
+        }
     }
 }
 
@@ -140,11 +151,11 @@ impl<T: Connection> MessageChannel for FramedChannel<T> {
         (
             FramedReader {
                 read,
-                max: self.max,
+                max: self.max_message,
             },
             FramedWriter {
                 write,
-                max: self.max,
+                max: self.max_reply,
             },
         )
     }

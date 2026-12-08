@@ -5,7 +5,8 @@ use serde_json::{Map, Value, json};
 use crate::error::ErrorObject;
 use crate::registry::{Kind, METHODS};
 use crate::{
-    DEFAULT_BATCH_MS, DEFAULT_CREDIT, ERROR_KINDS, MAX_BATCH_BYTES, MAX_MESSAGE, PROTOCOL_VERSION,
+    DEFAULT_BATCH_MS, DEFAULT_CREDIT, ERROR_KINDS, MAX_BATCH_BYTES, MAX_MESSAGE, MAX_REPLY,
+    PROTOCOL_VERSION,
 };
 
 type SchemaOf = fn(&mut SchemaGenerator) -> Schema;
@@ -89,6 +90,7 @@ pub fn api_schema() -> Value {
         "version": PROTOCOL_VERSION,
         "limits": {
             "maxMessage": MAX_MESSAGE,
+            "maxReply": MAX_REPLY,
             "maxBatchBytes": MAX_BATCH_BYTES,
             "defaultCredit": DEFAULT_CREDIT,
             "defaultBatchMs": DEFAULT_BATCH_MS,

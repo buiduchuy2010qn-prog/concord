@@ -2,6 +2,7 @@
   "version": 1,
   "limits": {
     "maxMessage": 67108864,
+    "maxReply": 1073741824,
     "maxBatchBytes": 51200,
     "defaultCredit": 4,
     "defaultBatchMs": 16

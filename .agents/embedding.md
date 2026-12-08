@@ -12,7 +12,8 @@ beyond the signatures, and the test that holds each item, is in `behaviour-check
    that way, never on the command line.
 4. The core dials the host, and both ends prove they hold the token (`concord_ipc::initiate` on the core's
    side, `respond` on the host's).
-5. They exchange length-prefixed JSON-RPC frames (little-endian length, 64 MiB limit) until the connection closes.
+5. They exchange length-prefixed JSON-RPC frames (little-endian length; up to 64 MiB from the host and 1 GiB from the
+   core, `limits.maxMessage` and `limits.maxReply` in `schema/api.json`) until the connection closes.
    Closing it stops the core.
 
 ## In-Process (Android)
@@ -57,7 +58,9 @@ answer is queued or its stream ends, and the parameters its admitted requests st
 (target `session`) under its own id and never runs; `$/cancel` and `$/credit` are never refused. A request reusing
 the id of an admitted request still in flight is refused with `invalid_request` and a null id, leaving the first
 untouched. A message above `limits.maxMessage` is answered `payload_too_large` with a null id and the session goes on, over IPC and through
-`concord_send` alike, which does not copy it. These refusals do not wait for the host to read: when its answers are
+`concord_send` alike, which does not copy it. What the core sends is held to the larger reply limit: an answer or an
+event above it is answered or counted as dropped, and a sized method (`usage.take`) keeps its batches within
+`limits.maxMessage`. These refusals do not wait for the host to read: when its answers are
 backed up, the refusal is dropped and the request times out on the host's side.
 
 ## External Controller And State Sync

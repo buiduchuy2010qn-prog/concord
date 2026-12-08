@@ -3,7 +3,7 @@ use std::io::BufReader;
 
 use age::armor::ArmoredReader;
 use age::{Decryptor, Identity, IdentityFile};
-use concord_common::budget::{BudgetExceeded, DEFAULT_RESOURCE_LIMIT, read_to_vec_bounded};
+use concord_common::budget::{BudgetExceeded, read_to_vec_bounded};
 
 use crate::error::{ConfigError, Result};
 
@@ -39,8 +39,10 @@ pub fn verify_secret_key(secret_key: &str) -> Result<()> {
     identities(&[secret_key]).map(|_| ())
 }
 
+/// For a profile, the user's own file, which has no size limit; a downloaded resource takes
+/// [`decrypt_bytes_bounded`].
 pub fn decrypt_bytes<'a>(data: &'a [u8], secret_keys: &[&str]) -> Result<Cow<'a, [u8]>> {
-    decrypt_bytes_bounded(data, secret_keys, DEFAULT_RESOURCE_LIMIT)
+    decrypt_bytes_bounded(data, secret_keys, u64::MAX)
 }
 
 pub fn decrypt_bytes_bounded<'a>(
@@ -80,7 +82,7 @@ pub fn decrypt_bytes_bounded<'a>(
 }
 
 pub fn decrypt_config<'a>(data: &'a [u8], secret_keys: &[&str]) -> Result<Cow<'a, [u8]>> {
-    decrypt_config_bounded(data, secret_keys, DEFAULT_RESOURCE_LIMIT)
+    decrypt_config_bounded(data, secret_keys, u64::MAX)
 }
 
 pub fn decrypt_config_bounded<'a>(
@@ -119,6 +121,13 @@ mod tests {
         assert!(matches!(untouched, Cow::Borrowed(_)));
         assert!(decrypt_bytes(armored.as_bytes(), &[]).is_err());
         assert!(verify_secret_key("not a key").is_err());
+    }
+
+    #[test]
+    fn a_profile_has_no_size_limit() {
+        let profile = vec![b'#'; concord_common::budget::DEFAULT_RESOURCE_LIMIT as usize + 1];
+        assert_eq!(decrypt_config(&profile, &[]).unwrap().len(), profile.len());
+        assert_eq!(decrypt_bytes(&profile, &[]).unwrap().len(), profile.len());
     }
 
     #[test]

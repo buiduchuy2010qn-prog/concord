@@ -91,6 +91,23 @@ fn first_match_keeps_rule_order_across_runs_and_kinds() {
 }
 
 #[test]
+fn targets_past_what_a_u16_numbers_keep_their_names() {
+    let kit = Kit::new();
+    let lines: Vec<String> = (0..70_000)
+        .map(|i| format!("DOMAIN,h{i}.test,node-{i}"))
+        .collect();
+    let rules = lines.iter().map(String::as_str).collect();
+    let program = RouteProgram::compile_lines(&rules, &Default::default(), &kit.env(8))
+        .unwrap_or_else(|err| panic!("{err}"));
+    let last = program.rules().last().map(|(_, target)| target);
+    assert_eq!(last, Some("node-69999"));
+    assert_eq!(
+        accepted(&kit, &program, &Flow::domain("h65536.test")),
+        pick(65536, "node-65536")
+    );
+}
+
+#[test]
 fn skip_continues_inside_a_merged_run() {
     let kit = Kit::new();
     let program = kit.compile(

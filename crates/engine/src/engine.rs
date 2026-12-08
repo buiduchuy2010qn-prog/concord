@@ -365,17 +365,13 @@ impl Engine {
         })
     }
 
-    /// Reads a regular file of at most `limit` bytes inside the home directory for
+    /// Reads a regular file inside the home directory for
     /// [`ProfileSource::File`]. The apply waits for no file under the config guard, and refuses
     /// the file if the home has changed since.
-    pub async fn read_profile_file(
-        &self,
-        path: String,
-        limit: u64,
-    ) -> Result<ProfileFile, Failure> {
+    pub async fn read_profile_file(&self, path: String) -> Result<ProfileFile, Failure> {
         let (home, bytes) = self
             .read_in_home(move |home| {
-                home.read_bounded(&path, limit)
+                home.read_bounded(&path, u64::MAX)
                     .map_err(|source| (path, source))
             })
             .await?;
@@ -389,10 +385,9 @@ impl Engine {
         &self,
         scope: CallerScope,
         path: PathBuf,
-        limit: u64,
     ) -> Result<ProfileFile, Failure> {
         let (home, bytes) = self
-            .read_in_home(move |_| HomeDir::read_scoped(&scope, &path, limit))
+            .read_in_home(move |_| HomeDir::read_scoped(&scope, &path, u64::MAX))
             .await?;
         let bytes = bytes.map_err(|err| Failure::core(err.to_string()))?;
         Ok(ProfileFile { bytes, home })

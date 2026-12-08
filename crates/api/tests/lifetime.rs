@@ -241,7 +241,7 @@ async fn a_refused_reload_from_the_last_lifetime_leaves_the_next_one_as_it_is() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_reload_refuses_a_pipe_and_a_file_over_the_message_limit() {
+async fn a_reload_refuses_a_pipe_and_takes_a_file_of_any_size() {
     let home = tempfile::tempdir().unwrap();
     let (control, _) = standalone();
     init(&control, home.path()).await;
@@ -252,34 +252,36 @@ async fn a_reload_refuses_a_pipe_and_a_file_over_the_message_limit() {
         .unwrap();
     assert!(made.success());
     let huge = home.path().join("huge.yaml");
-    std::fs::File::create(&huge)
-        .unwrap()
-        .set_len(concord_proto::MAX_MESSAGE + 1)
-        .unwrap();
-
-    for (path, reason) in [(&fifo, "open "), (&huge, "limit")] {
-        let reload = timeout(
-            PATIENCE,
-            control.reload_profile_as(
-                Origin::Controller,
-                Reload::Path(path.to_str().unwrap().to_string()),
-            ),
+    let mut text = vec![b'#'; usize::try_from(concord_proto::MAX_MESSAGE).unwrap()];
+    text.extend_from_slice(b"\nrules:\n  - MATCH,DIRECT\n");
+    std::fs::write(&huge, text).unwrap();
+    let reload = |path: &Path| {
+        control.reload_profile_as(
+            Origin::Controller,
+            Reload::Path(path.to_str().unwrap().to_string()),
         )
-        .await;
-        // Lets a read that is still waiting on the pipe end, so a failure does not hang.
-        let _writer = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&fifo);
-        let error = reload.expect("the reload waited for a writer").unwrap_err();
-        assert_eq!(
-            error.data,
-            ErrorData::InvalidParams {
-                path: Some("path".into())
-            },
-            "{error:?}"
-        );
-        assert!(error.message.contains(reason), "{error:?}");
-    }
+    };
+
+    let refused = timeout(PATIENCE, reload(&fifo)).await;
+    // Lets a read that is still waiting on the pipe end, so a failure does not hang.
+    let _writer = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo);
+    let error = refused
+        .expect("the reload waited for a writer")
+        .unwrap_err();
+    assert_eq!(
+        error.data,
+        ErrorData::InvalidParams {
+            path: Some("path".into())
+        },
+        "{error:?}"
+    );
+    assert!(error.message.contains("open "), "{error:?}");
+    timeout(PATIENCE, reload(&huge)).await.unwrap().unwrap();
+    control.set_profile_source(huge.clone());
+    let started = control.reload_profile_as(Origin::Controller, Reload::Started);
+    timeout(PATIENCE, started).await.unwrap().unwrap();
     control.shutdown().await;
 }

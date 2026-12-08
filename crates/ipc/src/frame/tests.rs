@@ -78,6 +78,30 @@ async fn a_truncated_payload_is_an_error_and_a_clean_close_is_none() {
 }
 
 #[tokio::test]
+async fn the_core_end_writes_past_what_it_reads() {
+    let (near, far) = duplex(64 * 1024);
+    let (mut read, mut write) = FramedChannel::new(near).split();
+    let (mut from_core, mut to_core) = tokio::io::split(far);
+    let long = vec![7u8; usize::try_from(MAX_MESSAGE).unwrap() + 1];
+
+    let drained = tokio::spawn(async move {
+        let mut taken = vec![0u8; usize::try_from(MAX_MESSAGE).unwrap() + 5];
+        from_core.read_exact(&mut taken).await.map(|_| ())
+    });
+    assert!(write.send(long.clone()).await.is_ok());
+    drained.await.unwrap().unwrap();
+
+    let sent = tokio::spawn(async move { to_core.write_all(&framed(&long)).await });
+    assert_eq!(
+        read.recv().await.unwrap(),
+        Some(Incoming::Oversized {
+            len: MAX_MESSAGE + 1
+        })
+    );
+    sent.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn an_oversized_message_is_dropped_without_touching_the_wire() {
     let (near, mut far) = duplex(4096);
     let (_, mut write) = halves(near);

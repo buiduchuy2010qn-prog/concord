@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 use crate::dispatch::{Call, Reply, StreamReply, decode, invoke};
 use crate::envelope::{Envelope, error_response, id_key, reply_within, result_room};
 use crate::pump::Pump;
+use crate::server::ServerConfig;
 
 type SerialJob = Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -73,7 +74,7 @@ struct Hello {
 
 pub struct Session<S: ControlService> {
     service: Arc<S>,
-    max_message: u64,
+    limits: ServerConfig,
     outbox: mpsc::Sender<Vec<u8>>,
     admitted: Arc<Mutex<Admitted>>,
     subs: Mutex<HashMap<u64, Arc<Semaphore>>>,
@@ -95,13 +96,13 @@ fn panic_error(panic: Box<dyn std::any::Any + Send>) -> ApiError {
 impl<S: ControlService> Session<S> {
     pub fn new(
         service: Arc<S>,
-        max_message: u64,
+        limits: ServerConfig,
         outbox: mpsc::Sender<Vec<u8>>,
         serial: mpsc::UnboundedSender<SerialJob>,
     ) -> Arc<Self> {
         Arc::new(Session {
             service,
-            max_message,
+            limits,
             outbox,
             admitted: Arc::default(),
             subs: Mutex::new(HashMap::new()),
@@ -116,15 +117,15 @@ impl<S: ControlService> Session<S> {
         self.root.cancel();
     }
 
-    /// Sends the answer to request `id`. One above the message limit goes out as
+    /// Sends the answer to request `id`. One above the reply limit goes out as
     /// `payload_too_large` instead, with a null id when `id` leaves that no room, and `false`
     /// says so.
     async fn send(&self, id: &str, outcome: Result<&[u8], &ApiError>) -> bool {
-        let reply = reply_within(id, outcome, self.max_message);
+        let reply = reply_within(id, outcome, self.limits.max_reply);
         let fits = reply.is_some();
         let reply = reply.unwrap_or_else(|| {
-            let error = ApiError::payload_too_large(self.max_message);
-            reply_within(id, Err(&error), self.max_message)
+            let error = ApiError::payload_too_large(self.limits.max_reply);
+            reply_within(id, Err(&error), self.limits.max_reply)
                 .unwrap_or_else(|| error_response(None, &error))
         });
         let _ = self.outbox.send(reply).await;
@@ -140,10 +141,10 @@ impl<S: ControlService> Session<S> {
     }
 
     pub fn oversized(&self, len: u64) -> Vec<u8> {
-        let mut error = ApiError::payload_too_large(self.max_message);
+        let mut error = ApiError::payload_too_large(self.limits.max_message);
         error.message = format!(
             "a message of {len} bytes is larger than {}",
-            self.max_message
+            self.limits.max_message
         );
         error_response(None, &error)
     }
@@ -234,7 +235,9 @@ impl<S: ControlService> Session<S> {
             tasks.spawn(async move { session.settle(request, outcome).await });
             return None;
         }
-        let room = result_room(&request.id, self.max_message);
+        // A sized method splits its answer into batches, which stay as small as a request.
+        let batch = self.limits.max_message.min(self.limits.max_reply);
+        let room = result_room(&request.id, batch);
         let Some(call) = invoke(self.service.clone(), name, envelope.params, room) else {
             drop(input);
             let error = ApiError::unsupported_method(name);
@@ -278,7 +281,7 @@ impl<S: ControlService> Session<S> {
             let charged = admitted
                 .input
                 .checked_add(bytes)
-                .filter(|&total| total <= self.max_message);
+                .filter(|&total| total <= self.limits.max_message);
             let Some(charged) = charged else {
                 return Err((id, Refusal::Full));
             };
@@ -360,7 +363,7 @@ impl<S: ControlService> Session<S> {
             server: info.server,
             platform: info.platform,
             limits: Limits {
-                max_message: self.max_message,
+                max_message: self.limits.max_message,
                 max_batch_bytes: MAX_BATCH_BYTES,
             },
             methods,
@@ -460,7 +463,7 @@ impl<S: ControlService> Session<S> {
                 .max_batch_bytes
                 .map_or(MAX_BATCH_BYTES, |bytes| bytes.clamp(1, MAX_BATCH_BYTES))
                 as usize,
-            max_message: usize::try_from(self.max_message).unwrap_or(usize::MAX),
+            max_reply: usize::try_from(self.limits.max_reply).unwrap_or(usize::MAX),
             token: request.token.clone(),
             outbox: self.outbox.clone(),
         };
@@ -527,7 +530,7 @@ mod tests {
     async fn finished_request_tasks_are_reaped_while_the_connection_lives() {
         let (outbox, mut sink) = mpsc::channel(8);
         let (serial, _jobs) = mpsc::unbounded_channel();
-        let session = Session::new(Arc::new(Bare), 1 << 20, outbox, serial);
+        let session = Session::new(Arc::new(Bare), ServerConfig::default(), outbox, serial);
         let mut tasks = JoinSet::new();
         let hello = r#"{"jsonrpc":"2.0","id":0,"method":"core.hello","params":{"protocol":{"min":1,"max":1},"client":{"name":"t","version":"0"}}}"#;
         assert!(session.handle(hello.as_bytes(), &mut tasks).is_none());

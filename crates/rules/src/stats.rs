@@ -69,7 +69,7 @@ fn now_unix_secs() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-fn is_barrier_op(prog: &Prog, op: &Op, pass_target: Option<u16>) -> bool {
+fn is_barrier_op(prog: &Prog, op: &Op, pass_target: Option<u32>) -> bool {
     match *op {
         Op::Leaf { idx, node } => {
             (pass_target.is_some() && prog.table.target(idx) == pass_target)
@@ -89,7 +89,7 @@ pub(crate) fn op_bounds(prog: &Prog, op: &Op) -> Option<(u32, u32)> {
     }
 }
 
-fn for_each_segment(prog: &Prog, pass_target: Option<u16>, mut visit: impl FnMut(u32, u32)) {
+fn for_each_segment(prog: &Prog, pass_target: Option<u32>, mut visit: impl FnMut(u32, u32)) {
     let mut seg_start = 0u32;
     let mut seg_end = 0u32;
     for op in prog.ops.iter() {
@@ -115,7 +115,7 @@ fn for_each_segment(prog: &Prog, pass_target: Option<u16>, mut visit: impl FnMut
     }
 }
 
-fn find_segment_bounds(prog: &Prog, pass_target: Option<u16>, idx: u32) -> Option<(u32, u32)> {
+fn find_segment_bounds(prog: &Prog, pass_target: Option<u32>, idx: u32) -> Option<(u32, u32)> {
     let mut found = None;
     for_each_segment(prog, pass_target, |start, end| {
         if found.is_none() && idx >= start && idx < end {
@@ -274,7 +274,7 @@ impl RuleStats {
     pub(crate) fn set_disabled(
         &self,
         prog: &Prog,
-        pass_target: Option<u16>,
+        pass_target: Option<u32>,
         updates: impl IntoIterator<Item = (usize, bool)>,
     ) -> bool {
         let mut state_map = lock(&self.disable_state);
@@ -332,7 +332,7 @@ impl RuleStats {
         changed
     }
 
-    pub(crate) fn snapshot(&self, prog: &Prog, pass_target: Option<u16>) -> Vec<RuleActivity> {
+    pub(crate) fn snapshot(&self, prog: &Prog, pass_target: Option<u32>) -> Vec<RuleActivity> {
         let state_map = lock(&self.disable_state);
         let mut out = vec![RuleActivity::default(); self.counts.len()];
         for_each_segment(prog, pass_target, |start, end| {
@@ -397,7 +397,7 @@ pub(crate) struct Track<'a> {
     stats: &'a RuleStats,
     pub(crate) count: bool,
     has_disabled: bool,
-    pass_target: Option<u16>,
+    pass_target: Option<u32>,
     pub(crate) encoded_now: u32,
     pub(crate) seg_start: u32,
     miss_from: u32,
@@ -408,7 +408,7 @@ impl<'a> Track<'a> {
     pub(crate) fn new(
         stats: &'a RuleStats,
         count: bool,
-        pass_target: Option<u16>,
+        pass_target: Option<u32>,
         cached: u32,
         seg_start: u32,
     ) -> Self {

@@ -130,6 +130,7 @@ async fn connect(limit: Option<u64>) -> Core {
             control,
             ServerConfig {
                 max_message: limit.unwrap_or(concord_proto::MAX_MESSAGE),
+                max_reply: limit.unwrap_or(concord_proto::MAX_REPLY),
             },
         );
         server.serve(channel).await;

@@ -203,6 +203,13 @@ async fn a_batch_is_taken_again_until_acked_whichever_session_asks() {
 
 const LIMIT: u64 = 8 * 1024;
 
+fn limited() -> ServerConfig {
+    ServerConfig {
+        max_message: LIMIT,
+        max_reply: LIMIT,
+    }
+}
+
 fn through(node: &str) -> String {
     format!(
         "hosts:\n  '*.usage.test': 127.0.0.1\n\
@@ -228,7 +235,7 @@ async fn a_name_goes_only_when_its_whole_reply_is_over_the_limit() {
     for (length, named) in [(fills, true), (fills + 1, false)] {
         let node = "n".repeat(length);
         let profile = format!("find-process-mode: off\n{}", through(&node));
-        let (core, mut host) = Core::start(ServerConfig { max_message: LIMIT }, &profile).await;
+        let (core, mut host) = Core::start(limited(), &profile).await;
         assert_eq!(host.done("usage.take", json!({})).await, empty());
         core.ping("a.usage.test").await;
 
@@ -252,11 +259,7 @@ async fn a_name_goes_only_when_its_whole_reply_is_over_the_limit() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_taken_batch_comes_again_to_a_reply_that_just_holds_it() {
-    let (core, mut host) = Core::start(
-        ServerConfig { max_message: LIMIT },
-        "rules:\n  - MATCH,DIRECT\n",
-    )
-    .await;
+    let (core, mut host) = Core::start(limited(), "rules:\n  - MATCH,DIRECT\n").await;
     // Leaves a reply room for the empty batch, though not for the head of a taken one.
     let longest = json!("i".repeat(LIMIT as usize - 59));
     let reply = host.exchange(longest, "usage.take", json!({})).await;
@@ -275,11 +278,7 @@ async fn a_taken_batch_comes_again_to_a_reply_that_just_holds_it() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_long_request_id_leaves_its_batch_less_room() {
-    let (core, mut host) = Core::start(
-        ServerConfig { max_message: LIMIT },
-        &through(&"n".repeat(1500)),
-    )
-    .await;
+    let (core, mut host) = Core::start(limited(), &through(&"n".repeat(1500))).await;
     assert_eq!(host.done("usage.take", json!({})).await, empty());
     for name in [
         "a.usage.test",
@@ -299,11 +298,33 @@ async fn a_long_request_id_leaves_its_batch_less_room() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_keeps_to_a_request_though_a_reply_may_be_larger() {
+    let config = ServerConfig {
+        max_message: LIMIT,
+        ..ServerConfig::default()
+    };
+    let (core, mut host) = Core::start(config, &through(&"n".repeat(5000))).await;
+    assert_eq!(host.done("usage.take", json!({})).await, empty());
+    for name in ["a.usage.test", "b.usage.test", "c.usage.test"] {
+        core.ping(name).await;
+    }
+
+    let batch = host.done("usage.take", json!({})).await;
+
+    assert_eq!(
+        batch["entries"].as_array().map(Vec::len),
+        Some(1),
+        "{batch}"
+    );
+    core.control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn batches_are_cut_to_what_this_servers_reply_to_this_id_holds() {
     // More than half the limit, so one entry fills most of a reply and two never fit.
     let node = "n".repeat(5000);
     let hosts = ["a.usage.test", "b.usage.test", "c.usage.test"];
-    let (core, mut host) = Core::start(ServerConfig { max_message: LIMIT }, &through(&node)).await;
+    let (core, mut host) = Core::start(limited(), &through(&node)).await;
     assert_eq!(host.done("usage.take", json!({})).await, empty());
     for name in hosts {
         core.ping(name).await;

@@ -70,8 +70,12 @@ pub(crate) async fn compile_rule_set(
     .await?
 }
 
+/// A profile is the user's own file and is read whole.
 pub(crate) fn read_file(scope: &CallerScope, path: &str) -> Result<Vec<u8>, Failure> {
-    let limit = concord_common::budget::DEFAULT_RESOURCE_LIMIT;
+    read_within(scope, path, u64::MAX)
+}
+
+fn read_within(scope: &CallerScope, path: &str, limit: u64) -> Result<Vec<u8>, Failure> {
     HomeDir::read_scoped(scope, path, limit).map_err(|source| Failure::Open {
         path: path.to_string(),
         source,
@@ -189,7 +193,11 @@ pub async fn merge_profile(
 }
 
 pub async fn dump_rule_set(scope: CallerScope, path: String) -> Result<String, Failure> {
-    let bytes = read_file(&scope, &path)?;
+    let bytes = read_within(
+        &scope,
+        &path,
+        concord_common::budget::DEFAULT_RESOURCE_LIMIT,
+    )?;
     on_parse_stack(move || concord_rules::dump_mrs(&bytes))
         .await?
         .map_err(|errors| Failure::core(errors.join("\n")))
@@ -343,6 +351,30 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn a_profile_of_any_size_is_read_and_a_rule_set_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.yaml");
+        let mut text = vec![b'#'; concord_common::budget::DEFAULT_RESOURCE_LIMIT as usize];
+        text.extend_from_slice(b"\nmode: rule\n");
+        std::fs::write(&path, text).unwrap();
+        let path = path.to_string_lossy().into_owned();
+
+        let refused = validate_config(
+            CallerScope::Standalone,
+            path.clone(),
+            LoadContext::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(refused, None);
+        let rule_set = dump_rule_set(CallerScope::Standalone, path)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(rule_set.contains("length limit exceeded"), "{rule_set}");
     }
 
     #[test]

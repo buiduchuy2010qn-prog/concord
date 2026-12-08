@@ -2,7 +2,7 @@ use std::io::Write;
 use std::sync::Arc;
 
 use concord_api::ControlService;
-use concord_proto::MAX_MESSAGE;
+use concord_proto::{MAX_MESSAGE, MAX_REPLY};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -14,13 +14,17 @@ const OUTBOX_DEPTH: usize = 16;
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
+    /// The largest message taken from the peer.
     pub max_message: u64,
+    /// The largest message sent to it.
+    pub max_reply: u64,
 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
         ServerConfig {
             max_message: MAX_MESSAGE,
+            max_reply: MAX_REPLY,
         }
     }
 }
@@ -98,12 +102,7 @@ impl<S: ControlService> Server<S> {
         let (mut reader, writer) = channel.split();
         let (outbox, outgoing) = mpsc::channel(OUTBOX_DEPTH);
         let (serial, mut queue) = mpsc::unbounded_channel();
-        let session = Session::new(
-            self.service.clone(),
-            self.config.max_message,
-            outbox,
-            serial,
-        );
+        let session = Session::new(self.service.clone(), self.config.clone(), outbox, serial);
         let broken = CancellationToken::new();
         let mut tasks = JoinSet::new();
         tasks.spawn(write_loop(writer, outgoing, broken.clone()));

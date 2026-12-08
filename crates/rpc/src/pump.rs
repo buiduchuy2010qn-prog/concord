@@ -16,7 +16,7 @@ pub struct Pump {
     pub credit: Arc<Semaphore>,
     pub batch_window: Duration,
     pub batch_bytes: usize,
-    pub max_message: usize,
+    pub max_reply: usize,
     pub token: CancellationToken,
     pub outbox: mpsc::Sender<Vec<u8>>,
 }
@@ -44,7 +44,7 @@ impl Pump {
         let mut seq = 0u64;
         // The envelope at its widest, so a batch held under `room` always fits one message.
         let envelope = notification("$/event", &event_params(self.sub, u64::MAX, &[], u64::MAX));
-        let room = self.max_message.saturating_sub(envelope.len());
+        let room = self.max_reply.saturating_sub(envelope.len());
         let mut held: Option<Step> = None;
         loop {
             let permit = tokio::select! {

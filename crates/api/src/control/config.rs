@@ -6,8 +6,8 @@ use concord_engine::{
     ControllerCors, Failure, IpCidr, LifeTicket, OnCommitted, Outcome, ProfileSource, SetupRequest,
     TunPatch as EngineTunPatch, UpdateRequest, ops,
 };
+use concord_proto::ApiError;
 use concord_proto::types::*;
-use concord_proto::{ApiError, MAX_MESSAGE};
 use serde_json::Value;
 
 use super::{Control, ControllerSettings, core_error, data_error};
@@ -77,7 +77,7 @@ impl Control {
                 }
                 let file = self
                     .engine
-                    .read_profile_file(path, MAX_MESSAGE)
+                    .read_profile_file(path)
                     .await
                     .map_err(|failure| ApiError::invalid_field("path", failure.to_string()))?;
                 ProfileSource::File(file)
@@ -85,7 +85,7 @@ impl Control {
             Reload::Started => match started {
                 Some(path) => ProfileSource::File(
                     self.engine
-                        .read_started_file(self.read_scope(), path, MAX_MESSAGE)
+                        .read_started_file(self.read_scope(), path)
                         .await
                         .map_err(|failure| ApiError::internal(failure.to_string()))?,
                 ),
