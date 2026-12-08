@@ -362,10 +362,11 @@ impl Session {
     }
 
     fn key_lock(&self, key: &PoolKey) -> Arc<tokio::sync::Mutex<()>> {
-        lock(&self.key_locks)
-            .entry(key.clone())
-            .or_default()
-            .clone()
+        let mut locks = lock(&self.key_locks);
+        match locks.get(key) {
+            Some(held) => held.clone(),
+            None => locks.entry(key.clone()).or_default().clone(),
+        }
     }
 
     fn take_ready(&self, key: &PoolKey, http1: bool) -> Option<Ready> {
@@ -456,12 +457,12 @@ impl Session {
     }
 
     /// An HTTP/1 connection goes back once its response head is in.
-    pub fn give_back(&self, key: &PoolKey, conn: UpConn) {
+    pub fn give_back(&self, key: PoolKey, conn: UpConn) {
         if conn.is_h2() || conn.closed() {
             return;
         }
         let mut pool = lock(&self.pool);
-        let entries = pool.entry(key.clone()).or_default();
+        let entries = pool.entry(key).or_default();
         entries.retain(|other| !other.closed());
         if entries.iter().filter(|other| !other.is_h2()).count() < MAX_IDLE_PER_HOST {
             entries.push(conn);

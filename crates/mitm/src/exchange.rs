@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -115,26 +116,14 @@ impl OutRequest {
     }
 }
 
-/// What the response phase needs to know of the request that was sent.
+/// What the response phase needs to know of the request that was sent. The head its
+/// connection took (`headers`, `host`, `version`) is filled in only when asked for.
 pub(crate) struct Sent {
     pub method: Method,
     pub url: TargetUrl,
     pub headers: HeaderMap,
     pub host: String,
     pub version: &'static str,
-}
-
-impl Sent {
-    /// The request about to go out; sending it fills in the head its connection takes.
-    fn of(out: &OutRequest) -> Sent {
-        Sent {
-            method: out.method.clone(),
-            url: out.url.clone(),
-            headers: HeaderMap::new(),
-            host: String::new(),
-            version: "",
-        }
-    }
 }
 
 /// Keeps `Content-Length` true to the body, which has a length only when it is known.
@@ -344,14 +333,14 @@ fn reject_response(action: UrlAction) -> (StatusCode, HeaderMap, Vec<u8>) {
 
 impl Session {
     fn request_url(&self, parts: &http::request::Parts, host: &str) -> Option<TargetUrl> {
-        let authority = if let Some(authority) = parts.uri.authority() {
-            authority.as_str().to_string()
+        let authority: Cow<'_, str> = if let Some(authority) = parts.uri.authority() {
+            authority.as_str().into()
         } else if !host.is_empty() {
-            host.to_string()
+            host.into()
         } else if self.flow.port == default_port(self.https()) {
-            self.host.clone()
+            self.host.as_str().into()
         } else {
-            format!("{}:{}", self.host, self.flow.port)
+            format!("{}:{}", self.host, self.flow.port).into()
         };
         let path = parts.uri.path_and_query().map_or("/", |pq| pq.as_str());
         TargetUrl::from_request(self.https(), &authority, path)
@@ -470,8 +459,8 @@ impl Session {
     ) -> Option<(StatusCode, HeaderMap, LocalBody)> {
         if self.rewrite_request_headers(out, target, scan) {
             *scan = self.core.config.rules.scan_request(&out.url.raw);
+            target.url = out.url.clone();
         }
-        target.url = out.url.clone();
         let answer = if scan.url_rewrites.is_empty() && scan.map_locals.is_empty() {
             None
         } else {
@@ -637,15 +626,15 @@ impl Session {
             let res = local_response(answer.status, answer.headers, carried);
             (res.map(|body| self.exchange_body(body, None)), None)
         } else {
-            let mut sent = Sent::of(&out);
-            let reads = resp_plan.needs_sent_headers.then_some(&mut sent);
-            let (response, upstream_upgrade) = match self.round_trip(out, &target, reads).await {
-                Ok(reply) => reply,
-                Err(_) if target.past_limit() => {
-                    return Err(aborted(&cap, "the request body is past the limit"));
-                }
-                Err(unsent) => return self.unsent(unsent, &parts.method, &cap, guard),
-            };
+            let reads = resp_plan.needs_sent_headers;
+            let (response, upstream_upgrade, sent) =
+                match self.round_trip(out, &target, reads).await {
+                    Ok(reply) => reply,
+                    Err(_) if target.past_limit() => {
+                        return Err(aborted(&cap, "the request body is past the limit"));
+                    }
+                    Err(unsent) => return self.unsent(unsent, &parts.method, &cap, guard),
+                };
             let (mut head, incoming) = response.into_parts();
             // HTTP/2 gives a 304's representation length as the size of the body it lacks.
             let (incoming, length) = if has_response_body(&sent.method, head.status) {

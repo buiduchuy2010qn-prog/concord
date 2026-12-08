@@ -128,9 +128,11 @@ pub(crate) fn text(map: &HeaderMap, name: impl http::header::AsHeaderName) -> &s
 }
 
 pub(crate) fn is_grpc(map: &HeaderMap) -> bool {
+    const PREFIX: &[u8] = b"application/grpc";
     text(map, http::header::CONTENT_TYPE)
-        .to_ascii_lowercase()
-        .starts_with("application/grpc")
+        .as_bytes()
+        .get(..PREFIX.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(PREFIX))
 }
 
 const HOP_BY_HOP: [&str; 7] = [
@@ -176,6 +178,17 @@ pub(crate) fn remove_hop_by_hop(map: &mut HeaderMap) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grpc_is_told_by_the_start_of_the_content_type_in_any_case() {
+        let is = |value: &'static str| {
+            let value = HeaderValue::from_static(value);
+            is_grpc(&HeaderMap::from_iter([(http::header::CONTENT_TYPE, value)]))
+        };
+        assert!(is("application/grpc") && is("Application/gRPC-Web+proto"));
+        assert!(!is("application/grp") && !is("application/json") && !is(""));
+        assert!(!is_grpc(&HeaderMap::new()));
+    }
 
     #[test]
     fn a_head_reads_back_as_it_was_written() {

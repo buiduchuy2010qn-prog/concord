@@ -481,6 +481,17 @@ pub(crate) async fn collect_body(
     // The wire bytes stay in one buffer, so that no list of frames grows with them. A prefix
     // is already charged and its allocation is taken over.
     let mut wire = Vec::from(std::mem::take(&mut source.head));
+    if let Some(declared) = source
+        .length
+        .and_then(|length| usize::try_from(length).ok())
+        .filter(|declared| (wire.len()..=cap).contains(declared))
+    {
+        // Only within the lease: a length past it, as an encoded body may declare, is charged
+        // step by step as its bytes arrive.
+        reserve_charged(&mut wire, declared, cap, |total| {
+            total <= source.lease.accounted()
+        });
+    }
     while let Some(data) = std::future::poll_fn(|cx| source.poll_data(cx)).await? {
         if !append(&mut wire, &data, cap, 0, &mut source.lease) {
             source.overflow = Some(data);

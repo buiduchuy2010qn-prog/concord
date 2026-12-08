@@ -103,7 +103,6 @@ impl Session {
     ) -> ResponsePlan {
         let rules = &self.core.config.rules;
         let max_body = self.core.config.limits.max_body_size;
-        let address = out.url.raw.clone();
         let (mock, body_rules, script) =
             if scan.request_mocks.is_empty() && scan.bodies.is_empty() && scan.scripts.is_empty() {
                 (None, Vec::new(), None)
@@ -111,9 +110,9 @@ impl Session {
                 let request = || request_text(out, target.version);
                 let heads = Heads::new(Some(&request), None);
                 (
-                    rules.request_mock_from(scan, &address, &heads),
-                    rules.request_body_rewrites_from(scan, &address, &heads),
-                    rules.request_script_from(scan, &address, &heads),
+                    rules.request_mock_from(scan, &out.url.raw, &heads),
+                    rules.request_body_rewrites_from(scan, &out.url.raw, &heads),
+                    rules.request_script_from(scan, &out.url.raw, &heads),
                 )
             };
         if let Some(mock) = mock {
@@ -345,10 +344,10 @@ impl Session {
         &self,
         out: OutRequest,
         target: &Target,
-        sent: Option<&mut Sent>,
-    ) -> Result<(Response<Incoming>, Option<OnUpgrade>), Unsent> {
+        keep_head: bool,
+    ) -> Result<(Response<Incoming>, Option<OnUpgrade>, Sent), Unsent> {
         let routed = self.route_request(&out, target).await?;
-        self.send_upstream(out, target, routed, sent)
+        self.send_upstream(out, target, routed, keep_head)
             .await
             .map_err(|err| Unsent::Failed(err.to_string()))
     }
@@ -360,22 +359,30 @@ impl Session {
         out: OutRequest,
         target: &Target,
         mut routed: Option<Routed>,
-        mut sent: Option<&mut Sent>,
-    ) -> io::Result<(Response<Incoming>, Option<OnUpgrade>)> {
+        keep_head: bool,
+    ) -> io::Result<(Response<Incoming>, Option<OnUpgrade>, Sent)> {
+        let OutRequest {
+            method,
+            headers,
+            host,
+            url,
+            body,
+            ..
+        } = out;
         let key = PoolKey {
-            https: out.url.https,
-            host: out.url.host.to_ascii_lowercase(),
-            port: out.url.port,
+            https: url.https,
+            host: url.host.to_ascii_lowercase(),
+            port: url.port,
             route: routed
                 .as_ref()
                 .and_then(|routed| routed.route.as_ref())
                 .map(|route| route.chain.clone()),
         };
         let cap = &target.cap;
-        let authority = out.host_header();
-        let path = out.url.path_and_query.clone();
-        let https = out.url.https;
-        let mut request = build_request(out, target.http1)?;
+        let authority = host.unwrap_or_else(|| url.authority.clone());
+        let mut sent_headers = HeaderMap::new();
+        let mut sent_version = "";
+        let mut request = build_request(method.clone(), headers, body, target.http1)?;
         if cap.is_some() && !hyper::body::Body::is_end_stream(request.body()) {
             let kept = cap.clone();
             let keep = Box::new(move |data: &Bytes| kept.keep_request(data));
@@ -386,16 +393,21 @@ impl Session {
             let (mut conn, reused) = self
                 .connection_for(&key, target.http1, cap, routed.as_mut())
                 .await?;
-            adapt(&mut request, conn.is_h2(), https, &authority, &path)?;
+            adapt(
+                &mut request,
+                conn.is_h2(),
+                url.https,
+                &authority,
+                &url.path_and_query,
+            )?;
             // Each attempt records anew: the one that succeeds may speak another protocol.
-            if cap.is_some() || sent.is_some() {
+            if cap.is_some() || keep_head {
                 let mut headers = request.headers().clone();
                 headers.remove(HOST);
                 cap.sent(|| with_host(&headers, &authority));
-                if let Some(sent) = sent.as_deref_mut() {
-                    sent.headers = headers;
-                    sent.host.clone_from(&authority);
-                    sent.version = version_text(request.version());
+                if keep_head {
+                    sent_headers = headers;
+                    sent_version = version_text(request.version());
                 }
             }
             let answered = match &mut conn.sender {
@@ -410,9 +422,16 @@ impl Session {
                     let upgrade = (response.status() == StatusCode::SWITCHING_PROTOCOLS)
                         .then(|| hyper::upgrade::on(&mut response));
                     if upgrade.is_none() {
-                        self.give_back(&key, conn);
+                        self.give_back(key, conn);
                     }
-                    return Ok((response, upgrade));
+                    let sent = Sent {
+                        method,
+                        url,
+                        headers: sent_headers,
+                        host: if keep_head { authority } else { String::new() },
+                        version: sent_version,
+                    };
+                    return Ok((response, upgrade, sent));
                 }
                 Err(mut err) => match err.take_message() {
                     Some(returned) if reused && attempt == 0 => {
@@ -562,21 +581,25 @@ fn keep_framing(from: &HeaderMap, to: &mut HeaderMap) {
     }
 }
 
-/// The request `out` describes; `adapt` fits it, URI and `Host` included, to the connection it
+/// The request to send; `adapt` fits it, URI and `Host` included, to the connection it
 /// goes out on.
-fn build_request(out: OutRequest, upgrading: bool) -> io::Result<Request<Body>> {
-    let mut headers = out.headers;
+fn build_request(
+    method: Method,
+    mut headers: HeaderMap,
+    body: ExchangeBody,
+    upgrading: bool,
+) -> io::Result<Request<Body>> {
     let upgrade_type = text(&headers, UPGRADE).to_string();
     remove_hop_by_hop(&mut headers);
-    finalize_outbound_headers(&mut headers, &out.body);
+    finalize_outbound_headers(&mut headers, &body);
     if upgrading && !upgrade_type.is_empty() {
         headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
         if let Ok(value) = HeaderValue::from_str(&upgrade_type) {
             headers.insert(UPGRADE, value);
         }
     }
-    let mut request = Request::new(out.body.into_body(&headers));
-    *request.method_mut() = out.method;
+    let mut request = Request::new(body.into_body(&headers));
+    *request.method_mut() = method;
     *request.headers_mut() = headers;
     Ok(request)
 }

@@ -562,6 +562,19 @@ async fn a_first_frame_past_the_limit_leaves_nothing_charged() {
     assert_eq!(pool.used(), 0);
 }
 
+#[tokio::test]
+async fn a_declared_length_past_the_lease_takes_no_more_of_the_pool_before_its_bytes() {
+    let pool = BodyPool::new(4096);
+    let lease = BodyLease::from_permit(pool.try_acquire(8).unwrap());
+    let none = http_body_util::StreamBody::new(futures_util::stream::pending::<
+        io::Result<Frame<Bytes>>,
+    >());
+    let source = ResumedBody::stream(none.boxed_unsync(), Some(1024), lease);
+    let mut read = std::pin::pin!(collect_body(source, 4096, Coding::Gzip));
+    assert!(futures_util::FutureExt::now_or_never(read.as_mut()).is_none());
+    assert_eq!(pool.used(), 8);
+}
+
 #[test]
 fn an_append_past_the_cap_changes_nothing() {
     let pool = BodyPool::new(64);
