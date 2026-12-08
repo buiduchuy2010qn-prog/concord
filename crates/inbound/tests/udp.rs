@@ -31,7 +31,10 @@ async fn associate(addr: SocketAddr) -> (TcpStream, SocketAddr) {
 }
 
 async fn client_socket() -> UdpSocket {
-    UdpSocket::bind("127.0.0.1:0").await.unwrap()
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    // Some tests send to a port with no UDP socket, which Windows reports on the next receive.
+    concord_platform::prepare_udp_socket(&socket2::SockRef::from(&socket)).unwrap();
+    socket
 }
 
 async fn recv(socket: &UdpSocket) -> Vec<u8> {

@@ -8,6 +8,11 @@ use tokio::net::UdpSocket;
 use tokio::runtime::Builder;
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "mio reports a Windows socket writable again each time a drained read re-arms it, \
+              and that driver turn wakes no task, so it counts like the self-notify looked for"
+)]
 #[expect(
     clippy::disallowed_methods,
     reason = "loopback UDP sockets in scheduler regression test"

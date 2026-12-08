@@ -239,24 +239,26 @@ async fn records_written(version: &'static SupportedProtocolVersion, whole: bool
     .await;
     let handshake = lock(&sent).len();
     let data = pattern(200_000);
-    let mut expected = Vec::new();
-    for write in [&data[..5], &data[..], &data[..3000], &data[..16_385]] {
-        client.write_all(write).await.unwrap();
-        client.flush().await.unwrap();
-        expected.extend_from_slice(write);
-    }
+    let writes = [&data[..5], &data[..], &data[..3000], &data[..16_385]];
     let head = [9u8; 58];
     let body = [8u8; 1400];
-    let mut slices = [IoSlice::new(&head), IoSlice::new(&body)];
-    let mut left: &mut [IoSlice<'_>] = &mut slices;
-    while !left.is_empty() {
-        let n = client.write_vectored(left).await.unwrap();
-        IoSlice::advance_slices(&mut left, n);
-    }
-    client.flush().await.unwrap();
-    expected.extend_from_slice(&head);
-    expected.extend_from_slice(&body);
-    assert!(receive(&mut server, expected.len()).await == expected);
+    let expected = [&writes.concat()[..], &head, &body].concat();
+    let writing = async {
+        for write in writes {
+            client.write_all(write).await.unwrap();
+            client.flush().await.unwrap();
+        }
+        let mut slices = [IoSlice::new(&head), IoSlice::new(&body)];
+        let mut left: &mut [IoSlice<'_>] = &mut slices;
+        while !left.is_empty() {
+            let n = client.write_vectored(left).await.unwrap();
+            IoSlice::advance_slices(&mut left, n);
+        }
+        client.flush().await.unwrap();
+    };
+    // Windows loopback buffers less than this script, so the peer has to read while it is written.
+    let ((), received) = tokio::join!(writing, receive(&mut server, expected.len()));
+    assert!(received == expected);
 
     let wire = lock(&sent);
     let mut lengths = Vec::new();

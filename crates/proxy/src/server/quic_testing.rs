@@ -235,7 +235,10 @@ pub(super) fn client_endpoint(bind: SocketAddr, alpn: &[u8]) -> quinn::Endpoint 
     let config = quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap(),
     ));
-    let mut endpoint = quinn::Endpoint::client(bind).unwrap();
+    // `Endpoint::client` makes an IPv6 socket dual-stack, which Windows refuses on a loopback address.
+    let socket = std::net::UdpSocket::bind(bind).unwrap();
+    let runtime = Arc::new(quinn::TokioRuntime);
+    let mut endpoint = quinn::Endpoint::new(Default::default(), None, socket, runtime).unwrap();
     endpoint.set_default_client_config(config);
     endpoint
 }
