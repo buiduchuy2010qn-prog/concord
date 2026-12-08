@@ -24,6 +24,31 @@ use crate::wire::{
 };
 use rate::{Delivery, Stamp};
 
+/// A reset for the peer: a connection's own, or the answer to a segment it cannot take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reset {
+    /// RFC 9293 §3.10.4 ABORT.
+    Abort { seq: Seq, ack: Seq },
+    /// The answer to a segment that cannot be taken, RFC 9293 §3.10.7.1.
+    Reply { seq: Seq, ack: Option<Seq> },
+}
+
+impl Reset {
+    pub fn reply(seg: &TcpSegment<'_>) -> Reset {
+        if seg.has(FLAG_ACK) {
+            Reset::Reply {
+                seq: Seq(seg.ack),
+                ack: None,
+            }
+        } else {
+            Reset::Reply {
+                seq: Seq(0),
+                ack: Some(Seq(seg.seq) + seg.seq_len()),
+            }
+        }
+    }
+}
+
 /// Where the stack writes the packets it sends.
 pub trait Egress {
     /// Builds one packet: `build` gets a buffer of at least the MTU and returns the packet's
@@ -260,7 +285,7 @@ pub(crate) struct Tcb {
     last_recv: u64,
     backoff: u32,
     retries: u32,
-    reset_pending: bool,
+    reset: Option<Reset>,
     sack_scratch: Vec<(Seq, Seq)>,
 }
 
@@ -391,7 +416,7 @@ impl Tcb {
             last_recv: now,
             backoff: 0,
             retries: 0,
-            reset_pending: false,
+            reset: None,
             sack_scratch: Vec::with_capacity(MAX_SACK_BLOCKS),
         }
     }
@@ -575,16 +600,18 @@ impl Tcb {
     /// connection that timed out.
     pub fn abort(&mut self, state: &mut SharedState, wakes: &mut Wakes, kind: io::ErrorKind) {
         if self.state != State::Closed && self.state != State::SynSent {
-            self.reset_pending = true;
+            self.reset = Some(Reset::Abort {
+                seq: self.snd_nxt,
+                ack: self.rcv_nxt,
+            });
         }
         self.close(state, wakes, Some(kind));
     }
 
-    pub fn take_reset(&mut self) -> Option<(SocketAddr, SocketAddr, Seq, Seq)> {
-        if !std::mem::take(&mut self.reset_pending) {
-            return None;
-        }
-        Some((self.local, self.remote, self.snd_nxt, self.rcv_nxt))
+    pub fn take_reset(&mut self) -> Option<(SocketAddr, SocketAddr, Reset)> {
+        self.reset
+            .take()
+            .map(|reset| (self.local, self.remote, reset))
     }
 
     #[allow(
@@ -709,7 +736,7 @@ impl Tcb {
     ) -> bool {
         if seg.has(FLAG_ACK) && (Seq(seg.ack).le(self.iss) || Seq(seg.ack).gt(self.snd_nxt)) {
             if !seg.has(FLAG_RST) {
-                self.reset_pending = true;
+                self.reset = Some(Reset::reply(seg));
             }
             return false;
         }

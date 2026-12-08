@@ -26,7 +26,6 @@ use crate::tcp::{Egress, Output, Tcb, TcpConfig, Wakes};
 use crate::wire::{DropReason, IpView, TcpSegment, parse_tcp};
 
 pub use arrival::TcpArrival;
-use arrival::send_rst_raw;
 use inline::InlineSlot;
 
 /// What the host decides for a new connection's SYN.
@@ -52,7 +51,8 @@ pub enum TcpInput {
     Opened,
     /// Connection limits or another stack's ownership refused a SYN.
     Refused,
-    /// A reset was sent: a rejected SYN or a segment for no connection.
+    /// A rejected SYN or a segment for no connection, answered with a reset while the pass's
+    /// budget lasts.
     Reset,
     Dropped(DropReason),
 }
@@ -69,6 +69,7 @@ pub struct Accepted {
 const MAX_CONNECTIONS: usize = 16_384;
 pub const MIN_FLOW_CAPACITY: usize = 1024;
 const EVICT_SCAN: usize = 64;
+const RESET_BURST: u32 = 32;
 
 #[derive(Clone, Copy, Debug)]
 pub struct StackConfig {
@@ -139,6 +140,7 @@ pub struct TcpStack {
     receiving: usize,
     receive_epoch: u64,
     batch_now: Option<u64>,
+    resets_left: u32,
     flow_owner: Option<Arc<dyn FlowOwner>>,
     inline: InlineSlot,
 }
@@ -166,6 +168,7 @@ impl TcpStack {
             receiving: 0,
             receive_epoch: 0,
             batch_now: None,
+            resets_left: RESET_BURST,
             flow_owner: None,
             inline: InlineSlot::default(),
         }
@@ -536,8 +539,8 @@ impl TcpStack {
                 conn.socket = None;
             }
         }
-        if let Some((local, remote, seq, ack)) = conn.tcb.take_reset() {
-            send_rst_raw(egress, local, remote, seq, Some(ack));
+        if let Some((local, remote, reset)) = conn.tcb.take_reset() {
+            self.send_reset(egress, local, remote, reset);
         }
         if conn.tcb.is_closed() && !conn.draining() {
             self.remove(id, conn);
@@ -584,6 +587,7 @@ impl TcpStack {
     /// Runs application notifications and due timers and sends what is pending. Returns
     /// when to call again at the latest, in the stack's clock.
     pub fn poll(&mut self, egress: &mut dyn Egress) -> Option<u64> {
+        self.resets_left = RESET_BURST;
         self.flush_inline(egress);
         let now = self.now();
         self.run_dirty(now, egress);
@@ -703,9 +707,6 @@ impl TcpStack {
                         spent = Some(id);
                     }
                 }
-            }
-            if let Some((local, remote, seq, ack)) = conn.tcb.take_reset() {
-                send_rst_raw(egress, local, remote, seq, Some(ack));
             }
             if conn.tcb.is_closed() && !conn.draining() {
                 self.remove(id, conn);

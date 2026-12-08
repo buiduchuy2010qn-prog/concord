@@ -4,6 +4,8 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
 use super::*;
+use crate::seq::Seq;
+use crate::tcp::Reset;
 use crate::wire::{
     FLAG_ACK, FLAG_RST, FLAG_SYN, L4Checksum, Parsed, TcpHeader, TcpOptions, emit_tcp,
     parse_packet, parse_tcp,
@@ -136,10 +138,62 @@ async fn a_syn_ack_before_the_syn_is_sent_does_not_open_the_connection() {
         .collect();
     assert_eq!(
         sent,
-        [
-            (FLAG_RST, acked.wrapping_sub(1)),
-            (FLAG_SYN, acked.wrapping_sub(1))
-        ],
+        [(FLAG_RST, acked), (FLAG_SYN, acked.wrapping_sub(1))],
         "the SYN-ACK acknowledged a SYN not yet sent"
     );
+}
+
+/// A peer still holding an older connection on the same addresses answers the new SYN with a
+/// challenge ACK for that connection; only a reset at its ACK number clears it (RFC 9293
+/// §3.10.7.3).
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_syn_sent_reset_takes_its_sequence_from_the_unacceptable_ack() {
+    let mut stack = TcpStack::new(StackConfig::default());
+    let mut out = Sent::default();
+    let _stream = stack
+        .connect(
+            "10.0.0.2:40000".parse().unwrap(),
+            "10.0.0.1:443".parse().unwrap(),
+            Congestion::Cubic,
+        )
+        .unwrap();
+    stack.poll(&mut out);
+    let syn_end = sent_end(&mut out);
+    let stale = syn_end.wrapping_add(0x4000_0000);
+    from_peer(&mut stack, &mut out, FLAG_ACK, 7_000, stale);
+    stack.poll(&mut out);
+    assert_eq!(sent_flags(&mut out), [(FLAG_RST, stale)]);
+
+    from_peer(&mut stack, &mut out, FLAG_SYN | FLAG_ACK, 999, syn_end);
+    stack.poll(&mut out);
+    assert_eq!(sent_flags(&mut out), [(FLAG_ACK, syn_end)]);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn no_flow_resets_stop_at_the_burst_until_the_next_poll() {
+    let mut stack = TcpStack::new(StackConfig::default());
+    let mut out = Sent::default();
+    for seq in 0..RESET_BURST + 8 {
+        from_peer(&mut stack, &mut out, FLAG_ACK, seq, 1);
+    }
+    assert_eq!(out.0.len(), RESET_BURST as usize);
+    out.0.clear();
+    let abort = Reset::Abort {
+        seq: Seq(5),
+        ack: Seq(6),
+    };
+    stack.send_reset(
+        &mut out,
+        "10.0.0.2:40000".parse().unwrap(),
+        "10.0.0.1:443".parse().unwrap(),
+        abort,
+    );
+    assert_eq!(
+        sent_flags(&mut out),
+        [(FLAG_RST | FLAG_ACK, 5)],
+        "a connection's own reset is not held back by the budget"
+    );
+    stack.poll(&mut out);
+    from_peer(&mut stack, &mut out, FLAG_ACK, 0, 1);
+    assert_eq!(sent_flags(&mut out), [(FLAG_RST, 1)]);
 }

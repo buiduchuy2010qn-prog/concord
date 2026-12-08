@@ -222,7 +222,11 @@ Concord already takes these from the references; keep them unless the reference 
   closing (`stack_go_tcp_ack.go:102-109`), before any payload reaches a socket, the inline receive path included. An
   ACK is ahead or behind by its signed distance from SND.UNA, so one half the sequence space off is behind
   (`:100-102`, `stack_go_tcp_input.go:384-387`). In the passive handshake an ACK past ISS+1 is answered with a bare
-  ACK, and one short of it resets and closes the connection (`stack_go_tcp_ack.go:111-123`). Payload received before
+  ACK, and one short of it resets and closes the connection (`stack_go_tcp_ack.go:111-123`). In the active handshake
+  an ACK outside `(ISS, SND.NXT]` is answered with a reset at its ACK number and the connection stays in SYN-SENT, as
+  sing-tun answers it with its no-flow reset (`stack_go_dial.go:143-148`, `flow_reject.go:69-90`); Concord sends it
+  from the connection once the segment is handled, sing-tun on the spot; both count it among the no-flow resets a
+  pass may send (`netstack::engine::RESET_BURST`). Payload received before
   is noted for DSACK before the segment can be refused (`stack_go_tcp_input.go:281-284`, `:361-381`). A segment
   other than a reset whose timestamp is older than the last one taken is then answered with an ACK and dropped; a
   timestamp is taken from an acceptable segment starting no later than the last ACK sent, whatever its flags, and
@@ -1366,6 +1370,7 @@ each row's value to the code.
 | `netstack::engine::EVICT_SCAN` | 64 | B | sing-tun evictFlow samples up to 64 Go-map entries for a dead/TIME_WAIT victim and up to 64 more for a SYN-RECEIVED victim (`stack_go_tcp_input.go:216`, `:227`); Concord scans up to 64 slot-table entries per pass (128 total; non-overlapping when the table has at least 128 slots, wrapping into pass 1's range on smaller tables) from a rotating cursor instead of random starts, avoiding per-SYN RNG overhead and guaranteeing a full-table sweep within ceil(len/64) SYNs. |
 | `netstack::engine::MAX_CONNECTIONS` | 16384 | B | sing-tun goFlowCapacity = 16384 (`stack_go_profile_default.go:12`); same value. |
 | `netstack::engine::MIN_FLOW_CAPACITY` | 1024 | B | sing-tun floors each engine's flow table at 1024 when splitting across engines (`max(goFlowCapacity/engineCount, 1024)`, `stack_go_engine.go:220`); same value. |
+| `netstack::engine::RESET_BURST` | 32 | B | sing-tun goResetBurstLimit = 32 (`stack_go_tcp_input.go:40`): its no-flow resets, the answer to an unacceptable ACK in SYN-SENT among them (`stack_go_dial.go:146`), stop at 32 until the engine's next pass clears the count (`stack_go_tcp_input.go:69-73`, `stack_go_engine.go:279`), and a connection's own reset is not counted (`stack_go_tcp_input.go:933-939`). Concord refills it when the driver polls the stack after each receive pass. Same value. |
 | `netstack::frag::MAX_ENTRIES` | `if cfg!(target_os = "ios") { 4 } else { 8 }` | B | Same as sing-tun goReassemblyEntries (`stack_go_profile_ios.go:15`, `stack_go_profile_default.go:17`). |
 | `netstack::frag::MAX_RANGES` | 8 | B | sing-tun goReassemblyMaxRanges = 8 (`stack_go_engine.go:851`, `:1007-1009`); same value. |
 | `netstack::frag::TIMEOUT` | 3000000 | B | sing-tun goReassemblyTimeout = 3 s (`stack_go_engine.go:848`); same value. |

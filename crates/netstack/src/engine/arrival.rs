@@ -1,8 +1,7 @@
 use std::net::SocketAddr;
 
 use crate::attach::Gather;
-use crate::seq::Seq;
-use crate::tcp::{Egress, Tcb};
+use crate::tcp::{Egress, Reset, Tcb};
 use crate::wire::{FLAG_ACK, FLAG_RST, TcpHeader, TcpOptions, TcpSegment, emit_tcp};
 
 use super::{Admit, TcpInput, TcpStack};
@@ -70,7 +69,7 @@ impl<'a> TcpArrival<'_, 'a> {
             return TcpInput::Handled;
         }
         if !seg.is_syn() {
-            send_reset(egress, local, remote, &seg);
+            stack.send_reset(egress, local, remote, Reset::reply(&seg));
             return TcpInput::Reset;
         }
         if stack.live >= stack.config.max_connections && !stack.evict_flow() {
@@ -87,7 +86,7 @@ impl<'a> TcpArrival<'_, 'a> {
                 }
             }
             Admit::Reject => {
-                send_reset(egress, local, remote, &seg);
+                stack.send_reset(egress, local, remote, Reset::reply(&seg));
                 TcpInput::Reset
             }
             Admit::Drop => TcpInput::Handled,
@@ -95,27 +94,30 @@ impl<'a> TcpArrival<'_, 'a> {
     }
 }
 
-fn send_reset(
-    egress: &mut dyn Egress,
-    local: SocketAddr,
-    remote: SocketAddr,
-    seg: &TcpSegment<'_>,
-) {
-    if seg.has(FLAG_ACK) {
-        send_rst_raw(egress, local, remote, Seq(seg.ack), None);
-    } else {
-        let ack = Seq(seg.seq) + seg.seq_len();
-        send_rst_raw(egress, local, remote, Seq(0), Some(ack));
+impl TcpStack {
+    /// A reply draws on the budget `poll` refills each pass; a connection's ABORT does not.
+    pub(super) fn send_reset(
+        &mut self,
+        egress: &mut dyn Egress,
+        local: SocketAddr,
+        remote: SocketAddr,
+        reset: Reset,
+    ) {
+        if matches!(reset, Reset::Reply { .. }) {
+            if self.resets_left == 0 {
+                return;
+            }
+            self.resets_left -= 1;
+        }
+        send_rst(egress, local, remote, reset);
     }
 }
 
-pub(super) fn send_rst_raw(
-    egress: &mut dyn Egress,
-    local: SocketAddr,
-    remote: SocketAddr,
-    seq: Seq,
-    ack: Option<Seq>,
-) {
+fn send_rst(egress: &mut dyn Egress, local: SocketAddr, remote: SocketAddr, reset: Reset) {
+    let (seq, ack) = match reset {
+        Reset::Abort { seq, ack } => (seq, Some(ack)),
+        Reset::Reply { seq, ack } => (seq, ack),
+    };
     let header = TcpHeader {
         src: local,
         dst: remote,
