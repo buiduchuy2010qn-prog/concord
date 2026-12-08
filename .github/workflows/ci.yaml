@@ -135,6 +135,16 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo unshare -n
         run: cargo test --locked -p concord-tun --test teardown --test addresses -- --ignored --test-threads=1
 
+      - name: Load ifb and netem
+        uses: ./.github/actions/netem
+
+      - name: Run the kernel-peer TCP tests
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo unshare -n
+        run: >-
+          cargo test --locked -p concord-tun -p concord-proxy --test kernel_peer --test stack_kernel_peer --
+          --ignored --test-threads=1
+
       - name: Check that no tracked file changed
         run: git diff --exit-code
 
@@ -217,12 +227,21 @@ jobs:
       - name: Fetch Xray
         uses: ./.github/actions/xray
 
+      - name: Fetch sing-box
+        uses: ./.github/actions/sing-box
+
       # hysteria_talks_to_the_reference_server needs a server built from the Hysteria v1 core, which mihomo does
       # not provide and this job does not build.
       - name: Run the interop tests
         run: >-
           cargo test --locked -p concord-proxy --test interop --
           --ignored --skip hysteria_talks_to_the_reference_server
+
+      - name: Run the server interop tests with mihomo's clients
+        run: cargo test --locked -p concord-engine --test server_interop -- --ignored
+
+      - name: Run the server interop tests with sing-box's clients
+        run: cargo test --locked -p concord-engine --test singbox_interop -- --ignored
 
       - name: Compare the controller with mihomo's
         run: cargo test --locked -p concord-desktop --test controller -- --ignored

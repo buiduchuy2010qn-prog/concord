@@ -100,10 +100,15 @@ Size every run to the change; no review round runs the full gate.
 all of it on Linux with `--locked`, split into parallel jobs, and fails if they changed a tracked file (the vendor job
 also if they left an untracked file anywhere, or any file under `vendor/`, ignored ones included). Its Linux test job
 also runs `concord-tun`'s `teardown` and `addresses` tests, which need root, with `--ignored --test-threads=1` in a
-network namespace of their own (`sudo unshare -n` as cargo's runner). It also runs clippy and the tests on macOS, clippy
+network namespace of their own (`sudo unshare -n` as cargo's runner), and the same way `concord-tun`'s `kernel_peer`
+and `concord-proxy`'s `stack_kernel_peer` tests: a kernel TCP socket against the TUN stack (the kernel opens) and the
+tunnel stack (the stack opens) through a TUN interface, with lost handshake segments, netem on both directions (loss, reordering,
+duplication, delay, MTUs of 1280 and 576), closes from either end and resets. They need `tc`, `ss` and the `ifb` and
+`sch_netem` modules (`.github/actions/netem`). It also runs clippy and the tests on macOS, clippy
 for the three Android ABIs FlClash ships and for Windows (the Windows job does not fail the run yet), the arm64-v8a
-release `libconcord.so` against its size budget, and the interop tests that need only mihomo or OpenSSH. Run the clippy
-of every platform whose code the change touches.
+release `libconcord.so` against its size budget, and the interop tests whose peers are fetched releases: mihomo's and
+sing-box's clients against Concord's servers among them. Run the clippy of every platform whose code the change
+touches.
 
 ```sh
 cargo fmt --check
@@ -131,8 +136,9 @@ Weekly workflows run what is too slow or too noisy for every change; each can al
 `audit.yaml` (`cargo deny check advisories` and `cargo xtask check-vendor-advisories`, also on a lockfile change), `toolchain-drift.yaml` (the lint steps on
 floating stable; a failure means bump `rust-toolchain.toml`), `feature-powerset.yaml` (`cargo hack check
 --feature-powerset`), `fuzz-smoke.yaml` (each fuzz target for two minutes), `coverage.yaml` (an lcov artifact, no
-threshold), `bench-smoke.yaml` (one short quick-tier round to show the harness runs; its numbers are not read) and
-`platforms.yaml` (the Windows tests and vendored mio's, clippy for Windows on Arm and Intel macOS, the tests on Linux arm64, and the
+threshold), `bench-smoke.yaml` (one short quick-tier round to show the harness runs; its numbers are not read),
+`kernel-peer.yaml` (`kernel_peer` and `stack_kernel_peer` with `CONCORD_KERNEL_PEER_EXTENDED=1`: 64 MiB transfers, a heavier
+impairment and five rounds each) and `platforms.yaml` (the Windows tests and vendored mio's, clippy for Windows on Arm and Intel macOS, the tests on Linux arm64, and the
 release `libconcord.so` of the other two Android ABIs against their budgets).
 
 - `cargo test --workspace` also runs xtask's source checks: `stream_policy` holds every `Stream` wrapper to its
@@ -190,6 +196,7 @@ release `libconcord.so` of the other two Android ABIs against their budgets).
   |---|---|
   | `CONCORD_MIHOMO` | An upstream mihomo binary, for protocol interop |
   | `CONCORD_GOST2`, `CONCORD_GOST3` | gost v2 and v3, for the gost plugin and relay interop tests and the `ss-gost` and `gost-relay` bench cases |
+  | `CONCORD_SINGBOX` | sing-box, for its REALITY and ECH clients against Concord's servers (`--test singbox_interop`) |
   | `CONCORD_XRAY` | Xray-core for xhttp over HTTP/3 interop (`--test interop xhttp_h3_talks_to_xray -- --ignored`) and `vless-xhttp-h3-*` bench cases |
   | `CONCORD_WGSERVER` | A WireGuard test server |
   | `CONCORD_SSHD`, `CONCORD_SSH_KEYGEN` | OpenSSH |

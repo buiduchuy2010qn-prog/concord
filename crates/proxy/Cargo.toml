@@ -86,5 +86,8 @@ tempfile = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tun-rs = { workspace = true }
+
 [lints]
 workspace = true
