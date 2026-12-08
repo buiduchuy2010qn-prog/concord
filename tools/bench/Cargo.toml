@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { workspace = true }
+concord-test-support = { workspace = true }
 concord-tsnet = { workspace = true }
 hex = { workspace = true }
 bytes = { workspace = true }

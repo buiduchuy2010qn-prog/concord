@@ -20,6 +20,10 @@ use concord_net::Sockets;
 use concord_platform::NativePlatform;
 use futures_util::task::AtomicWaker;
 
+mod link;
+
+pub(crate) use link::link;
+
 pub(crate) struct IpOnly;
 
 #[async_trait]
@@ -444,27 +448,36 @@ pub(crate) fn quic_server_tuned(
 
     #[allow(clippy::unwrap_used, reason = "test helper")]
     {
-        let (mut tls, _) = concord_test_support::localhost_tls(&[&rustls::version::TLS13]);
-        tls.alpn_protocols = vec![alpn.to_vec()];
-        let mut config = quinn::ServerConfig::with_crypto(Arc::new(
-            quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(tls)).unwrap(),
-        ));
-        let mut transport = quinn::TransportConfig::default();
-        transport.datagram_receive_buffer_size(Some(1 << 20));
-        tune(&mut transport);
-        config.transport_config(Arc::new(transport));
         let std_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let port = std_socket.local_addr().unwrap().port();
         let socket = wrap(quinn::TokioRuntime.wrap_udp_socket(std_socket).unwrap());
         let endpoint = quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
-            Some(config),
+            Some(quic_server_config(alpn, tune)),
             socket,
             Arc::new(quinn::TokioRuntime),
         )
         .unwrap();
         (endpoint, port)
     }
+}
+
+/// The server settings of [`quic_server_tuned`]: a throwaway `localhost` certificate.
+#[allow(clippy::unwrap_used, reason = "test helper")]
+pub(crate) fn quic_server_config(
+    alpn: &[u8],
+    tune: impl FnOnce(&mut quinn::TransportConfig),
+) -> quinn::ServerConfig {
+    let (mut tls, _) = concord_test_support::localhost_tls(&[&rustls::version::TLS13]);
+    tls.alpn_protocols = vec![alpn.to_vec()];
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(tls)).unwrap(),
+    ));
+    let mut transport = quinn::TransportConfig::default();
+    transport.datagram_receive_buffer_size(Some(1 << 20));
+    tune(&mut transport);
+    config.transport_config(Arc::new(transport));
+    config
 }
 
 /// Matching IPv4 (`127.0.0.1`) and IPv6 (`[::1]`) QUIC servers on one port, paired with a

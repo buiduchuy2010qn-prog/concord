@@ -543,7 +543,7 @@ impl Rig {
         tun: Option<&Value>,
     ) -> Result<Running, String> {
         let spec = &self.cores[core];
-        let mixed = free_port(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let mixed = concord_test_support::port_to_bind_later();
         let home = self
             .dir
             .join(format!("homes/{}-{}-{tag}", spec.name, case.name()));
@@ -839,51 +839,14 @@ fn check_far(far: &mut Far) -> Result<(), String> {
     Ok(())
 }
 
-/// A port free for TCP and for UDP, as a mixed port binds both: a core whose UDP half fails to
-/// bind drops the TCP half too and starts without the port.
-fn free_port(ip: IpAddr) -> u16 {
-    let mut port = 0;
-    for _ in 0..64 {
-        port = std::net::TcpListener::bind((ip, 0))
-            .and_then(|l| l.local_addr())
-            .map(|a| a.port())
-            .unwrap_or(0);
-        if port != 0 && std::net::UdpSocket::bind((ip, port)).is_ok() {
-            break;
-        }
-    }
-    port
-}
-
-/// Server ports in the far namespace cannot be probed from here, so they come
-/// from a range above the ephemeral one's start, checked locally when on loopback.
+/// Server ports in the far namespace cannot be probed from here, so they are taken in order from
+/// a fixed range; on loopback they come from the range other bench and test processes on the
+/// machine draw from too, which keeps two of them from picking one port before either binds it.
 fn free_port_from(next: &mut u16, ip: IpAddr) -> u16 {
-    loop {
-        let port = *next;
-        *next = next.wrapping_add(1).max(20_000);
-        if !ip.is_loopback() {
-            return port;
-        }
-        if std::net::TcpListener::bind((ip, port)).is_ok()
-            && std::net::UdpSocket::bind((ip, port)).is_ok()
-        {
-            return port;
-        }
+    if ip.is_loopback() {
+        return concord_test_support::port_to_bind_later();
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_mixed_port_is_free_for_tcp_and_udp() {
-        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        for _ in 0..20 {
-            let port = free_port(ip);
-            assert_ne!(port, 0);
-            std::net::TcpListener::bind((ip, port)).unwrap();
-            std::net::UdpSocket::bind((ip, port)).unwrap();
-        }
-    }
+    let port = *next;
+    *next = next.wrapping_add(1).max(20_000);
+    port
 }

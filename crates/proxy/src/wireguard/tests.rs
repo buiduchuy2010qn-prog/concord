@@ -25,7 +25,8 @@ use concord_common::{
 use concord_config::proxy::ProxyKind;
 use concord_config::{Capabilities, ProxyParse, parse_proxy};
 use gotatun::device::{Device, DeviceBuilder, Peer};
-use gotatun::udp::socket::UdpSocketFactory;
+use gotatun::udp::socket::{UdpSocket, UdpSocketFactory};
+use gotatun::udp::{UdpTransportFactory, UdpTransportFactoryParams};
 use gotatun::x25519::{PublicKey, StaticSecret};
 use hickory_proto::op::Message;
 use hickory_proto::rr::rdata::A;
@@ -40,8 +41,29 @@ use crate::testing::{HeldLookup, IpOnly, LoopbackHop, Nodes, joined_env, test_en
 const SERVER_TUNNEL_IP: Ipv4Addr = Ipv4Addr::new(10, 7, 0, 1);
 const CLIENT_TUNNEL_IP: Ipv4Addr = Ipv4Addr::new(10, 7, 0, 2);
 
+/// gotatun binds its listening socket to the dual-stack `[::]`, and macOS may give that socket a
+/// port an IPv4 socket elsewhere on the machine already holds; datagrams to `127.0.0.1` then go to
+/// that socket. The test server listens where its clients send.
+struct Loopback(UdpSocketFactory);
+
+impl UdpTransportFactory for Loopback {
+    type Send = UdpSocket;
+    type Recv = UdpSocket;
+
+    async fn bind(
+        &mut self,
+        params: &UdpTransportFactoryParams,
+    ) -> std::io::Result<(UdpSocket, UdpSocket)> {
+        let params = UdpTransportFactoryParams {
+            addr: Some(Ipv4Addr::LOCALHOST.into()),
+            ..params.clone()
+        };
+        self.0.bind(&params).await
+    }
+}
+
 struct Server {
-    _device: Device<(UdpSocketFactory, StackSend, StackRecv)>,
+    _device: Device<(Loopback, StackSend, StackRecv)>,
     _stack: Arc<Stack>,
     port: u16,
     public: PublicKey,
@@ -88,7 +110,7 @@ async fn server(client_public: PublicKey) -> Server {
     let peer = Peer::new(client_public)
         .with_allowed_ip(ipnetwork::IpNetwork::new(CLIENT_TUNNEL_IP.into(), 32).unwrap());
     let device = DeviceBuilder::new()
-        .with_default_udp()
+        .with_udp(Loopback(UdpSocketFactory::default()))
         .with_ip_pair(wired.send, wired.recv)
         .with_listen_port(0)
         .with_private_key(secret)

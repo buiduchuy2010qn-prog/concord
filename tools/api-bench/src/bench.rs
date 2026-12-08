@@ -25,14 +25,6 @@ const ACTIVE: usize = 100;
 const CHURN_PER_TICK: usize = 5;
 const WINDOW: Duration = Duration::from_secs(10);
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 async fn echo_target() -> u16 {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -77,7 +69,7 @@ struct Rig {
 
 async fn boot(sink: Arc<dyn concord_common::EventSink>) -> Rig {
     let home = tempfile::tempdir().unwrap();
-    let proxy = free_port();
+    let proxy = concord_test_support::port_to_bind_later();
     std::fs::write(
         home.path().join("config.yaml"),
         format!("mixed-port: {proxy}\nlog-level: silent\nrules:\n  - MATCH,DIRECT\n"),

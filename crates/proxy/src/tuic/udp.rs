@@ -338,11 +338,6 @@ pub(crate) fn test_packets(quic: concord_quic::QuicConn, relay: Relay) -> Arc<dy
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::disallowed_methods,
-    reason = "loopback QUIC test helper"
-)]
 pub(crate) async fn test_quic_pair(
     tune_server: impl FnOnce(&mut quinn::TransportConfig),
 ) -> (
@@ -354,12 +349,10 @@ pub(crate) async fn test_quic_pair(
     test_quic_pair_tuned(|_| {}, tune_server).await
 }
 
+/// A client and a server connection over an in-process [`link`](crate::testing::link), which a
+/// test may run under a paused clock.
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::disallowed_methods,
-    reason = "loopback QUIC test helper"
-)]
+#[allow(clippy::unwrap_used, reason = "QUIC test helper")]
 pub(crate) async fn test_quic_pair_tuned(
     tune_client: impl FnOnce(&mut quinn::TransportConfig),
     tune_server: impl FnOnce(&mut quinn::TransportConfig),
@@ -405,14 +398,19 @@ pub(crate) async fn test_quic_pair_tuned(
         }
     }
 
-    let (server_ep, port) = crate::testing::quic_server_tuned(
-        b"h3",
-        |s| s,
-        |t| {
+    let server_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 2));
+    let (client_end, server_end) =
+        crate::testing::link(std::net::SocketAddr::from(([127, 0, 0, 1], 1)), server_addr);
+    let server_ep = quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        Some(crate::testing::quic_server_config(b"h3", |t| {
             t.max_idle_timeout(None);
             tune_server(t);
-        },
-    );
+        })),
+        server_end,
+        Arc::new(quinn::TokioRuntime),
+    )
+    .unwrap();
     let accept_ep = server_ep.clone();
     let accept = tokio::spawn(async move { accept_ep.accept().await.unwrap().await.unwrap() });
 
@@ -434,13 +432,16 @@ pub(crate) async fn test_quic_pair_tuned(
     tune_client(&mut client_transport);
     client_cfg.transport_config(Arc::new(client_transport));
 
-    let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut client_ep = quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        None,
+        client_end,
+        Arc::new(quinn::TokioRuntime),
+    )
+    .unwrap();
     client_ep.set_default_client_config(client_cfg);
     let client_conn = client_ep
-        .connect(
-            std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-            "localhost",
-        )
+        .connect(server_addr, "localhost")
         .unwrap()
         .await
         .unwrap();
