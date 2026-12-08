@@ -7,6 +7,7 @@ use concord_common::budget::{BudgetExceeded, check_slice_len};
 use prost::Message as _;
 use regex::Regex;
 
+use super::regexes::SiteRegexes;
 use crate::domain_set::{DomainSet, DomainSetBuilder};
 
 #[derive(Debug, thiserror::Error)]
@@ -273,7 +274,7 @@ impl<'a> SiteAccumulator<'a> {
             set: self.builder.build(),
             plain: self.plain,
             plain_index,
-            regexes: self.regexes,
+            regexes: SiteRegexes::new(self.regexes),
             count: self.count,
             polarity: self.polarity,
         }
@@ -286,7 +287,7 @@ pub struct SiteMatcher {
     set: Option<DomainSet>,
     plain: Vec<Box<str>>,
     plain_index: Option<AhoCorasick>,
-    regexes: Vec<Regex>,
+    regexes: SiteRegexes,
     count: usize,
     polarity: MatchPolarity,
 }
@@ -310,7 +311,7 @@ impl SiteMatcher {
             Some(index) => index.is_match(host),
             None => self.plain.iter().any(|p| host.contains(&**p)),
         };
-        plain || self.regexes.iter().any(|re| re.is_match(host))
+        plain || self.regexes.is_match(host)
     }
 
     pub fn count(&self) -> usize {
@@ -344,6 +345,27 @@ pub(crate) mod testing {
         write_varint(&mut out, body.len() as u64);
         out.extend_from_slice(&body);
         out
+    }
+
+    pub(crate) fn regexes_by_category(mut database: &[u8]) -> Vec<(String, Vec<String>)> {
+        let mut categories = Vec::new();
+        while let Some((&tag, mut rest)) = database.split_first() {
+            assert_eq!(tag, 10);
+            let (length, _) = read_varint(&mut rest).unwrap();
+            let (body, next) = rest.split_at(usize::try_from(length).unwrap());
+            database = next;
+            let entry = GeoSiteEntry::decode(body).unwrap();
+            let patterns: Vec<String> = entry
+                .domain
+                .into_iter()
+                .filter(|domain| domain.kind == KIND_REGEX)
+                .map(|domain| domain.value)
+                .collect();
+            if !patterns.is_empty() {
+                categories.push((entry.country_code, patterns));
+            }
+        }
+        categories
     }
 }
 

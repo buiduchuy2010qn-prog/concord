@@ -3,6 +3,7 @@
 
 pub(crate) mod dat;
 mod mmdb;
+mod regexes;
 
 use std::collections::HashMap;
 use std::fmt;

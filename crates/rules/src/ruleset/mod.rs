@@ -277,11 +277,17 @@ impl RuleSet {
 
     /// A domain-only query, as `nameserver-policy` and `fake-ip-filter` ask.
     pub fn match_domain(&self, host: &str, geo: &GeoStore) -> bool {
-        self.query(host, None, geo)
+        match &self.body {
+            Body::Domain(set) => set.as_ref().is_some_and(|set| set.has(host)),
+            _ => self.query(host, None, geo),
+        }
     }
 
     pub fn match_ip(&self, ip: IpAddr, geo: &GeoStore) -> bool {
-        self.query("", Some(ip), geo)
+        match &self.body {
+            Body::Ip(set) => set.contains(ip),
+            _ => self.query("", Some(ip), geo),
+        }
     }
 
     fn query(&self, host: &str, ip: Option<IpAddr>, geo: &GeoStore) -> bool {
