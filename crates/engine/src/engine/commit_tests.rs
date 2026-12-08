@@ -11,7 +11,7 @@ use tokio::time::timeout;
 
 use super::commit::{Claim, Stage};
 use super::lifecycle_tests::wait_for_clone;
-use super::tests::{running, setup_request};
+use super::tests::{STORED_FAKE_IP, running, setup_request};
 use super::*;
 
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -264,6 +264,46 @@ async fn a_setup_whose_caller_goes_away_still_hands_its_callback_the_installed_l
         .unwrap()
         .expect("the callback went with its caller");
     assert_eq!(level, concord_common::LogLevel::Debug);
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_settles_before_the_old_saver_has_written() {
+    let (engine, _, _home) = running(STORED_FAKE_IP).await;
+    let held = engine.shared.fake_ip_store.held.lock().await;
+    let (settled_tx, settled_rx) = oneshot::channel();
+    let mut setup = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            let on_committed: OnCommitted = Box::new(move |outcome| {
+                let _ = settled_tx.send(matches!(outcome, Outcome::Installed { .. }));
+            });
+            let ticket = engine.life_ticket()?;
+            engine
+                .setup_with(
+                    ticket,
+                    Origin::Host,
+                    setup_request(),
+                    None,
+                    Some(on_committed),
+                )
+                .await
+        }
+    });
+    let settled = timeout(PATIENCE, settled_rx)
+        .await
+        .expect("the commit waited for the old saver's last write")
+        .unwrap();
+    assert!(settled, "the commit did not install");
+    assert!(
+        timeout(Duration::from_millis(200), &mut setup)
+            .await
+            .is_err(),
+        "the old saver was not held"
+    );
+
+    drop(held);
+    timeout(PATIENCE, setup).await.unwrap().unwrap().unwrap();
     engine.shutdown().await;
 }
 

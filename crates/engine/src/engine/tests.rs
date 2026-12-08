@@ -1609,7 +1609,7 @@ async fn a_profile_read_before_the_home_switched_is_refused() {
     engine.shutdown().await;
 }
 
-const STORED_FAKE_IP: &str = "dns:
+pub(super) const STORED_FAKE_IP: &str = "dns:
   enable: true
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16

@@ -20,6 +20,9 @@ const FLUSH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 #[derive(Default)]
 pub(crate) struct FakeIpStore {
     files: Mutex<Files>,
+    /// Held by a test to stop a saver before its write.
+    #[cfg(test)]
+    pub(crate) held: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -97,6 +100,8 @@ impl FakeIpStore {
     }
 
     fn save(&self, home: &HomeDir, dns: &Resolver) {
+        #[cfg(test)]
+        let _held = self.held.blocking_lock();
         self.commit(dns.fake_ip_pools(), |name, bytes| {
             home.write_atomic(home.join(name), bytes)
         });

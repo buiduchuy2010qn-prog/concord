@@ -2046,93 +2046,30 @@ async fn status(port: u16, secret: &str) -> Option<u16> {
     std::str::from_utf8(reply.get(9..12)?).ok()?.parse().ok()
 }
 
-/// Fills the fake-IP pool through the real DNS listener, which is all a dashboard-side test sees.
-async fn fill_fake_ips(dns: u16, names: usize) {
-    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let mut buf = [0u8; 512];
-    for n in 0..names {
-        let mut query = (n as u16).to_be_bytes().to_vec();
-        query.extend_from_slice(&[1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
-        for label in [format!("filler{n}"), "example".into(), "com".into()] {
-            query.push(u8::try_from(label.len()).unwrap());
-            query.extend_from_slice(label.as_bytes());
-        }
-        query.extend_from_slice(&[0, 0, 1, 0, 1]);
-        let mut asked = 0;
-        loop {
-            socket.send_to(&query, ("127.0.0.1", dns)).await.unwrap();
-            match timeout(Duration::from_millis(200), socket.recv_from(&mut buf)).await {
-                Ok(received) => {
-                    received.unwrap();
-                    if buf[..2] == query[..2] {
-                        break;
-                    }
-                }
-                Err(_) => {
-                    asked += 1;
-                    assert!(asked < 50, "the DNS listener never answered filler{n}");
-                }
-            }
-        }
-    }
-}
-
-fn fake_ip_profile(dns: u16) -> String {
-    format!(
-        "dns:\n  enable: true\n  listen: 127.0.0.1:{dns}\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  nameserver: ['127.0.0.1:1']\nprofile:\n  store-fake-ip: true\nrules:\n  - MATCH,DIRECT\n"
-    )
-}
-
-/// Runs `change` on a core whose old saver has a large last write to make, and checks that the
-/// old secret is refused with a 401 before that write, and that the new one is admitted.
-async fn tightens_before_the_old_saver_has_written(
-    rig: &Rig,
-    dns: u16,
-    new: &str,
-    change: impl std::future::Future<Output = ()>,
-) {
-    rig.control.engine().start_listeners().await;
-    fill_fake_ips(dns, 60_000).await;
-    let cache = rig._dir.path().join("fake-ip.cache");
-    let len = |file: &std::path::Path| std::fs::metadata(file).ok().map(|meta| meta.len());
-    let before = len(&cache);
+async fn takes_the_new_secret(rig: &Rig, new: &str, change: impl std::future::Future<Output = ()>) {
     assert_eq!(status(rig.port, rig.secret).await, Some(200));
-    let watching = tokio::spawn({
-        let (port, secret, cache) = (rig.port, rig.secret, cache.clone());
-        async move {
-            while status(port, secret).await != Some(401) {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            len(&cache)
-        }
-    });
-
     change.await;
-
-    let at_switch = timeout(Duration::from_secs(20), watching)
-        .await
-        .expect("the old secret was never refused")
-        .unwrap();
-    assert_eq!(
-        at_switch, before,
-        "the old secret was still admitted after the old saver had written"
-    );
-    for _ in 0..500 {
-        if len(&cache) != before {
-            break;
+    timeout(PATIENCE, async {
+        while status(rig.port, rig.secret).await == Some(200) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_ne!(len(&cache), before, "the old saver never wrote");
-    assert_eq!(status(rig.port, new).await, Some(200));
+    })
+    .await
+    .expect("the old secret was still admitted");
+    timeout(PATIENCE, async {
+        while status(rig.port, new).await != Some(200) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the new secret was never admitted");
     assert_eq!(status(rig.port, rig.secret).await, Some(401));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_rotated_secret_takes_effect_before_the_old_saver_has_written() {
-    let dns = port_to_bind_later();
-    let rig = Rig::with_profile(false, &fake_ip_profile(dns)).await;
-    tightens_before_the_old_saver_has_written(&rig, dns, "tightened", async {
+async fn a_rotated_secret_takes_effect() {
+    let rig = Rig::new(false).await;
+    takes_the_new_secret(&rig, "tightened", async {
         rig.control
             .config_apply(ConfigApplyParams {
                 host: Some(HostSettings {
@@ -2154,13 +2091,12 @@ fn with_controller(profile: &str, port: u16, secret: &str) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_profile_load_takes_its_secret_before_the_old_saver_has_written() {
-    let dns = port_to_bind_later();
-    let rig = Rig::with_profile(true, &fake_ip_profile(dns)).await;
-    tightens_before_the_old_saver_has_written(&rig, dns, "tightened", async {
+async fn a_profile_load_takes_its_secret() {
+    let rig = Rig::new(true).await;
+    takes_the_new_secret(&rig, "tightened", async {
         std::fs::write(
             rig._dir.path().join("config.yaml"),
-            with_controller(&fake_ip_profile(dns), rig.port, "tightened"),
+            with_controller(PROFILE, rig.port, "tightened"),
         )
         .unwrap();
         rig.control
