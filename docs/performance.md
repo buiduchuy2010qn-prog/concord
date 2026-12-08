@@ -182,8 +182,8 @@ marks a metric whose run of Concord against itself varied too much between round
 
 ## Android
 
-Concord inside an Android host app, against the same app on its Go core (a mihomo fork), on a Xiaomi Mi 11
-(Snapdragon 888, Android 14), with a later pre-release build of Concord. Each app carries the load through its own VPN
+Concord inside an Android host app, against the same app on its Go core (a mihomo fork), on a phone with a Qualcomm
+Snapdragon 888 (Android 14), with a later pre-release build of Concord. Each app carries the load through its own VPN
 (`VpnService`) with no proxy (`direct`) and its default TUN settings. The bench attaches to the running app
 (`concord-bench run --attach … --via tun`) and sends as another app's uid; the origin is another machine reached over
 a Wi-Fi hotspot of about 230 Mbit/s.
@@ -211,7 +211,7 @@ a 95% bootstrap interval, judged as on Linux. "Four flows" is four parallel down
 For the cold start both apps were force-stopped and started by their start action with no UI, so neither had the
 Flutter engine loaded; PSS is read from `smaps_rollup`, in two passes of opposite order.
 
-**Proxied traffic on the phone.** On the same Xiaomi Mi 11 over a Wi-Fi hotspot (about 120 Mbit/s, so rates remain
+**Proxied traffic on the phone.** On the same phone over a Wi-Fi hotspot (about 120 Mbit/s, so rates remain
 link-bound), a later pre-release build of 0.1.0 inside the host app was compared against the same app on its Go
 (mihomo) core and against SFA (`sing-box` `v1.15.0-alpha.13`) on `hysteria2`, `tuic` (mihomo `v1.19.33` server) and
 `wireguard` (`sing-box` `v1.15.0-alpha.13` peer at MTU 1408). Each app ran eight rounds of 5 s in four rotating
