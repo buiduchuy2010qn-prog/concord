@@ -600,7 +600,8 @@ async fn a_flow_taken_for_one_of_a_names_addresses_is_dialed_at_that_address() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_flow_to_an_address_the_network_holds_is_dialed_there_when_its_name_is_restored() {
     let (dns, _) = nameserver(RECORDS).await;
-    let (tailnet, to_tailnet) = upstream_socks().await;
+    let echo = tcp_echo().await;
+    let (tailnet, to_tailnet) = upstream_socks_to(Some(echo.port())).await;
     let listen = port_to_bind_later();
     let rig = joined();
     rig.apply(&format!(
@@ -627,6 +628,8 @@ async fn a_flow_to_an_address_the_network_holds_is_dialed_there_when_its_name_is
         "{:?}",
         lock(&to_tailnet)
     );
+    // The table takes a flow once its dial has succeeded, which the upstream sees before.
+    assert!(eventually(|| rig.engine.connection_count() == 1).await);
     let record = &rig.engine.connections()[0];
     assert_eq!(record.meta.host.as_str(), "mixed.example");
     rig.engine.shutdown().await;

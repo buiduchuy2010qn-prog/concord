@@ -18,7 +18,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   # The release budget in bytes for the desktop binary, `concord`.
-  CORE_MAX_BYTES: 34000000
+  CORE_MAX_BYTES: 38000000
 
 jobs:
   lint:
@@ -32,6 +32,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+
+      - name: Set up Go
+        uses: ./.github/actions/go
 
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -108,6 +111,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Set up Go
+        uses: ./.github/actions/go
+
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -122,7 +128,7 @@ jobs:
             cargo test -p "$crate" --no-default-features --locked
           done
 
-      # check-go skips without go, so a runner image without it fails here instead.
+      # check-go skips without go, so a job without it fails here instead.
       - name: Check the Go half of concord-tsnet
         run: |
           go version
@@ -133,7 +139,9 @@ jobs:
       - name: Run the TUN tests that need root
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo unshare -n
-        run: cargo test --locked -p concord-tun --test teardown --test addresses -- --ignored --test-threads=1
+        run: |
+          cargo test --locked -p concord-tun --test teardown --test addresses -- --ignored --test-threads=1
+          cargo test --locked -p concord-engine --lib engine::tun_tests:: -- --ignored --test-threads=1
 
       - name: Load ifb and netem
         uses: ./.github/actions/netem
@@ -184,6 +192,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Set up Go
+        uses: ./.github/actions/go
+
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -192,8 +203,10 @@ jobs:
       - name: Install CA certificates
         uses: ./.github/actions/ca-bundle
 
+      # Elsewhere a Tailscale library that does not build is only a warning; the two release builds fail on it.
       - name: Build release core
         env:
+          CONCORD_TSNET_REQUIRED: 1
           CFLAGS: -DNDEBUG
           CXXFLAGS: -DNDEBUG
         run: cargo build --release --locked -p concord-desktop
@@ -212,6 +225,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: ./.github/actions/go
 
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -264,6 +280,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Set up Go
+        uses: ./.github/actions/go
+
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -289,7 +308,7 @@ jobs:
             clang: aarch64-linux-android
             abi: arm64-v8a
             # The release `libconcord.so` budget in bytes, matching the desktop binary's.
-            budget: 34000000
+            budget: 38000000
           - target: armv7-linux-androideabi
             clang: armv7a-linux-androideabi
             abi: armeabi-v7a
@@ -299,6 +318,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: ./.github/actions/go
 
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -327,6 +349,7 @@ jobs:
       - name: Build release libconcord.so
         if: matrix.budget
         env:
+          CONCORD_TSNET_REQUIRED: 1
           CFLAGS: -DNDEBUG
           CXXFLAGS: -DNDEBUG
         run: cargo build --release --locked --target ${{ matrix.target }} -p concord-android
@@ -342,11 +365,12 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
     runs-on: windows-latest
     timeout-minutes: 120
-    # Not yet seen to pass on a hosted runner; a failure here does not fail the run until it has.
-    continue-on-error: true
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: ./.github/actions/go
 
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

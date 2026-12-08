@@ -1,6 +1,4 @@
-use std::io::{ErrorKind, Read};
 use std::os::fd::OwnedFd;
-use std::os::unix::net::UnixStream;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,7 +6,7 @@ use std::time::Duration;
 use concord_test_support::port_to_bind_later;
 use concord_tun::route::Op;
 use concord_tun::route::fake::{Gate, Recorder};
-use concord_tun::testing::start_fake;
+use concord_tun::testing::{adoptable, start_fake};
 use concord_tun::{Finished, Prefix, Starting, TunOptions};
 use futures_util::FutureExt;
 use tempfile::TempDir;
@@ -164,14 +162,6 @@ async fn settled(engine: &super::Engine) -> tokio::sync::MutexGuard<'_, Option<A
         .expect("the handed-over work never released the config")
 }
 
-/// The peer end of an adopted descriptor reads end of file once the device has closed it.
-fn still_held(mut ours: &UnixStream) -> bool {
-    match ours.read(&mut [0; 1]) {
-        Ok(read) => read > 0,
-        Err(err) => err.kind() == ErrorKind::WouldBlock,
-    }
-}
-
 #[expect(clippy::disallowed_methods, reason = "a client outside the core")]
 async fn accepts(port: u16) -> bool {
     tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -179,28 +169,43 @@ async fn accepts(port: u16) -> bool {
         .is_ok()
 }
 
+/// The network namespace these run in on Linux starts with its loopback down.
+fn loopback_up() {
+    #[cfg(target_os = "linux")]
+    assert!(
+        std::process::Command::new("ip")
+            .args(["link", "set", "lo", "up"])
+            .status()
+            .is_ok_and(|status| status.success())
+    );
+}
+
 #[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "needs root in a network namespace of its own; creates a TUN interface"
+)]
 async fn an_inherited_start_whose_caller_leaves_still_starts_the_engine() {
+    loopback_up();
     let (engine, port, _home, old, gate) = set_up_with_held_close().await;
     assert!(!accepts(port).await);
-    // A socket is a descriptor the adoption takes, unlike `/dev/null`.
-    let (ours, theirs) = UnixStream::pair().unwrap();
-    ours.set_nonblocking(true).unwrap();
+    let (theirs, still_held) = adoptable().unwrap();
     tokio::select! {
         biased;
         () = gate.reached.notified() => {}
-        _ = engine.start_inherited_tun(theirs.into(), inherited()) => {
+        _ = engine.start_inherited_tun(theirs, inherited()) => {
             panic!("the start finished past the gate")
         }
     }
     gate.release.notify_one();
     let state = settled(&engine).await;
-    assert!(still_held(&ours), "the new device let go of its descriptor");
+    assert!(still_held(), "the new device let go of its descriptor");
     assert!(accepts(port).await, "the listeners did not start");
     assert!(old.wait().now_or_never().is_some());
     assert!(engine.is_running());
     drop(state);
     engine.shutdown().await;
+    assert!(!still_held(), "the device outlived the engine");
 }
 
 #[tokio::test]
@@ -227,13 +232,18 @@ async fn a_vpn_stop_whose_caller_leaves_still_stops_the_engine() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "needs root in a network namespace of its own; creates a TUN interface"
+)]
 async fn a_panic_in_a_handed_over_inherited_start_reaches_its_caller() {
+    loopback_up();
     let (engine, _home) = android_initialized("").await;
     engine.observe_lifecycle(|| panic!("the observer panicked"));
-    let (_ours, theirs) = UnixStream::pair().unwrap();
+    let (theirs, _held) = adoptable().unwrap();
     let caller = tokio::spawn({
         let engine = Arc::clone(&engine);
-        async move { engine.start_inherited_tun(theirs.into(), inherited()).await }
+        async move { engine.start_inherited_tun(theirs, inherited()).await }
     });
     assert!(caller.await.is_err_and(|err| err.is_panic()));
     engine.observe_lifecycle(|| {});

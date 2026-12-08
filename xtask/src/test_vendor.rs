@@ -62,8 +62,9 @@ const SUITES: &[Suite] = &[
     },
     Suite {
         name: "gotatun",
-        // Concord's tests sit in the UDP send path, which only this feature builds.
-        features: "device",
+        // Concord's tests sit in the UDP send path, which only `device` builds. Off macOS and Windows the lib
+        // tests also build upstream's ignored integration tests, which need `tun`.
+        features: "device,tun",
         patched: &["gotatun", "mio", "tokio"],
         siblings: &[],
         skips: &[],

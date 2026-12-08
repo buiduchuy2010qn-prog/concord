@@ -99,16 +99,18 @@ Size every run to the change; no review round runs the full gate.
 `main` takes a commit only when these pass; Test Scope says what a review round runs. `.github/workflows/ci.yaml` runs
 all of it on Linux with `--locked`, split into parallel jobs, and fails if they changed a tracked file (the vendor job
 also if they left an untracked file anywhere, or any file under `vendor/`, ignored ones included). Its Linux test job
-also runs `concord-tun`'s `teardown` and `addresses` tests, which need root, with `--ignored --test-threads=1` in a
+also runs `concord-tun`'s `teardown` and `addresses` tests and `concord-engine`'s `engine::tun_tests` that adopt a
+TUN interface, which need root, with `--ignored --test-threads=1` in a
 network namespace of their own (`sudo unshare -n` as cargo's runner), and the same way `concord-tun`'s `kernel_peer`
 and `concord-proxy`'s `stack_kernel_peer` tests: a kernel TCP socket against the TUN stack (the kernel opens) and the
 tunnel stack (the stack opens) through a TUN interface, with lost handshake segments, netem on both directions (loss, reordering,
 duplication, delay, MTUs of 1280 and 576), closes from either end and resets. They need `tc`, `ss` and the `ifb` and
 `sch_netem` modules (`.github/actions/netem`). It also runs clippy and the tests on macOS, clippy
-for the three Android ABIs FlClash ships and for Windows (the Windows job does not fail the run yet), the arm64-v8a
+for the three Android ABIs FlClash ships and for Windows, the arm64-v8a
 release `libconcord.so` against its size budget, and the interop tests whose peers are fetched releases: mihomo's and
-sing-box's clients against Concord's servers among them. Run the clippy of every platform whose code the change
-touches.
+sing-box's clients against Concord's servers among them. Its jobs install the Go go.mod names
+(`.github/actions/go`), and its desktop and Android release builds require the Tailscale library. Run the clippy of
+every platform whose code the change touches.
 
 ```sh
 cargo fmt --check

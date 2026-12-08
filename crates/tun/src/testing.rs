@@ -2,6 +2,8 @@
 
 use std::future::poll_fn;
 use std::io::{self, IoSlice};
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -379,6 +381,42 @@ pub fn start_fake(options: &TunOptions, recorder: Recorder) -> io::Result<Starti
         deps,
         None,
     ))
+}
+
+/// A descriptor `DeviceSource::Adopt` takes, and whether anything still holds it. Linux adopts
+/// only a TUN descriptor, so there it opens an interface, which takes `CAP_NET_ADMIN`.
+#[cfg(target_os = "linux")]
+pub fn adoptable() -> io::Result<(OwnedFd, impl Fn() -> bool)> {
+    use std::os::fd::AsFd;
+
+    let device = tun_rs::DeviceBuilder::new().build_sync()?;
+    let listed = format!("{}:", device.name()?);
+    let fd = device.as_fd().try_clone_to_owned()?;
+    // The interface leaves with its last descriptor.
+    let held = move || {
+        std::fs::read_to_string("/proc/self/net/dev").is_ok_and(|devices| {
+            devices
+                .lines()
+                .any(|line| line.trim_start().starts_with(&listed))
+        })
+    };
+    Ok((fd, held))
+}
+
+/// A descriptor `DeviceSource::Adopt` takes, and whether anything still holds it.
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn adoptable() -> io::Result<(OwnedFd, impl Fn() -> bool)> {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+
+    let (ours, theirs) = UnixStream::pair()?;
+    ours.set_nonblocking(true)?;
+    // The peer reads end of file once the other end has closed.
+    let held = move || match (&ours).read(&mut [0; 1]) {
+        Ok(read) => read > 0,
+        Err(err) => err.kind() == io::ErrorKind::WouldBlock,
+    };
+    Ok((theirs.into(), held))
 }
 
 #[cfg(test)]

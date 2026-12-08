@@ -114,17 +114,17 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      # Budgets in bytes, about 20% above each library's size when they were set; `ci.yaml` holds arm64-v8a's.
+      # Budgets in bytes, 5 to 7% above each library's size when they were set; `ci.yaml` holds arm64-v8a's.
       matrix:
         include:
           - target: armv7-linux-androideabi
             clang: armv7a-linux-androideabi
             abi: armeabi-v7a
-            budget: 21000000
+            budget: 24000000
           - target: x86_64-linux-android
             clang: x86_64-linux-android
             abi: x86_64
-            budget: 36000000
+            budget: 40000000
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
