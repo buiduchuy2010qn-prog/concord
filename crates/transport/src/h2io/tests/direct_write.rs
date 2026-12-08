@@ -24,6 +24,7 @@ pub(super) struct WriteControl {
 struct WriteControlInner {
     paused: bool,
     flush_paused: bool,
+    flush_paused_after_write: bool,
     panic_once: bool,
     max_chunk: usize,
     budget: Option<usize>,
@@ -40,6 +41,7 @@ impl WriteControl {
             state: Arc::new(Mutex::new(WriteControlInner {
                 paused: false,
                 flush_paused: false,
+                flush_paused_after_write: false,
                 panic_once: false,
                 max_chunk: usize::MAX,
                 budget: None,
@@ -86,6 +88,15 @@ impl WriteControl {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let mut s = lock(&self.state);
         s.flush_paused = true;
+        s.pause_hit = Some(tx);
+        rx
+    }
+
+    /// Pauses flushing once more bytes are written, so a flush already on its way still ends.
+    pub(super) fn pause_flush_of_next_write(&self) -> tokio::sync::oneshot::Receiver<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut s = lock(&self.state);
+        s.flush_paused_after_write = true;
         s.pause_hit = Some(tx);
         rx
     }
@@ -197,6 +208,7 @@ impl AsyncWrite for ControlledWrite {
         match Pin::new(&mut self.inner).poll_write(cx, slice) {
             Poll::Ready(Ok(n)) => {
                 let mut s = lock(&self.ctrl.state);
+                s.flush_paused |= std::mem::take(&mut s.flush_paused_after_write);
                 if let Some(rem) = s.budget.as_mut() {
                     *rem = rem.saturating_sub(n);
                 }

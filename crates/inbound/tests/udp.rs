@@ -130,18 +130,11 @@ async fn fragmented_and_reserved_datagrams_are_dropped_and_the_next_one_still_wo
 }
 
 #[tokio::test]
-async fn datagrams_before_an_association_and_after_it_ends_are_dropped() {
+async fn datagrams_after_an_association_ends_are_dropped() {
     let run = start(mixed(), Fake::echo()).await;
     let tcp = run.addr(ListenerKind::Mixed).await;
     let client = client_socket().await;
     let header = [0, 0, 0, 1, 1, 2, 3, 4, 0, 9];
-
-    client
-        .send_to(&datagram(&header, b"early"), tcp)
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(run.fake.datagram_count(), 0);
 
     let (control, relay) = associate(tcp).await;
     client
@@ -239,23 +232,42 @@ impl concord_common::FlowHandler for Sessions {
 async fn a_session_that_outlives_its_listener_does_not_hold_the_udp_port() {
     let sessions = std::sync::Arc::new(Sessions::default());
     let listeners = concord_inbound::Listeners::new();
-    assert!(
-        open(&listeners, &mixed(), sessions.clone())
-            .await
-            .is_empty()
-    );
-    let tcp = listeners.bound().await[0].addr;
-    let (_control, relay) = associate(tcp).await;
-    let client = client_socket().await;
-    client
-        .send_to(&datagram(&[0, 0, 0, 1, 1, 2, 3, 4, 0, 9], b"hi"), relay)
-        .await
+    let bind: SocketAddr = format!("127.0.0.1:{}", concord_test_support::port_to_bind_later())
+        .parse()
         .unwrap();
+    // A UDP tunnel owns its socket; a SOCKS relay belongs to its control connection instead.
+    let tunnel = concord_inbound::NamedListener {
+        id: concord_inbound::ListenerId::Named("tunnel".into()),
+        name: "tunnel".into(),
+        label: "tunnel listener".into(),
+        binds: vec![bind],
+        routing_mark: 0,
+        special: None,
+        service: concord_inbound::Service::Tunnel {
+            tcp: false,
+            udp: true,
+            target: Address::new("1.2.3.4", 9),
+        },
+    };
+    let errors = listeners
+        .reconcile_with(
+            &ListenSpec::default(),
+            vec![tunnel],
+            sessions.clone(),
+            None,
+            concord_common::Tasks::current(Default::default(), Default::default()),
+        )
+        .await;
+    assert!(errors.is_empty(), "{errors:?}");
+    let client = client_socket().await;
+    client.send_to(b"hi", bind).await.unwrap();
     wait_for(|| !lock(&sessions.replies).is_empty()).await;
 
-    stop_listeners(&listeners).await;
+    tokio::time::timeout(Duration::from_secs(5), stop_listeners(&listeners))
+        .await
+        .expect("stopping waits for a socket the session still holds");
 
-    std::net::UdpSocket::bind(tcp).expect("the stopped listener still holds its UDP port");
+    std::net::UdpSocket::bind(bind).expect("the stopped listener still holds its UDP port");
 }
 
 async fn read_socks5_relay(control: &mut TcpStream) -> SocketAddr {

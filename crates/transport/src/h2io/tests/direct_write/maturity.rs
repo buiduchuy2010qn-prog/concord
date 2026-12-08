@@ -484,37 +484,34 @@ async fn mt_protocol_error_records_conn_error_before_waking_writers() {
         })),
     });
 
+    let (idle_tx, idle_rx) = oneshot::channel::<()>();
     let (trigger_tx, trigger_rx) = oneshot::channel::<()>();
     let peer = tokio::spawn(async move {
         let mut preface = [0u8; 24];
         far.read_exact(&mut preface).await.unwrap();
         far.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
 
+        // Past its SETTINGS ACK and first DATA the client has nothing of its own left to write.
         let mut seen = Vec::new();
-        let mut trigger_rx = Some(trigger_rx);
-        loop {
-            if let Some(rx) = trigger_rx.take() {
-                let mut header_seen = seen.iter().any(|(k, _, _)| *k == 1);
-                if header_seen {
-                    let _ = rx.await;
-                    let inc: u32 = 0x7fff_ffff - 65_535;
-                    let mut wu = [0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 0];
-                    wu[9..13].copy_from_slice(&inc.to_be_bytes());
-                    far.write_all(&wu).await.unwrap();
-                    let mut settings = [0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0];
-                    settings[11..15].copy_from_slice(&0x7fff_ffffu32.to_be_bytes());
-                    far.write_all(&settings).await.unwrap();
-                    header_seen = false;
-                    let _ = header_seen;
-                } else {
-                    trigger_rx = Some(rx);
-                }
-            }
-            match read_raw_frame(&mut far).await {
-                Ok(frame) => seen.push(frame),
-                Err(_) => return seen,
-            }
+        while !(seen.iter().any(|(k, f, _)| *k == 4 && *f & 1 == 1)
+            && seen.iter().any(|(k, _, _)| *k == 0))
+        {
+            seen.push(read_raw_frame(&mut far).await.unwrap());
         }
+        idle_tx.send(()).unwrap();
+        trigger_rx.await.unwrap();
+
+        let inc: u32 = 0x7fff_ffff - 65_535;
+        let mut wu = [0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        wu[9..13].copy_from_slice(&inc.to_be_bytes());
+        far.write_all(&wu).await.unwrap();
+        let mut settings = [0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0];
+        settings[11..15].copy_from_slice(&0x7fff_ffffu32.to_be_bytes());
+        far.write_all(&settings).await.unwrap();
+        while let Ok(frame) = read_raw_frame(&mut far).await {
+            seen.push(frame);
+        }
+        seen
     });
 
     let (sender, conn) = handshake_split(&client_builder(), client_io).await.unwrap();
@@ -527,35 +524,66 @@ async fn mt_protocol_error_records_conn_error_before_waking_writers() {
         .send_request(http::Request::new(()), false)
         .unwrap();
 
-    // Write 1 byte first so stream 1 HEADERS definitely reaches peer before pausing flush.
-    poll_fn(|cx| send.poll_write_direct(cx, 1, false, |_| Bytes::from_static(b"x")))
+    let step = Duration::from_secs(2);
+    tokio::time::timeout(
+        step,
+        poll_fn(|cx| send.poll_write_direct(cx, 1, false, |_| Bytes::from_static(b"x"))),
+    )
+    .await
+    .expect("first write")
+    .unwrap();
+    tokio::time::timeout(step, idle_rx)
         .await
+        .expect("peer should read the SETTINGS ACK and the first DATA")
         .unwrap();
 
-    ctrl.set_flush_paused(true);
-    poll_fn(|cx| send.poll_write_direct(cx, 4, false, |_| Bytes::from_static(b"abcd")))
+    let held = ctrl.pause_flush_of_next_write();
+    tokio::time::timeout(
+        step,
+        poll_fn(|cx| send.poll_write_direct(cx, 4, false, |_| Bytes::from_static(b"abcd"))),
+    )
+    .await
+    .expect("a held flush does not hold the write that filled it")
+    .unwrap();
+    tokio::time::timeout(step, held)
         .await
+        .expect("that frame's flush should be held")
         .unwrap();
-    let paused = ctrl.pause_flush_and_notify();
-    let writer = tokio::spawn(async move {
-        loop {
-            match poll_fn(|cx| send.poll_write_direct(cx, 1, false, |_| Bytes::from_static(b"a")))
-                .await
-            {
-                Ok(_) => {}
-                Err(err) => return err,
+
+    let (parked_tx, parked_rx) = oneshot::channel::<()>();
+    let (failed_tx, failed_rx) = oneshot::channel();
+    // On a thread of its own, so the connection task's wake runs it while that task still runs;
+    // on a worker it would wait in the waker's slot until the error had long been recorded.
+    let runtime = tokio::runtime::Handle::current();
+    std::thread::spawn(move || {
+        runtime.block_on(async move {
+            let mut parked_tx = Some(parked_tx);
+            loop {
+                let write = poll_fn(|cx| {
+                    let polled = send.poll_write_direct(cx, 1, false, |_| Bytes::from_static(b"a"));
+                    if polled.is_pending()
+                        && let Some(tx) = parked_tx.take()
+                    {
+                        let _ = tx.send(());
+                    }
+                    polled
+                });
+                if let Err(err) = write.await {
+                    let _ = failed_tx.send(err);
+                    return;
+                }
             }
-        }
+        });
     });
-    tokio::time::timeout(Duration::from_secs(2), paused)
+    tokio::time::timeout(step, parked_rx)
         .await
-        .expect("writer should park on paused flush")
+        .expect("writer should park behind the held flush")
         .unwrap();
 
     trigger_tx.send(()).unwrap();
     ctrl.set_flush_paused(false);
 
-    let writer_err = tokio::time::timeout(Duration::from_secs(2), writer)
+    let writer_err = tokio::time::timeout(Duration::from_secs(2), failed_rx)
         .await
         .expect("writer must wake on protocol error")
         .unwrap();

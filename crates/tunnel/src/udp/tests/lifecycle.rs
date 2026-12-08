@@ -1641,6 +1641,7 @@ async fn plain_session_early_receive_exit_does_not_publish_dead_slot() {
     struct CountingSink {
         requests: AtomicUsize,
         closed: AtomicUsize,
+        ended: tokio::sync::Notify,
     }
     impl concord_common::EventSink for CountingSink {
         fn enabled(&self) -> bool {
@@ -1653,12 +1654,14 @@ async fn plain_session_early_receive_exit_does_not_publish_dead_slot() {
         }
         fn closed(&self, _record: &ConnRecord) {
             self.closed.fetch_add(1, Ordering::SeqCst);
+            self.ended.notify_one();
         }
     }
 
     let sink = Arc::new(CountingSink {
         requests: AtomicUsize::new(0),
         closed: AtomicUsize::new(0),
+        ended: tokio::sync::Notify::new(),
     });
     let table = ConnTable::new(sink.clone(), crate::test_tasks());
     let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
@@ -1714,6 +1717,10 @@ async fn plain_session_early_receive_exit_does_not_publish_dead_slot() {
         1,
         "short-lived plain session that ended before publish still announces Request"
     );
+    // The connection closes when the receive task drops the session, after it closed the wire.
+    tokio::time::timeout(Duration::from_secs(2), sink.ended.notified())
+        .await
+        .expect("the dead session's connection must close");
     assert_eq!(sink.closed.load(Ordering::SeqCst), 1);
 
     let state2 = udp_state(dst.clone());
