@@ -663,6 +663,43 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_2022_request_under_900_bytes_carries_1_to_900_bytes_of_zero_padding() {
+        let kind = parse_method("2022-blake3-aes-128-gcm").unwrap();
+        let key = SsKey::new(kind, "AAAAAAAAAAAAAAAAAAAAAA==").unwrap();
+        let target = Address::new("example.test", 443);
+        let address = 1 + 1 + "example.test".len() + 2;
+        for (payload, allowed) in [(1, 1..=900), (899, 1..=900), (900, 0..=0)] {
+            let (near, mut far) = tokio::io::duplex(1 << 16);
+            let mut client = ClientStream::new(near, new_context(), &key, &target);
+            client.write_all(&vec![7; payload]).await.unwrap();
+            client.flush().await.unwrap();
+            let mut fixed = vec![0; kind.salt_len() + 11 + kind.tag_len()];
+            far.read_exact(&mut fixed).await.unwrap();
+            let (salt, fixed) = fixed.split_at_mut(kind.salt_len());
+            let mut cipher = shadowsocks::crypto::v2::tcp::TcpCipher::new(kind, key.key(), salt);
+            assert!(cipher.decrypt_packet(fixed));
+            let mut header =
+                vec![0; usize::from(u16::from_be_bytes([fixed[9], fixed[10]])) + kind.tag_len()];
+            far.read_exact(&mut header).await.unwrap();
+            assert!(cipher.decrypt_packet(&mut header));
+            let padding = usize::from(u16::from_be_bytes([header[address], header[address + 1]]));
+            assert!(
+                allowed.contains(&padding),
+                "{payload}-byte payload, {padding} bytes of padding"
+            );
+            let padding = &header[address + 2..address + 2 + padding];
+            assert!(
+                padding.iter().all(|&byte| byte == 0),
+                "{payload}-byte payload"
+            );
+            assert_eq!(
+                header.len() - kind.tag_len() - address - 2 - padding.len(),
+                payload
+            );
+        }
+    }
+
     async fn split_echo(method: &str, password: &str) {
         let kind = parse_method(method).unwrap();
         let key = SsKey::new(kind, password).unwrap();

@@ -246,3 +246,44 @@ async fn h3_settings_omit_disabled_extensions_only_when_opted_in() {
         );
     }
 }
+
+async fn peer_datagram_support(control: &'static [u8]) -> bool {
+    let (server, client, addr) = endpoints();
+    let (peer, conn) = tokio::join!(
+        async { server.accept().await.unwrap().await.unwrap() },
+        async { client.connect(addr, "localhost").unwrap().await.unwrap() },
+    );
+    let (mut driver, _requests) = h3::client::builder()
+        .build::<_, _, bytes::Bytes>(h3_quinn::Connection::new(conn))
+        .await
+        .unwrap();
+    let early =
+        std::future::poll_fn(|cx| std::task::Poll::Ready(driver.poll_peer_datagrams(cx))).await;
+    assert!(
+        early.is_pending(),
+        "answered before the peer's SETTINGS: {early:?}"
+    );
+    let mut settings = peer.open_uni().await.unwrap();
+    settings.write_all(control).await.unwrap();
+    let support = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        std::future::poll_fn(|cx| driver.poll_peer_datagrams(cx)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    drop(settings);
+    support
+}
+
+#[tokio::test]
+async fn peer_datagram_support_is_answered_from_the_peers_settings_once_they_arrive() {
+    assert!(peer_datagram_support(&[0x00, 0x04, 0x02, 0x33, 0x01]).await);
+    assert!(!peer_datagram_support(&[0x00, 0x04, 0x02, 0x33, 0x00]).await);
+    assert!(!peer_datagram_support(&[0x00, 0x04, 0x00]).await);
+}
+
+#[tokio::test]
+async fn a_peer_with_only_warps_draft_00_datagram_setting_supports_datagrams() {
+    assert!(peer_datagram_support(&[0x00, 0x04, 0x03, 0x42, 0x76, 0x01]).await);
+}

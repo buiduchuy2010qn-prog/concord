@@ -4,8 +4,9 @@
     reason = "the test talks to a loopback listener directly"
 )]
 //! A Shadowsocks 2022 server reads timestamps on the engine's clock. The vendored crate's
-//! clock is process-wide and its clients stamp with it too, so this runs in a binary of its
-//! own and seals every request before a server installs a clock.
+//! clock is process-wide and its TCP client stamps with it too (its UDP relay keeps the system
+//! clock), so this runs in a binary of its own and seals every request before a server installs
+//! a clock.
 
 #[path = "../src/ss/udp/vendor_test.rs"]
 mod vendor_test;

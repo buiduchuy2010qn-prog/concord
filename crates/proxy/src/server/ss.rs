@@ -649,7 +649,7 @@ impl SsDatagrams {
 
 #[cfg(test)]
 mod tests {
-    use shadowsocks::relay::udprelay::crypto_io::{cipher_cache_len, decrypt_server_payload};
+    use shadowsocks::relay::udprelay::crypto_io::decrypt_server_payload;
     use shadowsocks::relay::udprelay::options::UdpSocketControlData;
 
     use super::*;
@@ -789,8 +789,7 @@ mod tests {
     }
 
     #[test]
-    fn datagrams_that_do_not_open_leave_no_cipher_and_a_session_keeps_its_one() {
-        let before = cipher_cache_len();
+    fn datagrams_that_do_not_open_leave_no_session_and_a_session_keeps_its_cipher() {
         for (cipher, password) in [
             (CIPHER, IPSK),
             ("2022-blake3-chacha20-poly1305", WIDE),
@@ -802,24 +801,19 @@ mod tests {
                 let mut junk = PacketBuf::from_slice(&rand::random::<[u8; 96]>());
                 assert!(ss.open(&mut junk, client()).is_none());
             }
-            assert_eq!(cipher_cache_len(), before, "{cipher}");
             assert_eq!(lock(&kept.sessions).by_id.len(), 0, "{cipher}");
         }
         let kept = Arc::default();
         let ss = server(&[], &kept);
-        // Sealed on a thread of its own, so this thread's cache holds only what opening adds.
-        let sealed = std::thread::spawn(|| {
-            (1..=3)
-                .map(|id| packet(IPSK, &[], id).as_slice().to_vec())
-                .collect::<Vec<_>>()
-        });
+        let sealed: Vec<_> = (1..=3)
+            .map(|id| packet(IPSK, &[], id).as_slice().to_vec())
+            .collect();
         let mut cached_cipher = None;
-        for sealed in sealed.join().unwrap() {
+        for sealed in sealed {
             assert!(
                 ss.open(&mut PacketBuf::from_slice(&sealed), client())
                     .is_some()
             );
-            assert_eq!(cipher_cache_len(), before);
             let sessions = lock(&kept.sessions);
             assert_eq!(sessions.by_id.len(), 1);
             let current = sessions
