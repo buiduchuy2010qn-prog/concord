@@ -2,13 +2,16 @@
 
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::sync::Arc;
 
-use concord_api::RuleView;
+use concord_api::{RuleView, connection_info};
+use concord_common::ConnRecord;
 use concord_platform::local_utc_offset;
 use concord_proto::types::{
     ConnectionInfo, DelayRecord, DnsQueryResult, DnsRecord, GeneralState, GroupInfo, LogLevel,
     Network, NodeInfo, ProviderInfo, ProxyGroups, ProxyState,
 };
+use serde::ser::SerializeSeq;
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value, json};
 use time::format_description::well_known::Rfc3339;
@@ -540,15 +543,19 @@ pub struct Snapshot {
     pub download_total: i64,
     pub upload_total: i64,
     #[serde(serialize_with = "connection_seq")]
-    pub connections: Vec<ConnectionInfo>,
+    pub connections: Vec<Arc<ConnRecord>>,
     pub memory: u64,
 }
 
 fn connection_seq<S: Serializer>(
-    list: &[ConnectionInfo],
+    list: &[Arc<ConnRecord>],
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    serializer.collect_seq(list.iter().map(connection))
+    let mut entries = serializer.serialize_seq(Some(list.len()))?;
+    for record in list {
+        entries.serialize_element(&connection(&connection_info(record)))?;
+    }
+    entries.end()
 }
 
 fn dns_records(records: &[DnsRecord]) -> Value {
@@ -599,8 +606,84 @@ pub fn dns(result: &DnsQueryResult) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::sync::atomic::Ordering;
+
+    use concord_common::{ConnMeta, DnsMode, Host, InboundInfo, InboundKind};
+
     use super::*;
+
+    pub(crate) fn record(seq: u64) -> Arc<ConnRecord> {
+        Arc::new(sparse(seq))
+    }
+
+    fn sparse(seq: u64) -> ConnRecord {
+        let meta = ConnMeta {
+            network: concord_common::Network::Tcp,
+            inbound: InboundInfo::new(InboundKind::Socks5),
+            src: "127.0.0.1:1234".parse().unwrap(),
+            dst_ip: None,
+            dst_port: 443,
+            host: Host::default(),
+            sniff_host: Host::default(),
+            dns_mode: None,
+            uid: None,
+            process: String::new(),
+            process_path: String::new(),
+            remote_destination: String::new(),
+            src_geoip: None,
+            dst_geoip: None,
+            src_asn: String::new(),
+            dst_asn: String::new(),
+            rematch_name: String::new(),
+            special_rules: String::new(),
+            special_proxy: String::new(),
+        };
+        let mut record = ConnRecord::new(
+            meta,
+            Box::new([Arc::from("DIRECT")]),
+            Box::new([]),
+            Arc::from("MATCH"),
+            Arc::from(""),
+            true,
+            0,
+        );
+        record.seq = seq;
+        record
+    }
+
+    fn dense(seq: u64) -> ConnRecord {
+        let mut record = sparse(seq);
+        let meta = &mut record.meta;
+        meta.network = concord_common::Network::Udp;
+        meta.inbound = InboundInfo::new(InboundKind::Tun);
+        meta.inbound.name = "in-\"main\"\\1".into();
+        meta.inbound.addr = Some("198.18.0.1:7890".parse().unwrap());
+        meta.inbound.user = Some("u\"ser\r\n".into());
+        meta.src = "[::1]:65535".parse().unwrap();
+        meta.dst_ip = Some("2001:db8::1".parse().unwrap());
+        meta.host = Host::from("sub.\"quoted\"\\host\n\t\u{0001}中文.example.test");
+        meta.sniff_host = Host::from("sniff.example.test");
+        meta.dns_mode = Some(DnsMode::FakeIp);
+        meta.uid = Some(1000);
+        meta.process = "app \"name\" 日本語".into();
+        meta.process_path = "C:\\Program Files\\App\\bin.exe".into();
+        meta.remote_destination = "93.184.216.34".into();
+        meta.src_geoip = Some(vec!["CN".into(), "PRIVATE".into()]);
+        meta.dst_geoip = Some(Vec::new());
+        meta.src_asn = "AS13335".into();
+        meta.dst_asn = "AS15169".into();
+        meta.rematch_name = "re\"match".into();
+        meta.special_rules = "sp\\rules".into();
+        meta.special_proxy = "sp\"proxy".into();
+        record.chains = Box::new([Arc::from("exit-node"), Arc::from("GLOBAL")]);
+        record.provider_chains = Box::new([Arc::from("provider-a"), Arc::from("")]);
+        record.rule = "DomainSuffix".into();
+        record.rule_payload = "example.\"test\"".into();
+        record.upload.store(u64::MAX, Ordering::Relaxed);
+        record.download.store(987_654_321_000, Ordering::Relaxed);
+        record
+    }
 
     fn legacy_connection(info: &ConnectionInfo) -> Value {
         json!({
@@ -781,15 +864,17 @@ mod tests {
             );
         }
 
+        let records = [Arc::new(dense(7)), record(8)];
+        let infos = records.each_ref().map(|record| connection_info(record));
         let snap_new = serde_json::to_vec(&Snapshot {
             download_total: 789_012,
             upload_total: 123_456,
-            connections: list.to_vec(),
+            connections: records.to_vec(),
             memory: 4_096,
         })
         .unwrap();
         let snap_old =
-            serde_json::to_vec(&legacy_snapshot(list.iter(), 123_456, 789_012, 4_096)).unwrap();
+            serde_json::to_vec(&legacy_snapshot(infos.iter(), 123_456, 789_012, 4_096)).unwrap();
         assert_eq!(
             std::str::from_utf8(&snap_new).unwrap(),
             std::str::from_utf8(&snap_old).unwrap()

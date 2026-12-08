@@ -17,6 +17,7 @@ pub use concord_engine::{
     UpdateRequest as ConfigUpdate,
 };
 pub use control::{Control, ControlOptions, ControllerSettings, Reload};
+pub use convert::connection_info;
 #[cfg(unix)]
 pub use fds::AdoptedFds;
 pub use logging::{LogBridge, LogGate};

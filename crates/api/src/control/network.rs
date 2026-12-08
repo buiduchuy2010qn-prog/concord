@@ -1,3 +1,6 @@
+use std::sync::Arc;
+
+use concord_common::ConnRecord;
 use concord_engine::UsageMeasure;
 use concord_proto::ApiError;
 use concord_proto::types::*;
@@ -9,8 +12,8 @@ use crate::stream::Subscription;
 use crate::watch as streams;
 
 impl Control {
-    pub fn connection_snapshot(&self) -> ConnectionSnapshot {
-        streams::connection_snapshot(&self.engine)
+    pub fn connection_records(&self) -> Vec<Arc<ConnRecord>> {
+        self.engine.connections()
     }
 
     pub fn traffic_totals(&self) -> (i64, i64) {

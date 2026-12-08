@@ -40,9 +40,10 @@ nodes (`dialer-proxy` may name a group) through `NodeDialer`; DNS dials through 
 which the tunnel implements over the runtime of the resolver's config and guards against loops; providers download through `group::Fetcher`; MITM is offered
 flows through `common::intercept`, and the engine's default-on `mitm` feature links it.
 
-The control crates take what they need below `api` from the crate that owns it: `common`'s `sync` and `Tasks`, and
-the platform's clock for the controller's timestamps. `api` re-exports a lower type only where its own signatures
-carry it (`Origin`, `ControllerCors`), not to route around `check-layers`.
+The control crates take what they need below `api` from the crate that owns it: `common`'s `sync`, `Tasks` and the
+`ConnRecord`s the controller writes `/connections` from, and the platform's clock for the controller's timestamps.
+`api` re-exports a lower type only where its own signatures carry it (`Origin`, `ControllerCors`), not to route around
+`check-layers`.
 
 ## TCP Data Path
 

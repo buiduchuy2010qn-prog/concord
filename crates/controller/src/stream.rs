@@ -7,10 +7,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use concord_api::{Control, ControlService, Delivery, EventStream};
-use concord_common::Tasks;
-use concord_proto::types::{
-    ConnectionInfo, Empty, LogLevel, LogWatchParams, Traffic, TrafficWatchParams,
-};
+use concord_common::{ConnRecord, Tasks};
+use concord_proto::types::{Empty, LogLevel, LogWatchParams, Traffic, TrafficWatchParams};
 use futures_util::stream::{self, BoxStream};
 use futures_util::{SinkExt, StreamExt};
 use http::header::{self, HeaderValue};
@@ -231,7 +229,7 @@ pub async fn logs(control: &Arc<Control>, level: LogLevel, structured: bool) -> 
 }
 
 pub async fn connection_snapshot(control: &Arc<Control>) -> shapes::Snapshot {
-    let mut connections = control.connection_snapshot().connections;
+    let mut connections = control.connection_records();
     sort_connections(&mut connections);
     let (upload_total, download_total, memory) = snapshot_totals(control).await;
     shapes::Snapshot {
@@ -242,8 +240,8 @@ pub async fn connection_snapshot(control: &Arc<Control>) -> shapes::Snapshot {
     }
 }
 
-fn sort_connections(list: &mut [ConnectionInfo]) {
-    list.sort_unstable_by_key(|info| info.id);
+fn sort_connections(list: &mut [Arc<ConnRecord>]) {
+    list.sort_unstable_by_key(|record| record.seq);
 }
 
 async fn snapshot_totals(control: &Arc<Control>) -> (i64, i64, u64) {
@@ -271,27 +269,11 @@ pub fn connections(control: Arc<Control>, period: Duration) -> Frames {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn info(id: u64) -> ConnectionInfo {
-        serde_json::from_value(json!({
-            "id": id,
-            "start": 1_700_000_000_000i64,
-            "network": "tcp",
-            "sourceIp": "127.0.0.1",
-            "sourcePort": 1234,
-            "destinationPort": 443,
-            "inboundType": "socks5",
-            "chains": ["DIRECT"],
-            "rule": "MATCH",
-            "upload": id * 10,
-            "download": id * 20,
-        }))
-        .unwrap()
-    }
+    use crate::shapes::tests::record;
 
     #[test]
     fn direct_snapshot_sorts_connection_ids_numerically() {
-        let mut list = vec![info(10), info(2), info(100), info(1)];
+        let mut list = [10, 2, 100, 1].map(record).to_vec();
         sort_connections(&mut list);
         let snap = shapes::Snapshot {
             connections: list,

@@ -74,10 +74,6 @@ fn snapshot_of(records: &[Arc<ConnRecord>]) -> ConnectionSnapshot {
     }
 }
 
-pub fn connection_snapshot(engine: &Engine) -> ConnectionSnapshot {
-    snapshot_of(&engine.connections())
-}
-
 pub fn connections(
     engine: &Engine,
     bus: &EventBus,

@@ -550,16 +550,17 @@ impl ConnTable {
     /// A report reads counters when its turn comes, so it skips what closed before it and a
     /// close queued after it is heard after it.
     fn offer_traffic(&self, batch: Vec<Arc<Tracked>>) {
-        let deltas: Vec<_> = batch
-            .iter()
-            .filter(|tracked| !tracked.record.is_closed())
-            .map(|tracked| TrafficDelta {
-                seq: tracked.record.seq,
-                id: tracked.record.id.clone(),
-                upload: tracked.record.upload.load(Ordering::Relaxed),
-                download: tracked.record.download.load(Ordering::Relaxed),
-            })
-            .collect();
+        let mut deltas = Vec::with_capacity(batch.len());
+        deltas.extend(
+            batch
+                .iter()
+                .filter(|tracked| !tracked.record.is_closed())
+                .map(|tracked| TrafficDelta {
+                    seq: tracked.record.seq,
+                    upload: tracked.record.upload.load(Ordering::Relaxed),
+                    download: tracked.record.download.load(Ordering::Relaxed),
+                }),
+        );
         if deltas.is_empty() || self.events.offer(CoreEvent::RequestTraffic(deltas)) {
             return;
         }

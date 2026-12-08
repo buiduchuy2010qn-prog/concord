@@ -625,7 +625,6 @@ mod tests {
     fn delta(seq: u64, upload: u64) -> TrafficDelta {
         TrafficDelta {
             seq,
-            id: String::new(),
             upload,
             download: 0,
         }

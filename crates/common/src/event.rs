@@ -204,7 +204,6 @@ pub struct StateChange {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrafficDelta {
     pub seq: u64,
-    pub id: String,
     pub upload: u64,
     pub download: u64,
 }

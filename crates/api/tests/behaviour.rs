@@ -1689,9 +1689,9 @@ async fn mixed_counter_and_non_counter_watchers_preserve_periodic_and_final_tota
         loop {
             let ready = rig
                 .control
-                .connection_snapshot()
-                .connections
+                .connection_records()
                 .iter()
+                .map(|record| concord_api::connection_info(record))
                 .any(|conn| conn.id == id && (conn.upload, conn.download) == (4, 4));
             if ready {
                 break;
