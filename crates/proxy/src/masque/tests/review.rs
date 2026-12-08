@@ -555,3 +555,73 @@ async fn masque_send_h3_answers_an_oversized_packet_with_the_clients_datagram_li
         );
     }
 }
+
+#[tokio::test]
+async fn masque_send_h3_answers_a_datagram_quinn_refuses_after_the_limit_admitted_it() {
+    let server = fixture::h3_server(false, 200).await;
+    let mut config = config(&server, "h3");
+    let crate::quic::LinkTransport::Fixed(ref mut transport) = config.link.transport else {
+        panic!("masque link uses a fixed transport");
+    };
+    // A send buffer below the path limit: Quinn refuses as too large a datagram
+    // that `max_datagram_size` still reports room for.
+    Arc::get_mut(transport)
+        .unwrap()
+        .mtu_discovery_config(None)
+        .datagram_send_buffer_size(512);
+    let env = test_env();
+    let cx = DialCx::new(&env, Initiator::Direct, None);
+    let client = h3::Client::connect(&config, &cx).await.unwrap();
+    let id = client
+        .request(&config, None)
+        .await
+        .unwrap()
+        .id()
+        .into_inner();
+    let Wired {
+        stack: local,
+        send: _inbound,
+        recv: outgoing,
+        driver: _driver,
+        ..
+    } = Stack::start(
+        &StackConfig {
+            addrs: vec!["10.8.0.2".parse().unwrap(), "fd08::2".parse().unwrap()],
+            mtu: 9000,
+            gso: false,
+        },
+        &crate::testing::test_tasks(),
+    );
+    let (incoming, mut injected) = crate::stack::StackSend::channel(8);
+    let sending = client.clone();
+    let _sender =
+        tokio::spawn(
+            async move { super::tunnel::send_h3(outgoing, &incoming, &sending, id).await },
+        );
+    let limit = client.quic.conn.max_datagram_size().unwrap();
+    let header = super::datagram::header_len(id).unwrap();
+
+    let port = local.bind_udp().unwrap();
+    for (target, ip_header) in [("10.9.0.1:7", 20), ("[fd09::1]:7", 40)] {
+        let target: SocketAddr = target.parse().unwrap();
+        let payload = [42; 600];
+        assert!(
+            header + ip_header + 8 + payload.len() <= limit,
+            "limit {limit}"
+        );
+        poll_fn(|cx| port.poll_send_to(cx, &payload, target))
+            .await
+            .unwrap();
+        let too_big = tokio::time::timeout(Duration::from_secs(2), injected.recv())
+            .await
+            .expect("the refused datagram got no Packet Too Big")
+            .unwrap();
+        let view = concord_netstack::wire::parse_ip(&too_big).unwrap();
+        let (kind, quoted_dst, expected) = match target.ip() {
+            std::net::IpAddr::V4(ip) => (3, view.l4.get(24..28), ip.octets().to_vec()),
+            std::net::IpAddr::V6(ip) => (2, view.l4.get(32..48), ip.octets().to_vec()),
+        };
+        assert_eq!(view.l4[0], kind, "{target}");
+        assert_eq!(quoted_dst, Some(expected.as_slice()), "{target}");
+    }
+}

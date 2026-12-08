@@ -428,7 +428,8 @@ impl TcpStack {
     }
 
     /// Hands an ICMP error to the connection whose segment it quotes. False when `view` is
-    /// not an ICMP error about TCP, which leaves it to the host.
+    /// not an ICMP error about TCP, which leaves it to the host. A caller that gathers
+    /// arrivals [`flush`](Self::flush)es them first, so the error meets the state they leave.
     pub fn icmp_error(&mut self, view: &IpView<'_>, egress: &mut dyn Egress) -> bool {
         let Some((error, quoted)) = crate::icmp::parse_error(view) else {
             return false;

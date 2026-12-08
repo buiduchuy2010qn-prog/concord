@@ -8,6 +8,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use concord_common::sync::lock;
 use concord_common::{Address, Network};
+use concord_netstack::icmp::{PACKET_TOO_BIG_MAX, build_packet_too_big};
 use concord_tun::testing::{FakeNet, fake_device, fake_queues};
 use concord_tun::{
     Device, DnsConfig, DnsHijack, DnsMatcher, IpStack, NetStack, StackOptions, StackStats,
@@ -1012,5 +1013,50 @@ async fn an_idle_established_flow_outlives_the_handshake_timeout() {
     assert_eq!(h.stats.snapshot().tcp_active, 1);
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(h.stats.snapshot().tcp_active, 0);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_packet_too_big_from_the_host_resends_at_the_path_size() {
+    let mut h = start(StackOptions::new(concord_common::Tasks::current(
+        Default::default(),
+        Default::default(),
+    )));
+    let mut peer = TcpPeer::new("10.0.0.2:40060", "1.1.1.1:443");
+    handshake(&h.net, &mut peer).await;
+    let (_, mut stream) = timeout(Duration::from_secs(2), h.tcp.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    stream.write_all(&[7; 1200]).await.unwrap();
+    let next_data = |seq: Option<u32>| {
+        let (net, peer) = (&h.net, &peer);
+        async move {
+            loop {
+                let raw = net.take_vec().await;
+                if peer.parse(&raw).is_some_and(|seg| {
+                    !seg.payload.is_empty() && seq.is_none_or(|seq| seg.seq == seq)
+                }) {
+                    return raw;
+                }
+            }
+        }
+    };
+    let full = timeout(Duration::from_secs(2), next_data(None))
+        .await
+        .unwrap();
+    let path = 1000;
+    assert!(full.len() > path);
+    let mut too_big = vec![0; PACKET_TOO_BIG_MAX];
+    let len = build_packet_too_big(&mut too_big, &full, path).unwrap();
+    too_big.truncate(len);
+    assert!(h.net.inject(&too_big));
+
+    let seq = peer.parse(&full).unwrap().seq;
+    let resent = timeout(Duration::from_secs(2), next_data(Some(seq)))
+        .await
+        .expect("the segment the host refused was not resent");
+    assert!(resent.len() <= path, "resent {} bytes", resent.len());
+    drop(stream);
     h.shutdown().await;
 }

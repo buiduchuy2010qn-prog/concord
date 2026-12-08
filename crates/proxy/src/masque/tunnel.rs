@@ -268,6 +268,7 @@ pub(super) async fn send_h3(
     client: &Client,
     id: u64,
 ) -> io::Result<()> {
+    let header = datagram::header_len(id)?;
     let mut pool: PacketBufPool = PacketBufPool::new(0);
     loop {
         for packet in outgoing.recv(&mut pool).await? {
@@ -275,20 +276,19 @@ pub(super) async fn send_h3(
             if !capsule::decrement_hop(&mut packet) {
                 continue;
             }
-            let Some(limit) = client.quic.conn.max_datagram_size() else {
-                return Err(io::Error::other("MASQUE peer disabled QUIC datagrams"));
-            };
-            let header = datagram::header_len(id)?;
-            if packet.len() + header > limit {
-                if let Some(too_big) = packet_too_big(&packet, limit, header) {
-                    incoming.offer(too_big);
-                }
-                continue;
-            }
             datagram::encode(id, packet.buf_mut())?;
             let bytes = packet.buf_mut().split().freeze();
-            match client.quic.conn.send_datagram(bytes) {
-                Ok(()) | Err(quinn::SendDatagramError::TooLarge) => {}
+            match client.quic.conn.send_datagram(bytes.clone()) {
+                Ok(()) => {}
+                Err(quinn::SendDatagramError::TooLarge) => {
+                    let Some(limit) = client.quic.conn.max_datagram_size() else {
+                        return Err(io::Error::other("MASQUE peer disabled QUIC datagrams"));
+                    };
+                    let original = bytes.get(header..).unwrap_or_default();
+                    if let Some(too_big) = packet_too_big(original, limit, header) {
+                        incoming.offer(too_big);
+                    }
+                }
                 Err(err) => return Err(io::Error::other(err)),
             }
         }

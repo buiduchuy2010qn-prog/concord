@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -68,6 +68,13 @@ fn echo_reply(pool: &TxPool, stats: &StackStats, view: &IpView<'_>) {
     }
 }
 
+fn is_echo_request(view: &IpView<'_>) -> bool {
+    matches!(
+        (view.dst, view.l4.first()),
+        (IpAddr::V4(_), Some(8)) | (IpAddr::V6(_), Some(128))
+    )
+}
+
 impl<D: Device> Driver<D> {
     pub(super) fn handle_packet<'a>(&mut self, packet: &'a [u8], gather: &mut Gather<'a>) {
         let parsed = match parse_packet(packet) {
@@ -111,7 +118,7 @@ impl<D: Device> Driver<D> {
 
     fn dispatch<'a>(&mut self, view: &IpView<'a>, gather: &mut Gather<'a>) {
         match view.kind {
-            L4Kind::Icmp => self.on_icmp(view),
+            L4Kind::Icmp => self.on_icmp(view, gather),
             L4Kind::Udp => match self.parse_udp(view) {
                 Ok(udp) => self.on_udp(view, udp.src_port, udp.dst_port, udp.payload),
                 Err(reason) => self.pool.stats.count_drop(reason),
@@ -120,7 +127,14 @@ impl<D: Device> Driver<D> {
         }
     }
 
-    fn on_icmp(&mut self, view: &IpView<'_>) {
+    fn on_icmp<'a>(&mut self, view: &IpView<'a>, gather: &mut Gather<'a>) {
+        // A forwarded UDP session gets no ICMP error, as in sing-tun (`stack_go_dial.go:217-222`).
+        if !is_echo_request(view) {
+            self.tcp.flush(gather);
+            let mut egress = PoolEgress::new(&self.pool, &self.dev, self.tx_empty());
+            self.tcp.icmp_error(view, &mut egress);
+            return;
+        }
         if !self.options.disable_icmp_forwarding {
             let request = view.packet.to_vec();
             let pool = Arc::clone(&self.pool);
