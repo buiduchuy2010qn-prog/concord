@@ -271,7 +271,7 @@ enum Failure {
 
 struct Outcome {
     upstream_reusable: bool,
-    client_close: bool,
+    next: Next,
 }
 
 fn is_replayable(method: &str, outbound_headers: &Headers, has_body: bool) -> bool {
@@ -417,15 +417,18 @@ async fn write_response<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     let upstream_close = head.status == 101
         || head.headers.has_token("Connection", "close")
         || (head.minor == 0 && !head.headers.has_token("Connection", "keep-alive"));
-    let client_close = upload == Upload::Aborted
-        || framing.is_eof()
-        || !keep_alive
-        || (upstream_close && !framing.is_positive_length());
-    let upstream_reusable = upload == Upload::Complete && !upstream_close && !framing.is_eof();
-    let conn = if client_close {
-        ConnHeader::Close
+    let next = if upload == Upload::Aborted {
+        Next::Linger
+    } else if framing.is_eof() || !keep_alive || (upstream_close && !framing.is_positive_length()) {
+        Next::Close
     } else {
+        Next::Continue
+    };
+    let upstream_reusable = upload == Upload::Complete && !upstream_close && !framing.is_eof();
+    let conn = if next == Next::Continue {
         ConnHeader::KeepAlive
+    } else {
+        ConnHeader::Close
     };
     let out = serialize_response_head(head, ProxyMode::Forward, &framing, conn);
     client.write_all(&out).await.map_err(|_| Failure::Broken)?;
@@ -435,7 +438,7 @@ async fn write_response<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     client.flush().await.map_err(|_| Failure::Broken)?;
     Ok(Outcome {
         upstream_reusable,
-        client_close,
+        next,
     })
 }
 
@@ -565,11 +568,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
                     if outcome.upstream_reusable {
                         self.upstreams.put(key, upstream);
                     }
-                    return Ok(if outcome.client_close {
-                        Next::Close
-                    } else {
-                        Next::Continue
-                    });
+                    return Ok(outcome.next);
                 }
                 // A second attempt cannot be `reused`: `take` removed the pool's only entry.
                 Err(Failure::NothingWritten) if reused && !has_body => {}

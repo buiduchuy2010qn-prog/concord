@@ -35,6 +35,8 @@ pub mod fuzzing;
 pub mod intercept;
 #[cfg(feature = "io")]
 pub mod layered;
+#[cfg(feature = "io")]
+pub mod linger;
 pub mod mesh;
 #[cfg(feature = "io")]
 pub mod outbound;

@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use aws_lc_rs::agreement::PrivateKey as X25519PrivateKey;
 use concord_common::BoxStream;
+use concord_common::linger::linger;
 use ml_kem::ml_kem_768::{Ciphertext, DecapsulationKey};
 use ml_kem::{Decapsulate, KeyExport, Seed};
 use rand::{Rng, RngExt};
@@ -370,6 +371,8 @@ impl Server {
                 let noise = expired_ticket_noise();
                 let _ = io.write_all(&noise).await;
                 let _ = io.flush().await;
+                // The client drops its ticket only if the noise reaches it.
+                linger(&mut io).await;
                 return Err(invalid("expired ticket"));
             }
         };

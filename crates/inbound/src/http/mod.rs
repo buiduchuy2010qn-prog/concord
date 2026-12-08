@@ -13,9 +13,10 @@ use base64::Engine as _;
 use base64::alphabet::STANDARD as BASE64_ALPHABET;
 use base64::engine::{GeneralPurpose, GeneralPurposeConfig};
 use bytes::BytesMut;
+use concord_common::linger::linger;
 use concord_common::quota::{OwnedQuotaGuard, Quota};
 use concord_common::{InboundKind, PeekedStream, Stream};
-use tokio::io::{AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::time::{Instant, timeout_at};
 
 use crate::ctx::{Client, HANDSHAKE_TIMEOUT, ListenCtx, Peer, dst_address};
@@ -43,6 +44,14 @@ pub(crate) struct Session<'a, S> {
 pub(crate) enum Next {
     Continue,
     Close,
+    /// Close while the client may still be sending the request body.
+    Linger,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
+    async fn linger(&mut self) {
+        linger(&mut tokio::io::join(&mut self.rd, &mut self.wr)).await;
+    }
 }
 
 pub(crate) fn status_text(status: u16) -> &'static str {
@@ -87,7 +96,7 @@ fn status_response(minor: u8, status: u16, next: Next) -> Vec<u8> {
     out.extend_from_slice(b"Content-Length: 0\r\n");
     match next {
         Next::Continue => ConnHeader::KeepAlive,
-        Next::Close => ConnHeader::Close,
+        Next::Close | Next::Linger => ConnHeader::Close,
     }
     .write_into(&mut out);
     out.extend_from_slice(b"\r\n");
@@ -119,7 +128,9 @@ impl Reuse {
             || head.headers.has_token("Proxy-Connection", "close");
         // Unread request body bytes would desync the next keep-alive request head.
         let no_body = framing.is_some_and(|framing| !framing.has_body());
-        let after_error = if keep_alive && !client_close && head.minor >= 1 && no_body {
+        let after_error = if !no_body {
+            Next::Linger
+        } else if keep_alive && !client_close && head.minor >= 1 {
             Next::Continue
         } else {
             Next::Close
@@ -254,7 +265,7 @@ impl ConnPhase {
     }
 }
 
-pub(super) async fn write_bounded_until<W: tokio::io::AsyncWrite + Unpin>(
+pub(super) async fn write_bounded_until<W: AsyncWrite + Unpin>(
     writer: &mut W,
     bytes: &[u8],
     deadline: Instant,
@@ -348,11 +359,14 @@ async fn serve_session<S: Stream>(
                 if write_bounded_until(&mut session.wr, &reply, phase.head_deadline(now))
                     .await
                     .is_err()
-                    || reuse.after_error == Next::Close
                 {
                     return;
                 }
-                continue;
+                match reuse.after_error {
+                    Next::Continue => continue,
+                    Next::Close => return,
+                    Next::Linger => return session.linger().await,
+                }
             }
         }
         let Ok(framing) = framing else { return };
@@ -375,6 +389,7 @@ async fn serve_session<S: Stream>(
         }
         match session.forward(request).await {
             Ok(Next::Continue) => {}
+            Ok(Next::Linger) => return session.linger().await,
             _ => return,
         }
     }
@@ -632,6 +647,70 @@ mod tests {
             _payload: concord_common::UdpPayload<'_>,
             _reply: &Arc<dyn concord_common::UdpReply>,
         ) {
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_before_the_request_body_leaves_the_client_able_to_send_it() {
+        use tokio::io::AsyncReadExt as _;
+
+        let required = crate::spec::Policy::from_spec(&crate::ListenSpec {
+            authentication: vec![("u".into(), "p".into())],
+            ..Default::default()
+        });
+        let loopback = std::net::Ipv4Addr::LOCALHOST.into();
+        let shared = Arc::new(crate::ctx::Shared::new(crate::spec::Policy::from_spec(
+            &crate::ListenSpec::default(),
+        )));
+        shared.publish(Arc::new(crate::ctx::Snapshot {
+            handler: Arc::new(EchoOnce),
+            policy: Arc::new(crate::spec::Policy::from_spec(&crate::ListenSpec::default())),
+            tls: None,
+        }));
+        let ctx = Arc::new(ListenCtx {
+            shared: shared.clone(),
+            snapshot: shared.load(),
+            name: Arc::from("http"),
+            special: None,
+        });
+        let peer = Peer {
+            src: "127.0.0.1:40003".parse().unwrap(),
+            local: "127.0.0.1:8080".parse().unwrap(),
+        };
+        let open = CredentialPolicy::from_parts(None, None);
+        let closed =
+            CredentialPolicy::from_parts(required.authenticator(loopback), required.host(loopback));
+
+        for (creds, target, status) in [
+            (open, "http://a.test/", "200 OK"),
+            (open, "ftp://a.test/", "502 Bad Gateway"),
+            (
+                closed,
+                "http://a.test/",
+                "407 Proxy Authentication Required",
+            ),
+        ] {
+            let quota = Arc::new(Quota::new(1));
+            let permit = quota.try_acquire_owned(1).unwrap();
+            let (mut client, server) = tokio::io::duplex(4096);
+            let head =
+                format!("POST {target} HTTP/1.1\r\nHost: a.test\r\nContent-Length: 4\r\n\r\n");
+            let talk = async {
+                client.write_all(head.as_bytes()).await.unwrap();
+                let mut reply = Vec::new();
+                client.read_to_end(&mut reply).await.unwrap();
+                let reply = String::from_utf8(reply).unwrap();
+                assert!(
+                    reply.starts_with(&format!("HTTP/1.1 {status}\r\n")),
+                    "{reply}"
+                );
+                client.write_all(b"body").await.expect(status);
+                client.shutdown().await.unwrap();
+            };
+            tokio::join!(
+                serve(ctx.clone(), server, peer, creds, permit, quota.clone()),
+                talk
+            );
         }
     }
 

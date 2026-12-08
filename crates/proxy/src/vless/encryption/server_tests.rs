@@ -222,18 +222,8 @@ async fn expired_ticket_sends_invalid_header_noise_and_client_recovers_with_1rtt
     }
 }
 
-#[tokio::test]
-async fn replay_0rtt_closes_with_zero_bytes() {
-    let (x_priv, x_pub) = x25519_pair(44);
-    let server = Server::parse(&format!(
-        "mlkem768x25519plus.native.600s.100-35-35.{x_priv}"
-    ))
-    .unwrap()
-    .unwrap();
-    let client = Client::parse(&format!("mlkem768x25519plus.native.0rtt.100-35-35.{x_pub}"))
-        .unwrap()
-        .unwrap();
-
+/// Takes a ticket from `server` by 1-RTT and returns the bytes of the 0-RTT connection using it.
+async fn captured_0rtt(server: &Arc<Server>, client: &Arc<Client>) -> Vec<u8> {
     // Prime a ticket via 1-RTT.
     let (c_io, s_io) = tokio::io::duplex(16 * 1024);
     let s = server.clone();
@@ -259,6 +249,46 @@ async fn replay_0rtt_closes_with_zero_bytes() {
     drop(conn);
     let mut wire = Vec::new();
     capture.read_to_end(&mut wire).await.unwrap();
+    wire
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_ticket_answer_leaves_the_client_able_to_send() {
+    let (x_priv, x_pub) = x25519_pair(45);
+    let decryption = format!("mlkem768x25519plus.native.600s.100-35-35.{x_priv}");
+    let issuer = Server::parse(&decryption).unwrap().unwrap();
+    let restarted = Server::parse(&decryption).unwrap().unwrap();
+    let client = Client::parse(&format!("mlkem768x25519plus.native.0rtt.100-35-35.{x_pub}"))
+        .unwrap()
+        .unwrap();
+    let wire = captured_0rtt(&issuer, &client).await;
+
+    let (mut c, s) = tokio::io::duplex(16 * 1024);
+    let srv = tokio::spawn(async move { restarted.handshake(Box::new(s)).await.is_err() });
+    c.write_all(&wire).await.unwrap();
+    let mut noise = Vec::new();
+    c.read_to_end(&mut noise).await.unwrap();
+    assert!(!noise.is_empty());
+    c.write_all(b"more")
+        .await
+        .expect("the server must still read, or a socket would reset and lose the noise");
+    c.shutdown().await.unwrap();
+    assert!(srv.await.unwrap());
+}
+
+#[tokio::test]
+async fn replay_0rtt_closes_with_zero_bytes() {
+    let (x_priv, x_pub) = x25519_pair(44);
+    let server = Server::parse(&format!(
+        "mlkem768x25519plus.native.600s.100-35-35.{x_priv}"
+    ))
+    .unwrap()
+    .unwrap();
+    let client = Client::parse(&format!("mlkem768x25519plus.native.0rtt.100-35-35.{x_pub}"))
+        .unwrap()
+        .unwrap();
+
+    let wire = captured_0rtt(&server, &client).await;
 
     // First delivery succeeds.
     let (mut c1, s1) = tokio::io::duplex(16 * 1024);
