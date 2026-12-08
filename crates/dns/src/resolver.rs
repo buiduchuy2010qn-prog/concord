@@ -22,6 +22,7 @@ use crate::client::{ClientRef, timed_out};
 use crate::dialer::{self, Cx};
 use crate::lru::{ArcCache, LruCache};
 use crate::record::Trace;
+use crate::shared_dial::shared;
 use crate::trie::DomainTrie;
 use crate::{DomainMatch, IpMatch, msg};
 
@@ -114,22 +115,6 @@ impl fmt::Display for AllFailed {
 impl Error for AllFailed {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         self.0.as_ref().map(|err| err as &(dyn Error + 'static))
-    }
-}
-
-/// The failure of a flight, handed to every query that joined it.
-#[derive(Debug)]
-struct Shared(Arc<io::Error>);
-
-impl fmt::Display for Shared {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl Error for Shared {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(self.0.as_ref())
     }
 }
 
@@ -468,7 +453,7 @@ impl Group {
         note_for(initiator, id);
         match result {
             Ok(message) => Ok((*message).clone()),
-            Err(err) => Err(io::Error::new(err.kind(), Shared(err))),
+            Err(err) => Err(shared(err)),
         }
     }
 

@@ -1087,7 +1087,6 @@ dependencies = [
  "hyper-util",
  "quinn",
  "rand 0.10.3",
- "regex",
  "rustls",
  "thiserror 2.0.21",
  "tokio",

@@ -10,6 +10,7 @@ use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use boring::error::ErrorStack;
 use boring::hpke::HpkeKey;
 use boring::ssl::SslEchKeys;
+use concord_common::error::context;
 use concord_common::sync::lock;
 use rustls::PeerIncompatible;
 use rustls::internal::msgs::codec::Codec;
@@ -174,9 +175,10 @@ impl<T> ByList<T> {
         server_name: &str,
         build: impl FnOnce(&[u8]) -> Result<Arc<T>, TlsError>,
     ) -> io::Result<Arc<T>> {
-        let list = lookup.config_list(server_name).await.map_err(|err| {
-            io::Error::new(err.kind(), format!("resolve ECH config error: {err}"))
-        })?;
+        let list = lookup
+            .config_list(server_name)
+            .await
+            .map_err(|err| context(err, "resolve ECH config error"))?;
         let cached = lock(&self.last).clone();
         if let Some((seen, built)) = cached
             && seen == list
@@ -243,5 +245,25 @@ mod tests {
             err.to_string(),
             "resolve ECH config error: no ECH config found in DNS records"
         );
+    }
+
+    #[derive(Debug)]
+    struct Rejecting;
+
+    #[async_trait]
+    impl EchLookup for Rejecting {
+        async fn config_list(&self, _: &str) -> io::Result<Vec<u8>> {
+            Err(concord_common::CoreError::Rejected("REJECT".into()).into())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lookup_concord_rejected_is_not_a_peer_refusing() {
+        let err = ByList::<u8>::new()
+            .get(&Rejecting, "a.test", |_| Ok(Arc::new(0)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+        assert!(!concord_common::is_refused(&err), "{err}");
     }
 }

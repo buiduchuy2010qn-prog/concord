@@ -1,3 +1,5 @@
+use std::error::Error;
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -215,6 +217,24 @@ impl<T> Drop for Turn<'_, T> {
     }
 }
 
-fn shared(err: Arc<io::Error>) -> io::Error {
-    io::Error::new(err.kind(), err)
+/// One failure handed to every caller that waited on it, with the original's kind and text.
+/// `source` yields the original itself: an `Arc` as the payload would skip to the original's own
+/// causes and hide what the original carries.
+#[derive(Debug)]
+pub(crate) struct Shared(pub(crate) Arc<io::Error>);
+
+impl fmt::Display for Shared {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Error for Shared {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+pub(crate) fn shared(err: Arc<io::Error>) -> io::Error {
+    io::Error::new(err.kind(), Shared(err))
 }

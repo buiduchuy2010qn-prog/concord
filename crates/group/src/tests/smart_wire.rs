@@ -97,6 +97,41 @@ async fn five_corroborated_timeouts_in_a_row_eject_the_node() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn refusals_behind_another_address_failure_are_booked_without_a_test() {
+    let rig = Rig::new(&config());
+    assert_eq!(rig.leaf_at("s", "one.org"), "a");
+    let joined = io::Error::new(
+        io::ErrorKind::NetworkUnreachable,
+        concord_common::Joined(vec![
+            io::Error::from(io::ErrorKind::NetworkUnreachable),
+            refused_by_the_system(),
+        ]),
+    );
+    let fail = || {
+        rig.out.smart_dial_failed(
+            &chain(&["a", "s"]),
+            None,
+            &joined,
+            Duration::from_millis(3),
+            false,
+        );
+    };
+    fail();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for name in ["a", "b", "c"] {
+        assert_eq!(
+            rig.book.get(name).requests.load(Ordering::SeqCst),
+            0,
+            "{name} was tested"
+        );
+    }
+    for _ in 0..4 {
+        fail();
+    }
+    assert_ne!(rig.leaf_at("s", "two.org"), "a");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_dial_error_that_says_nothing_about_the_node_counts_for_nothing() {
     let rig = Rig::new(&config());
     assert_eq!(rig.leaf_at("s", "one.org"), "a");

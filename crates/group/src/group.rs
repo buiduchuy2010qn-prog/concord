@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use concord_common::sync::lock;
-use concord_common::{CoreError, FlowMeta, OutboundKind};
+use concord_common::{CoreError, FlowMeta, OutboundKind, is_refused};
 use concord_config::filter::Matcher;
 use concord_platform::is_local_exhaustion;
 use indexmap::IndexMap;
@@ -752,7 +752,7 @@ impl Group {
             return false;
         }
         let mut fail = lock(&self.fail);
-        let refused = err.to_string().contains("connection refused");
+        let refused = is_refused(err);
         let trigger = if refused {
             true
         } else {

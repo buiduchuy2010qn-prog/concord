@@ -81,7 +81,7 @@ pub use timing::{ConnStep, ConnTiming};
 #[cfg(feature = "io")]
 pub use conn::{ConnEnd, ConnFailure, ConnMeta, ConnRecord, EndReason, FailureKind};
 #[cfg(feature = "io")]
-pub use error::{CoreError, io_error, no_retry};
+pub use error::{CoreError, Joined, io_error, is_refused, no_retry};
 #[cfg(feature = "io")]
 pub use event::{
     Change, CoreEvent, DelayResult, DnsRecord, EventSink, Fetch, GeneralChange, Initiator,

@@ -5,6 +5,7 @@ pub(crate) mod stun;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 
+use concord_common::error::context;
 use concord_common::{Address, DialCx, Initiator, IpVersion, SockOpts};
 use concord_config::proxy::Hysteria2Realm;
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -35,10 +36,6 @@ struct Family {
 
 fn label(v4: bool) -> &'static str {
     if v4 { "v4" } else { "v6" }
-}
-
-fn context(err: io::Error, what: &str) -> io::Error {
-    io::Error::new(err.kind(), format!("{what}: {err}"))
 }
 
 impl Realm {
@@ -83,7 +80,7 @@ impl Realm {
                 .resolver
                 .lookup(&host, IpVersion::Dual, Initiator::Proxy)
                 .await
-                .map_err(|err| context(err, &format!("resolve STUN server: {server}")))?;
+                .map_err(|err| context(err, format!("resolve STUN server: {server}")))?;
             Ok::<_, io::Error>(
                 found
                     .v4
@@ -264,6 +261,8 @@ async fn race(
     reason = "the tests talk to loopback sockets directly"
 )]
 mod tests {
+    use std::sync::Arc;
+
     use concord_common::{DialCx, Initiator};
     use concord_config::proxy::CommonOpts;
     use concord_tls::TrustStore;
@@ -407,5 +406,32 @@ mod tests {
             err.to_string().contains("no STUN servers resolved"),
             "{err}"
         );
+    }
+
+    struct Rejecting;
+
+    #[async_trait::async_trait]
+    impl concord_common::HostResolver for Rejecting {
+        async fn lookup(
+            &self,
+            _host: &str,
+            _version: IpVersion,
+            _initiator: Initiator,
+        ) -> io::Result<concord_common::LookupIps> {
+            Err(concord_common::CoreError::Rejected("REJECT".into()).into())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stun_lookup_concord_rejected_is_not_a_peer_refusing() {
+        let mut env = test_env();
+        env.resolver = Arc::new(Rejecting);
+        let cx = DialCx::new(&env, Initiator::Direct, None);
+        let egress = Egress::new("realm-test", &CommonOpts::default());
+        let mut realm = realm("http://127.0.0.1:9", &[]);
+        realm.stun = vec!["stun.test:3478".into()];
+        let err = realm.punch(&cx, &egress).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused, "{err}");
+        assert!(!concord_common::is_refused(&err), "{err}");
     }
 }

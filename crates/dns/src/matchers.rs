@@ -2,7 +2,10 @@ use std::borrow::Cow;
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use concord_common::addr::is_lan;
 use concord_common::cidr::IpCidrSet;
+use concord_config::domain::wildcard_match;
+use concord_config::filter::{Matcher, compile_pattern};
 use concord_config::net::IpCidr;
 use concord_config::rule::{Cond, RuleDef};
 
@@ -32,26 +35,6 @@ impl CidrSet {
 impl IpMatch for CidrSet {
     fn matches(&self, ip: IpAddr) -> bool {
         self.set.contains(ip)
-    }
-}
-
-fn is_lan(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_private()
-                || v4.is_unspecified()
-                || v4.is_loopback()
-                || v4.is_multicast()
-                || v4.is_link_local()
-        }
-        IpAddr::V6(v6) => {
-            let first = v6.segments().first().copied().unwrap_or(0);
-            (first & 0xfe00) == 0xfc00
-                || v6.is_unspecified()
-                || v6.is_loopback()
-                || v6.is_multicast()
-                || (first & 0xffc0) == 0xfe80
-        }
     }
 }
 
@@ -87,41 +70,11 @@ impl IpMatch for GeoFallback {
     }
 }
 
-fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let (pattern, text) = (pattern.as_bytes(), text.as_bytes());
-    let (mut p, mut t) = (0usize, 0usize);
-    let (mut star, mut mark) = (None::<usize>, 0usize);
-    while t < text.len() {
-        match pattern.get(p) {
-            Some(b'*') => {
-                star = Some(p);
-                mark = t;
-                p += 1;
-            }
-            Some(&c) if c == b'?' || Some(&c) == text.get(t) => {
-                p += 1;
-                t += 1;
-            }
-            _ => match star {
-                Some(s) => {
-                    p = s + 1;
-                    mark += 1;
-                    t = mark;
-                }
-                None => return false,
-            },
-        }
-    }
-    pattern
-        .get(p..)
-        .is_some_and(|rest| rest.iter().all(|c| *c == b'*'))
-}
-
 enum DomainCond {
     Exact(String),
     Suffix(String),
     Keyword(String),
-    Regex(regex::Regex),
+    Regex(Matcher),
     Wildcard(String),
     Set(Arc<dyn DomainMatch>),
     Any,
@@ -139,7 +92,9 @@ impl DomainCond {
             }
             DomainCond::Keyword(word) => host.contains(word.as_str()),
             DomainCond::Regex(re) => re.is_match(host),
-            DomainCond::Wildcard(pattern) => wildcard_match(pattern, host),
+            DomainCond::Wildcard(pattern) => {
+                wildcard_match(pattern.as_bytes(), host.as_bytes(), false)
+            }
             DomainCond::Set(set) => set.matches(host),
             DomainCond::Any => true,
         }
@@ -159,7 +114,7 @@ impl FilterRule {
             Cond::DomainSuffix(suffix) => DomainCond::Suffix(suffix.to_lowercase()),
             Cond::DomainKeyword(word) => DomainCond::Keyword(word.to_lowercase()),
             Cond::DomainRegex(pattern) => DomainCond::Regex(
-                regex::Regex::new(pattern)
+                compile_pattern(pattern, true)
                     .map_err(|err| DnsError::config(format!("{}: {err}", def.text)))?,
             ),
             Cond::DomainWildcard(pattern) => DomainCond::Wildcard(pattern.to_lowercase()),
@@ -333,32 +288,6 @@ mod tests {
     use super::*;
     use crate::RuleError;
 
-    #[test]
-    fn wildcard_follows_the_go_table() {
-        for (text, pattern, want) in [
-            ("", "", true),
-            ("", "*", true),
-            ("", "?", false),
-            ("a", "?*", true),
-            ("abc.edf.hjg", "abc.*.hjg", true),
-            ("abc.edf.hjg", "abc*hjq", false),
-            ("abc.edf.hjg", "a*g", true),
-            ("abc.edf.hjg", "ab??.edf.hjg", false),
-            ("abc.edf.hjg", "?b?.edf.hjg", true),
-            (
-                "do not match a string with extra and a *",
-                "do not match a string * with more",
-                false,
-            ),
-        ] {
-            assert_eq!(
-                wildcard_match(pattern, text),
-                want,
-                "{pattern:?} vs {text:?}"
-            );
-        }
-    }
-
     struct Codes;
 
     impl GeoIpLookup for Codes {
@@ -408,6 +337,14 @@ mod tests {
         assert!(hit("9.9.9.9"));
         assert!(!hit("8.8.8.8"));
         assert!(ip_matchers(Vec::new(), &[], &["nope".into()], &Env).is_err());
+    }
+
+    #[test]
+    fn a_raw_mapped_lan_address_is_lan_to_the_matchers_as_in_the_rules() {
+        let mapped: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
+        assert!(!GeoFallback::new(Arc::new(Codes), "cn").matches(mapped));
+        let lan = ip_matchers(Vec::new(), &["lan".into()], &[], &Env).unwrap();
+        assert!(lan.iter().any(|m| m.matches(mapped)));
     }
 
     #[test]
@@ -570,5 +507,27 @@ mod tests {
 
         assert!(!skipper.should_skip("FAKE.Example.COM"));
         assert!(skipper.should_skip("Other.Example.COM"));
+    }
+
+    fn filter(lines: &[&str]) -> Skipper {
+        Skipper::Rules(
+            lines
+                .iter()
+                .map(|line| {
+                    let def = concord_config::parse_rule(line).unwrap();
+                    FilterRule::compile(&def, &crate::NoRules)
+                        .unwrap_or_else(|err| panic!("{line}: {err}"))
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn a_filter_regex_compiles_and_matches_as_the_rule_engine_does() {
+        let upper = filter(&[r"DOMAIN-REGEX,^API\.Example\.com$,real-ip"]);
+        assert!(upper.should_skip("api.example.com"));
+        let lookahead = filter(&[r"DOMAIN-REGEX,^(?!.*\.cn$).*$,fake-ip", "MATCH,real-ip"]);
+        assert!(!lookahead.should_skip("www.example.com"));
+        assert!(lookahead.should_skip("www.example.cn"));
     }
 }

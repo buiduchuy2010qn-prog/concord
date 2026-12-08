@@ -189,9 +189,68 @@ impl IpVersion {
     }
 }
 
+/// An IPv4-mapped address is judged as its IPv4 form, except that it is never "unspecified".
+pub fn is_lan(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            ip.is_private()
+                || ip.is_unspecified()
+                || ip.is_loopback()
+                || ip.is_multicast()
+                || ip.is_link_local()
+        }
+        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
+            Some(v4) => {
+                v4.is_private() || v4.is_loopback() || v4.is_multicast() || v4.is_link_local()
+            }
+            None => {
+                let first = ip.segments().first().copied().unwrap_or(0);
+                first & 0xfe00 == 0xfc00
+                    || ip.is_unspecified()
+                    || ip.is_loopback()
+                    || ip.is_multicast()
+                    || first & 0xffc0 == 0xfe80
+            }
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lan_covers_the_go_helper_set() {
+        for lan in [
+            "10.1.1.1",
+            "172.16.0.1",
+            "192.168.0.1",
+            "127.0.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "169.254.1.1",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "ff02::1",
+            "::",
+            "::ffff:10.0.0.1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.0.1",
+        ] {
+            assert!(is_lan(lan.parse().unwrap()), "{lan}");
+        }
+        for wan in [
+            "8.8.8.8",
+            "172.32.0.1",
+            "2001:db8::1",
+            "1.1.1.1",
+            "::ffff:0.0.0.0",
+            "::ffff:8.8.8.8",
+        ] {
+            assert!(!is_lan(wan.parse().unwrap()), "{wan}");
+        }
+    }
 
     #[test]
     fn literals_become_socket_addresses_and_unmap() {

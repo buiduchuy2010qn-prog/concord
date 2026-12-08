@@ -255,11 +255,11 @@ impl<'a> SiteAccumulator<'a> {
             KIND_DOMAIN => self
                 .builder
                 .insert(&format!("+.{}", domain.value))
-                .map_err(|err| invalid("Domain", err.reason))?,
+                .map_err(|err| invalid("Domain", err.reason.to_string()))?,
             KIND_FULL => self
                 .builder
                 .insert(&domain.value)
-                .map_err(|err| invalid("Full", err.reason))?,
+                .map_err(|err| invalid("Full", err.reason.to_string()))?,
             other => return Err(DatError::UnsupportedDomainType(other)),
         }
         Ok(())

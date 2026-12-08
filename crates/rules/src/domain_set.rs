@@ -2,73 +2,13 @@
 
 use smallvec::SmallVec;
 
-use crate::error::{FormatError, InvalidDomain};
+use concord_config::domain::{InvalidDomain, valid_and_split};
+
+use crate::error::FormatError;
 
 const COMPLEX_WILDCARD: u8 = b'+';
 const WILDCARD: u8 = b'*';
 const STEP: u8 = b'.';
-
-/// Splits a Clash-style domain pattern into lowercase labels, rejecting what
-/// mihomo's `ValidAndSplitDomain` rejects.
-pub fn valid_and_split(domain: &str) -> Result<Vec<String>, InvalidDomain> {
-    if domain.is_empty() {
-        return Err(InvalidDomain::new(domain, "domain is empty"));
-    }
-    if domain.ends_with('.') {
-        return Err(InvalidDomain::new(domain, "trailing dot is not allowed"));
-    }
-    if domain.chars().next().is_some_and(char::is_whitespace) {
-        return Err(InvalidDomain::new(
-            domain,
-            "leading whitespace is not allowed",
-        ));
-    }
-    if domain.chars().next_back().is_some_and(char::is_whitespace) {
-        return Err(InvalidDomain::new(
-            domain,
-            "trailing whitespace is not allowed",
-        ));
-    }
-    let lower = domain.to_lowercase();
-    let parts: Vec<String> = lower.split('.').map(str::to_string).collect();
-    for (i, part) in parts.iter().enumerate().skip(1) {
-        if part.is_empty() {
-            return Err(InvalidDomain::new(
-                domain,
-                format!("label {} is empty", i + 1),
-            ));
-        }
-    }
-    for (i, part) in parts.iter().enumerate() {
-        if part.contains('+') {
-            if part != "+" {
-                return Err(InvalidDomain::new(
-                    domain,
-                    format!("\"+\" wildcard must occupy the entire label {}", i + 1),
-                ));
-            }
-            if i != 0 {
-                return Err(InvalidDomain::new(
-                    domain,
-                    "\"+\" wildcard is only allowed in the first label",
-                ));
-            }
-            if parts.len() == 1 {
-                return Err(InvalidDomain::new(
-                    domain,
-                    "\"+\" wildcard must be followed by another label",
-                ));
-            }
-        }
-        if part.contains('*') && part != "*" {
-            return Err(InvalidDomain::new(
-                domain,
-                format!("\"*\" wildcard must occupy the entire label {}", i + 1),
-            ));
-        }
-    }
-    Ok(parts)
-}
 
 fn reverse_runes(text: &str) -> Vec<u8> {
     let reversed: String = text.chars().rev().collect();

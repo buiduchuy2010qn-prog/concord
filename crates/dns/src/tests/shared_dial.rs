@@ -15,7 +15,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::shared_dial::{Got, SharedDial};
+use crate::shared_dial::{Got, Shared, SharedDial};
 
 fn live(_: &usize) -> bool {
     true
@@ -84,14 +84,30 @@ async fn only_the_waiting_batch_shares_a_dial_error() {
         assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
         assert_eq!(err.to_string(), "dial failed");
         let shared = |err: &io::Error| {
-            Arc::as_ptr(
-                err.get_ref()
-                    .unwrap()
-                    .downcast_ref::<Arc<io::Error>>()
-                    .unwrap(),
-            )
+            Arc::as_ptr(&err.get_ref().unwrap().downcast_ref::<Shared>().unwrap().0)
         };
         assert_eq!(shared(&first), shared(&err));
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_concord_made_stays_its_own_for_the_dialer_and_every_waiter() {
+    let slot = SharedDial::new();
+    let (send, recv) = tokio::sync::oneshot::channel::<()>();
+    let first = slot.get(live, async {
+        recv.await.unwrap();
+        Err(concord_common::CoreError::Rejected("policy".into()).into())
+    });
+    tokio::pin!(first);
+    assert!(poll!(&mut first).is_pending());
+    let mut waiter = slot
+        .get(live, async { panic!("duplicate failed dial") })
+        .boxed();
+    assert!(poll!(&mut waiter).is_pending());
+    send.send(()).unwrap();
+    for err in [first.await.err().unwrap(), waiter.await.err().unwrap()] {
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+        assert!(!concord_common::is_refused(&err), "{err}");
     }
 }
 

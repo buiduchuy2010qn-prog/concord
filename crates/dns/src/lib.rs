@@ -37,7 +37,7 @@ pub use hosts::{HostValue, Hosts};
 pub use matchers::{CidrSet, domain_matchers, ip_matchers};
 pub use msg::{Admission, admit};
 pub use query::{QueryError, QueryView, QuestionView, RecordView};
-pub use trie::{DomainSet, DomainTrie, InvalidDomain};
+pub use trie::{DomainSet, DomainTrie};
 
 #[derive(Debug, thiserror::Error)]
 pub enum DnsError {

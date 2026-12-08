@@ -6,12 +6,12 @@ mod url;
 use std::net::IpAddr;
 
 use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
+use concord_config::domain::wildcard_match;
 use concord_config::filter::Matcher;
 
 use crate::eval::Ev;
 use crate::index::{HashIdx, SuffixHash, hash_key};
 use crate::table::{RuleTable, TableBuilder};
-use crate::text::wildcard_match;
 
 pub(crate) use url::{CompiledUrl, UrlCache, UrlNode, UrlRun, UrlSet, UrlSlots};
 

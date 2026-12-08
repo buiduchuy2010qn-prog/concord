@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 
+use concord_common::addr::is_lan;
 use concord_common::{InboundKind, Network};
+use concord_config::domain::wildcard_match;
 use concord_config::mitm::regex_source;
 use concord_config::net::IpCidr;
 use concord_config::rule::{NetworkKind, parse_rule};
@@ -10,9 +12,8 @@ use rand::rngs::StdRng;
 use rand::seq::IndexedRandom;
 use rand::{RngExt, SeedableRng};
 
-use crate::geo::is_lan;
 use crate::testkit::{Flow, Kit, Trace, drive};
-use crate::text::{equal_fold, wildcard_match};
+use crate::text::equal_fold;
 use crate::{Behavior, Cond, RouteProgram, RuleDef, RuleSet};
 
 const HOSTS: [&str; 12] = [

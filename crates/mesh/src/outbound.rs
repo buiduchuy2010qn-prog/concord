@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use concord_common::addr::unmap;
+use concord_common::error::context;
 use concord_common::mesh::{Refused, TAILSCALE, same_name};
 use concord_common::{
     Address, BoxStream, CoreError, DialCx, HostResolver, Initiator, IpVersion, LookupIps, Outbound,
@@ -438,7 +439,7 @@ impl Outbound for TailscaleOutbound {
                     &mut claims,
                 )
                 .await
-                .map_err(|err| io::Error::new(err.kind(), format!("can't resolve ip: {err}")))?;
+                .map_err(|err| context(err, "can't resolve ip"))?;
                 let ip = ips.first(IpVersion::Dual).ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::NotFound,
@@ -511,9 +512,11 @@ impl Outbound for TailscaleOutbound {
             ips.first(IpVersion::Dual)
                 .ok_or_else(|| CoreError::IpNotFound(host.to_string()).into())
         };
-        Some(resolved.await.map_err(|err: io::Error| {
-            io::Error::new(err.kind(), format!("can't resolve ip: {err}"))
-        }))
+        Some(
+            resolved
+                .await
+                .map_err(|err: io::Error| context(err, "can't resolve ip")),
+        )
     }
 
     fn link_changed(&self) {
@@ -928,6 +931,80 @@ mod tests {
         assert!(outbound.resolve_udp(&unclaimed, host).await.is_none());
         assert!(outbound.connect(&unclaimed, &dst).await.is_err());
         assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
+        stop.cancel();
+    }
+
+    struct Rejecting;
+
+    #[async_trait]
+    impl HostResolver for Rejecting {
+        async fn lookup(
+            &self,
+            _host: &str,
+            _version: IpVersion,
+            _initiator: Initiator,
+        ) -> io::Result<LookupIps> {
+            Err(CoreError::Rejected("REJECT".into()).into())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_profile_lookup_concord_rejected_is_not_a_peer_refusing() {
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
+        let (attempt, node_tasks) = Attempt::new_for_unit(1, &tasks);
+        attempt
+            .node
+            .launch(|| {
+                Ok(ManagedNode::Stub {
+                    _guard: Box::new(()),
+                    sent_packets: None,
+                    dns: None,
+                })
+            })
+            .unwrap();
+        assert!(matches!(
+            slot.apply(SlotEvent::Start(StartRequest {
+                attempt: attempt.clone(),
+                gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+                lease: StartLease::Current,
+            })),
+            ApplyResult::Started { generation: 1 }
+        ));
+        let running = r#"{"state":"Running","self":{"id":"s","addrs":["100.64.0.1"]}}"#;
+        assert!(matches!(
+            slot.apply(SlotEvent::Netmap {
+                generation: 1,
+                json: running,
+                links: &[],
+            }),
+            ApplyResult::Applied
+        ));
+        let stop = CancellationToken::new();
+        let tunnel = wire_tunnel_for_attempt(&slot, &attempt, &node_tasks, &stop);
+        assert!(matches!(
+            slot.apply(SlotEvent::Tunnel {
+                generation: 1,
+                target_ver: 0,
+                update: TunnelUpdate::Ready(tunnel),
+            }),
+            ApplyResult::Applied
+        ));
+        let mut env = test_env();
+        env.resolver = Arc::new(Rejecting);
+        let cx = DialCx::new(&env, Initiator::Direct, None);
+        let outbound = TailscaleOutbound {
+            slot: slot.clone(),
+            platform: test_platform(),
+            info: test_outbound_info(),
+        };
+        let err = outbound
+            .associate(&cx, &Address::new("public.test", 53))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused, "{err}");
+        assert!(!concord_common::is_refused(&err), "{err}");
         stop.cancel();
     }
 

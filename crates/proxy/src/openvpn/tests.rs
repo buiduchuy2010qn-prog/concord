@@ -541,3 +541,45 @@ fn server_records_parse_whole_or_shortened() {
     let (_, used) = parse_server(&short).unwrap().unwrap();
     assert!(short[used..].starts_with(b"PUSH_REPLY"));
 }
+
+struct NestedRejecting;
+
+#[async_trait::async_trait]
+impl concord_common::HostResolver for NestedRejecting {
+    async fn lookup(
+        &self,
+        _host: &str,
+        _version: concord_common::IpVersion,
+        _initiator: concord_common::Initiator,
+    ) -> std::io::Result<concord_common::LookupIps> {
+        let rejected = concord_common::CoreError::Rejected("REJECT".into()).into();
+        Err(concord_common::error::context(
+            rejected,
+            "every upstream failed",
+        ))
+    }
+}
+
+#[tokio::test]
+async fn a_server_lookup_concord_rejected_is_not_a_peer_refusing() {
+    let mut env = crate::testing::test_env();
+    env.resolver = std::sync::Arc::new(NestedRejecting);
+    let cx = concord_common::DialCx::new(&env, concord_common::Initiator::Direct, None);
+    let shared = super::Shared {
+        info: concord_common::OutboundInfo {
+            name: "vpn".into(),
+            kind: concord_common::OutboundKind::OpenVpn,
+            addr: "vpn.test:1194".into(),
+            udp: true,
+            provider: None,
+            ip_version: concord_common::IpVersion::Dual,
+        },
+        egress: crate::node::Egress::new("vpn", &concord_config::proxy::CommonOpts::default()),
+        config: std::sync::Arc::new(config(|opts| opts.server = "vpn.test".into())),
+        slot: crate::session_slot::SessionSlot::default(),
+        tasks: concord_common::Tasks::current(Default::default(), Default::default()),
+    };
+    let err = shared.tunnel(&cx).await.err().unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused, "{err}");
+    assert!(!concord_common::is_refused(&err), "{err}");
+}

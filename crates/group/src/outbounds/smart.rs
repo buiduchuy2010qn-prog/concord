@@ -2,7 +2,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_common::{CoreError, FlowMeta, Network};
+use concord_common::{CoreError, FlowMeta, Network, is_refused};
 use concord_platform::is_local_exhaustion;
 
 use super::{Entry, Outbounds, Resolved};
@@ -36,9 +36,11 @@ fn fail_kind(err: &io::Error) -> Option<FailKind> {
     if is_local_exhaustion(err) {
         return None;
     }
+    if is_refused(err) {
+        return Some(FailKind::Refused);
+    }
     Some(match err.kind() {
         io::ErrorKind::TimedOut => FailKind::Timeout,
-        io::ErrorKind::ConnectionRefused => FailKind::Refused,
         _ => FailKind::Other,
     })
 }

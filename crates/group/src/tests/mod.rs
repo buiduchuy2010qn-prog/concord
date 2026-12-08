@@ -452,6 +452,17 @@ pub(crate) fn key(url: &str) -> crate::TestUrl {
     crate::TestUrl::new(url).unwrap()
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a loopback port nothing listens on yields the system's own refusal"
+)]
+pub fn refused_by_the_system() -> io::Error {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    std::net::TcpStream::connect(addr).unwrap_err()
+}
+
 pub fn profile(yaml: &str) -> Profile {
     load_str(yaml, &LoadOptions::default()).unwrap_or_else(|err| panic!("config: {err}"))
 }

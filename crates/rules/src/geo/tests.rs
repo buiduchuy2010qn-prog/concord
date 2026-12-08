@@ -273,39 +273,6 @@ fn a_category_first_asked_for_while_the_others_are_built_comes_from_the_new_file
     assert!(ads.matches("new.ads") && !ads.matches("old.ads"));
 }
 
-#[test]
-fn lan_covers_the_go_helper_set() {
-    for lan in [
-        "10.1.1.1",
-        "172.16.0.1",
-        "192.168.0.1",
-        "127.0.0.1",
-        "0.0.0.0",
-        "224.0.0.1",
-        "169.254.1.1",
-        "::1",
-        "fc00::1",
-        "fe80::1",
-        "ff02::1",
-        "::",
-        "::ffff:10.0.0.1",
-        "::ffff:127.0.0.1",
-        "::ffff:169.254.0.1",
-    ] {
-        assert!(is_lan(addr(lan)), "{lan}");
-    }
-    for wan in [
-        "8.8.8.8",
-        "172.32.0.1",
-        "2001:db8::1",
-        "1.1.1.1",
-        "::ffff:0.0.0.0",
-        "::ffff:8.8.8.8",
-    ] {
-        assert!(!is_lan(addr(wan)), "{wan}");
-    }
-}
-
 #[cfg(unix)]
 static MAPPED_OPENS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 

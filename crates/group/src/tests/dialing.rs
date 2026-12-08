@@ -136,9 +136,11 @@ proxy-groups:
         .note_dial_failed(&chain, OutboundKind::Shadowsocks, Network::Tcp, &timeout);
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(connects(&rig, "a"), 0);
-    let refused = io::Error::new(
+    let refused = refused_by_the_system();
+    assert_eq!(
+        refused.kind(),
         io::ErrorKind::ConnectionRefused,
-        "dial tcp: connection refused",
+        "{refused}"
     );
     rig.out
         .note_dial_failed(&chain, OutboundKind::Shadowsocks, Network::Tcp, &refused);
@@ -366,7 +368,7 @@ proxy-groups:
     ));
     rig.book.get("a").set_delay(5000);
     rig.book.get("n1").set_delay(5000);
-    let refused = io::Error::new(io::ErrorKind::ConnectionRefused, "connection refused");
+    let refused = refused_by_the_system();
     rig.out.note_dial_failed(
         &chain(&["a", "f"]),
         OutboundKind::Shadowsocks,

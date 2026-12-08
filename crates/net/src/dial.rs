@@ -4,8 +4,8 @@ use std::pin::pin;
 use std::time::Duration;
 
 use concord_common::{
-    Address, BoxStream, CoreError, DialCx, IpVersion, LookupIps, SockOpts, arrange, candidates,
-    no_retry,
+    Address, BoxStream, CoreError, DialCx, IpVersion, Joined, LookupIps, SockOpts, arrange,
+    candidates, no_retry,
 };
 use concord_platform::is_local_exhaustion;
 use futures_util::StreamExt;
@@ -39,10 +39,7 @@ fn join_errors(errors: Vec<io::Error>) -> io::Error {
             .into_iter()
             .next()
             .unwrap_or_else(|| io::Error::from(kind)),
-        _ => {
-            let joined: Vec<String> = errors.iter().map(ToString::to_string).collect();
-            io::Error::new(kind, joined.join("; "))
-        }
+        _ => io::Error::new(kind, Joined(errors)),
     }
 }
 
@@ -284,6 +281,16 @@ mod tests {
             io::Error::from(io::ErrorKind::OutOfMemory),
         ]);
         assert!(is_local_exhaustion(&err), "{err}");
+    }
+
+    #[test]
+    fn a_refused_address_behind_another_failure_still_reads_as_refused() {
+        let err = join_errors(vec![
+            io::Error::from(io::ErrorKind::NetworkUnreachable),
+            io::Error::from(io::ErrorKind::ConnectionRefused),
+        ]);
+        assert_eq!(err.kind(), io::ErrorKind::NetworkUnreachable);
+        assert!(concord_common::is_refused(&err), "{err}");
     }
 
     fn domain(port: u16) -> Address {
