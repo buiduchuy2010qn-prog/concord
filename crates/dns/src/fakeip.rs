@@ -1,6 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Mutex;
 
+use concord_common::Host;
 use concord_common::sync::lock;
 use tokio::sync::Notify;
 
@@ -8,6 +9,7 @@ use concord_config::net::IpCidr;
 
 use crate::DnsError;
 use crate::lru::LruCache;
+use crate::trie::ascii_lowercase;
 
 pub(crate) const STORE_SIZE: usize = 1000;
 /// mihomo's cache file keeps every address of the range; a v6 range is too wide to
@@ -32,13 +34,13 @@ fn from_bits(bits: u128, v6: bool) -> IpAddr {
 
 struct PoolState {
     offset: u128,
-    by_host: LruCache<String, IpAddr>,
-    by_ip: LruCache<IpAddr, String>,
+    by_host: LruCache<Host, IpAddr>,
+    by_ip: LruCache<IpAddr, Host>,
     version: u64,
     saved: u64,
 }
 
-fn insert_mapping(state: &mut PoolState, ip: IpAddr, host: String) {
+fn insert_mapping(state: &mut PoolState, ip: IpAddr, host: Host) {
     if let Some(old_host) = state.by_ip.remove(&ip) {
         state.by_host.remove(&old_host);
     }
@@ -115,9 +117,9 @@ impl FakeIpPool {
     }
 
     pub fn lookup(&self, host: &str) -> Option<IpAddr> {
-        let host = host.to_ascii_lowercase();
+        let host = ascii_lowercase(host);
         let mut state = lock(&self.state);
-        if let Some(ip) = state.by_host.get(&host).copied() {
+        if let Some(ip) = state.by_host.get(host.as_ref()).copied() {
             state.by_ip.get(&ip);
             return Some(ip);
         }
@@ -126,15 +128,19 @@ impl FakeIpPool {
             _ => state.offset = self.first,
         }
         let ip = from_bits(state.offset, self.v6);
-        insert_mapping(&mut state, ip, host);
+        insert_mapping(&mut state, ip, Host::from(host.as_ref()));
         self.mark_changed(&mut state);
         Some(ip)
     }
 
     pub fn look_back(&self, ip: IpAddr) -> Option<String> {
+        self.name_of(ip).map(String::from)
+    }
+
+    pub(crate) fn name_of(&self, ip: IpAddr) -> Option<Host> {
         let mut state = lock(&self.state);
         let host = state.by_ip.get(&ip).cloned()?;
-        state.by_host.get(&host);
+        state.by_host.get(host.as_str());
         Some(host)
     }
 
@@ -252,7 +258,7 @@ impl FakeIpPool {
             }
             mappings.push((
                 from_bits(ip, self.v6),
-                std::str::from_utf8(host).ok()?.to_owned(),
+                Host::from(std::str::from_utf8(host).ok()?),
             ));
         }
         Some(Snapshot { offset, mappings })
@@ -298,7 +304,7 @@ fn encode_entry(ip: IpAddr, host: &str, out: &mut Vec<u8>) {
 
 struct Snapshot {
     offset: u128,
-    mappings: Vec<(IpAddr, String)>,
+    mappings: Vec<(IpAddr, Host)>,
 }
 
 #[cfg(test)]

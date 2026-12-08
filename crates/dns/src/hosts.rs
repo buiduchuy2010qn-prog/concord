@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use concord_common::addr::unmap;
 use concord_common::sync::lock;
@@ -10,7 +10,7 @@ use concord_config::hosts::{HostValue as ConfigValue, HostsConfig};
 use rand::RngExt;
 
 use crate::DnsError;
-use crate::trie::DomainTrie;
+use crate::trie::{DomainTrie, ascii_lowercase};
 
 const SYSTEM_HOSTS_TTL: Duration = Duration::from_secs(5);
 
@@ -56,7 +56,22 @@ type HostTable = HashMap<String, Vec<IpAddr>>;
 
 struct SystemHosts {
     path: PathBuf,
-    cache: Mutex<Option<(Instant, HostTable)>>,
+    cache: Mutex<Option<Loaded>>,
+}
+
+struct Loaded {
+    checked: Instant,
+    /// `None` after a failed read, so that the next check reads again.
+    stamp: Option<Stamp>,
+    table: HostTable,
+}
+
+/// Modification time and length, which Go's `net` and mihomo compare before parsing again.
+type Stamp = (SystemTime, u64);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
 }
 
 impl SystemHosts {
@@ -65,10 +80,35 @@ impl SystemHosts {
             Some(root) => PathBuf::from(root).join(r"System32\drivers\etc\hosts"),
             None => PathBuf::from("/etc/hosts"),
         };
+        SystemHosts::at(path)
+    }
+
+    fn at(path: PathBuf) -> Self {
         SystemHosts {
             path,
             cache: Mutex::new(None),
         }
+    }
+
+    fn refresh(&self, cache: &mut Option<Loaded>) {
+        // Stamped before the read, so that a change in between shows at the next check.
+        let found = stamp(&self.path);
+        let checked = Instant::now();
+        if let Some(loaded) = cache
+            && found.is_some()
+            && loaded.stamp == found
+        {
+            loaded.checked = checked;
+            return;
+        }
+        let bytes = std::fs::read(&self.path);
+        *cache = Some(Loaded {
+            checked,
+            stamp: found.filter(|_| bytes.is_ok()),
+            table: bytes
+                .map(|bytes| Self::parse(&String::from_utf8_lossy(&bytes)))
+                .unwrap_or_default(),
+        });
     }
 
     fn parse(text: &str) -> HashMap<String, Vec<IpAddr>> {
@@ -98,16 +138,13 @@ impl SystemHosts {
         let mut cache = lock(&self.cache);
         let stale = cache
             .as_ref()
-            .is_none_or(|(at, _)| at.elapsed() > SYSTEM_HOSTS_TTL);
+            .is_none_or(|loaded| loaded.checked.elapsed() > SYSTEM_HOSTS_TTL);
         if stale {
-            let table = std::fs::read_to_string(&self.path)
-                .map(|text| Self::parse(&text))
-                .unwrap_or_default();
-            *cache = Some((Instant::now(), table));
+            self.refresh(&mut cache);
         }
         cache
             .as_ref()
-            .and_then(|(_, table)| table.get(&domain.to_ascii_lowercase()))
+            .and_then(|loaded| loaded.table.get(ascii_lowercase(domain).as_ref()))
             .cloned()
             .unwrap_or_default()
     }
@@ -300,6 +337,80 @@ mod tests {
         assert_eq!(hosts.lookup_ips("x.y.wild.example").unwrap().len(), 2);
         assert_eq!(hosts.search("nothing.example", false), (None, false));
         assert!(hosts.lookup_ips("c.example.org").is_none());
+    }
+
+    fn recheck(system: &SystemHosts) -> Vec<IpAddr> {
+        if let Some(loaded) = lock(&system.cache).as_mut() {
+            loaded.checked = Instant::now().checked_sub(SYSTEM_HOSTS_TTL * 2).unwrap();
+        }
+        system.lookup("a.test")
+    }
+
+    fn write_at(path: &Path, text: &[u8], modified: SystemTime) {
+        std::fs::write(path, text).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    }
+
+    #[test]
+    fn the_system_hosts_file_is_parsed_again_only_when_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts");
+        let first = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let later = first + Duration::from_secs(1);
+        let ip = |text: &str| vec![text.parse::<IpAddr>().unwrap()];
+        let system = SystemHosts::at(path.clone());
+
+        write_at(&path, b"10.0.0.1 a.test\n", first);
+        assert_eq!(system.lookup("A.Test"), ip("10.0.0.1"));
+        write_at(&path, b"10.0.0.2 a.test\n", first);
+        assert_eq!(recheck(&system), ip("10.0.0.1"), "same time and length");
+        write_at(&path, b"10.0.0.2 a.test\n", later);
+        assert_eq!(system.lookup("a.test"), ip("10.0.0.1"), "checked just now");
+        assert_eq!(recheck(&system), ip("10.0.0.2"), "a new time");
+        write_at(&path, b"10.0.0.33 a.test\n", later);
+        assert_eq!(recheck(&system), ip("10.0.0.33"), "a new length");
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(recheck(&system).is_empty(), "removed");
+        write_at(&path, b"10.0.0.33 a.test\n", later);
+        assert_eq!(recheck(&system), ip("10.0.0.33"), "back again");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_system_hosts_file_that_failed_to_read_is_read_again() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts");
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let system = SystemHosts::at(path.clone());
+
+        write_at(&path, b"10.0.0.1 a.test\n", at);
+        let allow = |mode| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o000);
+        // Root reads it all the same.
+        if std::fs::read(&path).is_ok() {
+            return;
+        }
+        assert!(system.lookup("a.test").is_empty());
+        allow(0o600);
+        assert_eq!(recheck(&system).len(), 1);
+    }
+
+    #[test]
+    fn a_system_hosts_file_that_is_not_utf8_is_still_parsed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts");
+        std::fs::write(&path, b"# \xd6\xd0\xce\xc4\n10.0.0.1 a.test # \xff\n").unwrap();
+        assert_eq!(SystemHosts::at(path).lookup("a.test").len(), 1);
     }
 
     #[test]

@@ -10,21 +10,31 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use concord_common::{EventSink, Initiator};
+use concord_config::dns::EnhancedMode;
+use concord_config::hosts::HostsConfig;
+use concord_config::net::IpCidr;
 use hickory_proto::op::{Message, Query};
 use hickory_proto::rr::{Name, RecordType};
+use tokio::net::UdpSocket;
 
 use crate::client::Client;
-use crate::dialer::Cx;
+use crate::dialer::{Cx, UdpLink};
+use crate::hosts::Hosts;
 use crate::msg;
+use crate::plain::exchange_datagram;
 use crate::resolver::{Group, GroupParts};
 use crate::trie::{DomainSet, DomainTrie};
 
 struct Counting;
 
+/// What memory handed out while counting is filled with, to show what was written since.
+const POISON: u8 = 0xa5;
+
 thread_local! {
     static ARMED: Cell<bool> = const { Cell::new(false) };
     static ALLOCS: Cell<usize> = const { Cell::new(0) };
     static BYTES: Cell<usize> = const { Cell::new(0) };
+    static ZEROED: Cell<usize> = const { Cell::new(0) };
 }
 
 fn note(size: usize) {
@@ -34,16 +44,24 @@ fn note(size: usize) {
     }
 }
 
-// SAFETY: forwards every call to the system allocator unchanged.
+// SAFETY: forwards every call to the system allocator, and only fills memory it just handed out.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         note(layout.size());
         // SAFETY: the caller's contract passes straight through to the system allocator.
-        unsafe { System.alloc(layout) }
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() && ARMED.try_with(Cell::get).unwrap_or(false) {
+            // SAFETY: `ptr` is a new allocation of `layout.size()` bytes.
+            unsafe { ptr.write_bytes(POISON, layout.size()) };
+        }
+        ptr
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         note(layout.size());
+        if ARMED.try_with(Cell::get).unwrap_or(false) {
+            let _ = ZEROED.try_with(|zeroed| zeroed.set(zeroed.get() + layout.size()));
+        }
         // SAFETY: the caller's contract passes straight through to the system allocator.
         unsafe { System.alloc_zeroed(layout) }
     }
@@ -66,6 +84,7 @@ static ALLOCATOR: Counting = Counting;
 fn start() {
     ALLOCS.with(|count| count.set(0));
     BYTES.with(|bytes| bytes.set(0));
+    ZEROED.with(|zeroed| zeroed.set(0));
     ARMED.with(|armed| armed.set(true));
 }
 
@@ -264,4 +283,95 @@ fn fit_udp_truncates_large_answer_in_one_pass() {
         bytes < 64 * 1024,
         "fit_udp allocated {bytes} bytes across {allocs} allocations"
     );
+}
+
+#[test]
+fn a_system_hosts_miss_does_not_allocate() {
+    let hosts = Hosts::from_config(&HostsConfig::default(), true).unwrap();
+    hosts.lookup_ips("warm.invalid");
+    start();
+    let found = hosts.lookup_ips("nothing.invalid");
+    let (allocs, bytes) = stop();
+    assert!(found.is_none());
+    assert_eq!(allocs, 0, "{bytes} bytes counted");
+}
+
+/// A link with `reply` queued on it, so no task has to answer while the allocations are counted.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a loopback pair stands in for an upstream"
+)]
+async fn link_holding(reply: &[u8]) -> UdpLink {
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.connect(server.local_addr().unwrap()).await.unwrap();
+    server
+        .send_to(reply, client.local_addr().unwrap())
+        .await
+        .unwrap();
+    UdpLink::Socket(client)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_udp_reply_leaves_the_rest_of_a_whole_message_buffer_unwritten() {
+    let link = link_holding(b"reply").await;
+    let mut buf = Vec::new();
+    start();
+    let received = tokio::time::timeout(Duration::from_secs(5), link.recv(&mut buf)).await;
+    stop();
+    received.unwrap().unwrap();
+    assert_eq!(buf, b"reply");
+    assert!(
+        buf.capacity() >= msg::MAX_MESSAGE_BYTES,
+        "{}",
+        buf.capacity()
+    );
+    let written = buf
+        .spare_capacity_mut()
+        .iter()
+        // SAFETY: `Counting` filled the whole allocation when it handed it out.
+        .filter(|byte| unsafe { byte.assume_init() } != POISON)
+        .count();
+    assert_eq!(written, 0, "bytes written past the reply");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_udp_exchange_takes_a_large_reply_without_zeroing_its_buffer() {
+    let req = msg::build_query("zeroed.example.com", RecordType::A).unwrap();
+    let mut large = msg::empty_answer(&req);
+    large.answers = (0..200u32)
+        .map(|i| msg::a_record(&req.queries[0].name, 60, Ipv4Addr::from(0x0a00_0000 + i)))
+        .collect();
+    let reply = msg::encode(&large).unwrap();
+    assert!(reply.len() > 4096, "{} bytes", reply.len());
+    let link = link_holding(&reply).await;
+    start();
+    let answer = tokio::time::timeout(Duration::from_secs(5), exchange_datagram(&link, &req)).await;
+    stop();
+    assert_eq!(answer.unwrap().unwrap().answers.len(), 200);
+    let zeroed = ZEROED.with(Cell::get);
+    assert!(zeroed < 4096, "{zeroed} bytes zeroed");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_short_name_is_found_by_its_address_without_allocating() {
+    let mut config = crate::tests::support::config(&[]);
+    config.enhanced_mode = EnhancedMode::FakeIp;
+    config.fake_ip_range = IpCidr::parse("198.18.0.1/16");
+    let (resolver, _) = crate::tests::support::build(&config);
+    let (_, pool) = resolver.fake_ip_pools().next().unwrap();
+    // No longer than 12 bytes, which a `Host` holds inline on 32-bit targets too.
+    let fake = pool.lookup("www.test.cn").unwrap();
+    let real = "93.184.0.1".parse().unwrap();
+    resolver.insert_host_by_ip(real, "api.test.cn");
+
+    start();
+    let again = pool.lookup("www.test.cn");
+    let by_fake = resolver.find_answer_by_ip(fake);
+    let by_real = resolver.find_answer_by_ip(real);
+    let (allocs, bytes) = stop();
+    assert_eq!(again, Some(fake));
+    assert_eq!(by_fake.unwrap().0, "www.test.cn");
+    assert_eq!(by_real.unwrap().0, "api.test.cn");
+    assert_eq!(allocs, 0, "{bytes} bytes counted");
 }

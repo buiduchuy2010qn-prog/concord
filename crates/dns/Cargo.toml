@@ -37,6 +37,7 @@ tracing = { workspace = true }
 [dev-dependencies]
 concord-net = { workspace = true }
 concord-test-support = { workspace = true, features = ["tls"] }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true }
 tokio-rustls = { workspace = true }

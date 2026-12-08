@@ -52,10 +52,10 @@ impl PlainClient {
 
 pub(crate) async fn exchange_datagram(link: &UdpLink, req: &Message) -> io::Result<Message> {
     link.send(&encode(req)?).await?;
-    let mut buf = vec![0u8; usize::from(u16::MAX)];
+    let mut buf = Vec::new();
     loop {
-        let n = link.recv(&mut buf).await?;
-        if let Ok(resp) = decode(buf.get(..n).unwrap_or_default())
+        link.recv(&mut buf).await?;
+        if let Ok(resp) = decode(&buf)
             && resp.metadata.id == req.metadata.id
             && is_answer_to(req, &resp)
         {

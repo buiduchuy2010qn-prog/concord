@@ -1090,6 +1090,7 @@ dependencies = [
  "quinn",
  "rand 0.10.3",
  "rustls",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",

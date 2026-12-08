@@ -24,7 +24,7 @@ const FAKE_RECORD_TTL: u32 = 600;
 const HOSTS_TTL: u32 = 10;
 
 /// The name each answered address was asked for, and the record that answered it.
-type Mapping = LruCache<IpAddr, (String, Option<u64>)>;
+type Mapping = LruCache<IpAddr, (Host, Option<u64>)>;
 
 /// What fake-ip and redir-host add on top of the plain resolver: the pools, the
 /// address-to-name memory the tunnel reads, and the filter.
@@ -60,7 +60,7 @@ impl Enhancer {
 
     pub(crate) fn insert_mapping(&self, ip: IpAddr, host: &str, query: Option<u64>) {
         if let Some(mapping) = &self.mapping {
-            lock(mapping).insert(ip, (host.to_string(), query));
+            lock(mapping).insert(ip, (Host::from(host), query));
         }
     }
 
@@ -362,15 +362,10 @@ impl Resolver {
         }
         let mapping = self.enhancer.mapping.as_ref()?;
         let mut mapping = lock(mapping);
-        mapping
-            .get(&ip)
-            .map(|(host, query)| (Host::from(host.as_str()), *query))
+        mapping.get(&ip).map(|(host, query)| (host.clone(), *query))
     }
 
     pub(crate) fn fake_ip_host(&self, ip: IpAddr) -> Option<Host> {
-        self.enhancer
-            .pools()
-            .find_map(|pool| pool.look_back(ip))
-            .map(|host| Host::from(host.as_str()))
+        self.enhancer.pools().find_map(|pool| pool.name_of(ip))
     }
 }

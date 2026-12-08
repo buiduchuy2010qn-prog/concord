@@ -16,6 +16,7 @@ use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use crate::msg::MAX_MESSAGE_BYTES;
 use crate::resolver::{DNS_TIMEOUT, Group};
 
 /// The name `respect-rules` hands to `UpstreamDialer`: the route the rules pick
@@ -150,20 +151,23 @@ impl UdpLink {
         }
     }
 
-    pub(crate) async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+    /// One datagram into `buf`, replacing what it holds.
+    pub(crate) async fn recv(&self, buf: &mut Vec<u8>) -> io::Result<()> {
+        buf.clear();
         match self {
-            UdpLink::Socket(sock) => sock.recv(buf).await,
+            UdpLink::Socket(sock) => {
+                buf.reserve(MAX_MESSAGE_BYTES);
+                sock.recv_buf(buf).await.map(drop)
+            }
             UdpLink::Session { session, peer } => loop {
                 let (packet, src) = recv_packet(session.as_ref()).await?;
                 if !same_peer(&src, *peer) {
                     continue;
                 }
                 let data = packet.as_slice();
-                let n = data.len().min(buf.len());
-                if let (Some(out), Some(src)) = (buf.get_mut(..n), data.get(..n)) {
-                    out.copy_from_slice(src);
-                }
-                return Ok(n);
+                let n = data.len().min(MAX_MESSAGE_BYTES);
+                buf.extend_from_slice(data.get(..n).unwrap_or_default());
+                return Ok(());
             },
         }
     }

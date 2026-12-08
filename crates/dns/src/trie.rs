@@ -1,8 +1,17 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use concord_config::domain::{InvalidDomain, check, valid_and_split};
 
 use crate::DomainMatch;
+
+pub(crate) fn ascii_lowercase(text: &str) -> Cow<'_, str> {
+    if text.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(text.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(text)
+    }
+}
 
 struct Node<T> {
     children: HashMap<String, Node<T>>,
