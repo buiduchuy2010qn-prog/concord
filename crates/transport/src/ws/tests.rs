@@ -511,3 +511,86 @@ async fn fast_open_halves_move_data_both_ways_and_shutdown_keeps_reading() {
     server.shutdown().await.unwrap();
     assert_eq!(reader.await.unwrap(), b"late");
 }
+
+/// Records plain writes and owned buffers apart, and answers reads with the upgrade.
+struct Recorder {
+    sliced: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    owned: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+}
+
+impl AsyncRead for Recorder {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        buf.put_slice(SWITCH);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl tokio::io::AsyncWrite for Recorder {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        concord_common::sync::lock(&self.sliced).extend_from_slice(data);
+        Poll::Ready(Ok(data.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl concord_common::Stream for Recorder {
+    fn poll_write_buffer(
+        &mut self,
+        _: &mut Context<'_>,
+        buffer: &mut concord_common::stream_buffer::StreamBuffer,
+    ) -> Poll<io::Result<usize>> {
+        let n = buffer.len();
+        concord_common::sync::lock(&self.owned).push(buffer.take_owned().as_slice().to_vec());
+        Poll::Ready(Ok(n))
+    }
+}
+
+#[tokio::test]
+async fn fast_open_hands_an_owned_write_to_the_stream_under_it() {
+    use concord_common::Stream;
+    use concord_common::stream_buffer::ReadBufferOptions;
+
+    let sliced = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let owned = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inner = Recorder {
+        sliced: sliced.clone(),
+        owned: owned.clone(),
+    };
+    let mut o = opts("/up");
+    o.v2ray_http_upgrade = true;
+    o.v2ray_http_upgrade_fast_open = true;
+    let mut c = apply(
+        Box::new(inner),
+        &o,
+        "h",
+        &concord_common::Tasks::current(Default::default(), Default::default()),
+    )
+    .await
+    .unwrap();
+    let options = ReadBufferOptions::for_copy(Default::default(), c.write_requirements()).unwrap();
+    let mut buffer = options.take();
+    buffer.spare_mut()[..4].copy_from_slice(b"data");
+    buffer.advance(4).unwrap();
+    let n = std::future::poll_fn(|cx| c.poll_write_buffer(cx, &mut buffer))
+        .await
+        .unwrap();
+
+    assert_eq!(n, 4);
+    assert_eq!(*concord_common::sync::lock(&owned), [b"data".to_vec()]);
+    assert!(concord_common::sync::lock(&sliced).starts_with(b"GET /up "));
+}

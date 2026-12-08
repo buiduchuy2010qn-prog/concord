@@ -8,9 +8,9 @@ use std::task::{Context, Poll};
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use concord_common::layered::{Layered, ReadLayer, WriteLayer};
+use concord_common::layered::{HeadRead, ReadLayer};
 use concord_common::{BoxStream, Tasks};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 
 use crate::http1::{
     HeadReader, HeaderMap, ResponseHead, escape_path, percent_decode, query_escape, query_unescape,
@@ -184,7 +184,7 @@ pub(crate) async fn connect(
             rest: Vec::new(),
             rest_off: 0,
         };
-        return Ok(Box::new(Layered::new(io, read, Passthrough)));
+        return Ok(Box::new(HeadRead::new(io, read)));
     }
     let mut reader = HeadReader::default();
     let head = reader.read_head(&mut io).await?;
@@ -234,35 +234,6 @@ impl ReadLayer for UpgradeHead {
             return Poll::Ready(Ok(()));
         }
         Pin::new(io).poll_read(cx, buf)
-    }
-}
-
-struct Passthrough;
-
-impl WriteLayer for Passthrough {
-    fn poll_write<W: AsyncWrite + Unpin + ?Sized>(
-        &mut self,
-        io: &mut W,
-        cx: &mut Context<'_>,
-        data: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(io).poll_write(cx, data)
-    }
-
-    fn poll_flush<W: AsyncWrite + Unpin + ?Sized>(
-        &mut self,
-        io: &mut W,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(io).poll_flush(cx)
-    }
-
-    fn poll_shutdown<W: AsyncWrite + Unpin + ?Sized>(
-        &mut self,
-        io: &mut W,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(io).poll_shutdown(cx)
     }
 }
 
