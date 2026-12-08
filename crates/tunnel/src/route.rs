@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use concord_common::mesh::NameClaim;
-use concord_common::mesh::{MeshClaims, NameClaimOutcome, TAILSCALE, resolve_name_claim};
+use concord_common::mesh::{
+    MeshClaims, NameClaimOutcome, Refused, TAILSCALE, resolve_name_claim, same_name,
+};
 use concord_common::query_trail::traced;
 use concord_common::scripts::RuleScriptRequest;
 use concord_common::{
@@ -70,6 +72,14 @@ pub(crate) struct MatchedRule {
     pub index: Option<u32>,
 }
 
+/// What the joined network took the flow for.
+pub(crate) enum MeshClaim {
+    /// The address dialed and reported.
+    Addr(IpAddr),
+    /// The name, which only the network may answer.
+    Name(Arc<str>),
+}
+
 pub(crate) struct Decision {
     pub target: String,
     pub leaf: Arc<dyn Outbound>,
@@ -81,20 +91,41 @@ pub(crate) struct Decision {
     pub http_pending: bool,
     /// Whether the chain passes through a smart group, worked out once when the flow is routed.
     pub smart: bool,
-    /// The address the joined network took the flow for.
-    pub claim: Option<IpAddr>,
+    pub claim: Option<MeshClaim>,
 }
 
 impl Decision {
     /// Where an attempt for `flow` is aimed once the lookups it already holds are applied.
     pub(crate) fn aim(&self, flow: &FlowState) -> Address {
-        self.claimed_target(flow.port)
+        self.claimed_target(flow)
             .unwrap_or_else(|| flow.pure_address())
     }
 
-    pub(crate) fn claimed_target(&self, port: u16) -> Option<Address> {
-        self.claim
-            .map(|ip| Address::Socket(SocketAddr::new(ip, port)))
+    /// The target the network's claim fixes: the address it took, or the flow's own name when
+    /// that is the name it took, kept a name so that only the network answers it.
+    pub(crate) fn claimed_target(&self, flow: &FlowState) -> Option<Address> {
+        match &self.claim {
+            Some(MeshClaim::Addr(ip)) => Some(Address::Socket(SocketAddr::new(*ip, flow.port))),
+            Some(MeshClaim::Name(name)) => {
+                let host = flow.host.as_ref().filter(|host| same_name(host, name))?;
+                Some(Address::Domain(host.clone(), flow.port))
+            }
+            None => None,
+        }
+    }
+
+    pub(crate) fn claimed_ip(&self) -> Option<IpAddr> {
+        match self.claim {
+            Some(MeshClaim::Addr(ip)) => Some(ip),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn claimed_name(&self) -> Option<&str> {
+        match &self.claim {
+            Some(MeshClaim::Name(name)) => Some(name),
+            _ => None,
+        }
     }
 
     fn of(
@@ -269,7 +300,9 @@ async fn decide(
         if let Some(host) = flow.rule_host()
             && let Some(owner) = route_mesh_name(host, mesh).await?
         {
-            return mesh_decision(flow, runtime, host_key, touch, owner);
+            let mut decision = mesh_decision(flow, runtime, host_key, touch, owner.clone())?;
+            decision.claim = Some(MeshClaim::Name(owner));
+            return Ok(decision);
         }
         if let Some((ip, owner)) = held_ip(flow, mesh) {
             return take_ip(flow, runtime, host_key, touch, ip, owner);
@@ -290,7 +323,7 @@ async fn route_mesh_name(host: &str, mesh: &dyn MeshClaims) -> io::Result<Option
         // T4 (§13.7 ⑨): a tailnet name that stays Unsettled/Guarded past DNS_TIMEOUT routes to
         // TAILSCALE (fail-closed) rather than leaking to DIRECT/MATCH.
         NameClaimOutcome::Claimed | NameClaimOutcome::TimedOut => Ok(Some(Arc::from(host))),
-        NameClaimOutcome::Withdrawn => Err(io::Error::new(
+        NameClaimOutcome::Withdrawn => Err(Refused::error(
             io::ErrorKind::NotConnected,
             "tailnet claim was withdrawn during handover",
         )),
@@ -323,7 +356,7 @@ pub(crate) fn take_ip(
     owner: Arc<str>,
 ) -> io::Result<Decision> {
     let mut decision = mesh_decision(flow, runtime, host_key, touch, owner)?;
-    decision.claim = Some(ip);
+    decision.claim = Some(MeshClaim::Addr(ip));
     Ok(decision)
 }
 

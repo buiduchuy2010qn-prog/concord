@@ -3,13 +3,13 @@
 //! a name under a DNS route, a host record, or a single label that a search domain completes;
 //! an address of another peer, or one inside a subnet route the node accepted.
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 
 use concord_common::addr::unmap;
 use concord_common::cidr::parse_prefix;
+use concord_common::mesh::name_key;
 
 use crate::digest::{Digest, Peer};
 
@@ -79,16 +79,7 @@ impl Route {
 }
 
 fn canonical(name: &str) -> String {
-    name.trim_end_matches('.').to_ascii_lowercase()
-}
-
-fn folded(host: &str) -> Cow<'_, str> {
-    let host = host.trim_end_matches('.');
-    if host.bytes().any(|b| b.is_ascii_uppercase()) {
-        Cow::Owned(host.to_ascii_lowercase())
-    } else {
-        Cow::Borrowed(host)
-    }
+    name_key(name).into_owned()
 }
 
 fn under(host: &str, suffix: &str) -> bool {
@@ -205,7 +196,7 @@ impl Claims {
     /// under a suffix it answers or forwards, in the order of its search domains. Any other is left out: asked of the tailnet's resolver
     /// it would go to whatever resolver the tailnet uses for every other name.
     pub fn completions(&self, host: &str) -> Vec<String> {
-        let host = folded(host);
+        let host = name_key(host);
         if host.is_empty() || host.contains('.') {
             return Vec::new();
         }
@@ -215,7 +206,7 @@ impl Claims {
     }
 
     pub fn name(&self, host: &str) -> bool {
-        let host = folded(host);
+        let host = name_key(host);
         let host = host.as_ref();
         if host.is_empty() {
             return false;
@@ -270,7 +261,7 @@ impl Claims {
 }
 
 pub fn under_any(host: &str, suffixes: &[String]) -> bool {
-    let host = folded(host);
+    let host = name_key(host);
     suffixes.iter().any(|suffix| under(&host, suffix))
 }
 

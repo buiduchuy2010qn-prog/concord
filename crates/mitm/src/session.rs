@@ -206,8 +206,9 @@ impl Session {
     /// Opens the connection the first request goes out on before the client's
     /// handshake is answered: a server the rules reject, or one that cannot be
     /// reached or verified, leaves the client to the tunnel as if its host were
-    /// not listed. A server rejected only until its requests are read is not dialed,
-    /// and its requests are routed one by one.
+    /// not listed. One the joined network refuses (`Refused`) is not: routed again it
+    /// could leave the network. A server rejected only until its requests are read is not
+    /// dialed, and its requests are routed one by one.
     pub async fn connect(&self) -> io::Result<()> {
         let attempt = async {
             let dialer = &self.core.shared.dialer;

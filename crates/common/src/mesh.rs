@@ -1,8 +1,49 @@
 //! What a network the device joined takes for itself. The tunnel, the resolver and the dialers
 //! ask through `MeshClaims` before any mode or rule; the engine injects the network.
 
+use std::borrow::Cow;
+use std::{fmt, io};
+
 /// The built-in policy that sends traffic out through the tailnet.
 pub const TAILSCALE: &str = "TAILSCALE";
+
+/// A name as the network tells names apart: ASCII case and a trailing dot do not count.
+pub fn name_key(host: &str) -> Cow<'_, str> {
+    let host = host.trim_end_matches('.');
+    if host.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(host.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(host)
+    }
+}
+
+pub fn same_name(a: &str, b: &str) -> bool {
+    name_key(a) == name_key(b)
+}
+
+/// The network turning away what routing gave it, carried inside the `io::Error` the dial fails
+/// with. The flow ends there: routed again, a name the network gave up would be asked of
+/// whoever answers names outside it.
+#[derive(Debug)]
+pub struct Refused(String);
+
+impl Refused {
+    pub fn error(kind: io::ErrorKind, why: impl Into<String>) -> io::Error {
+        io::Error::new(kind, Refused(why.into()))
+    }
+
+    pub fn is(err: &io::Error) -> bool {
+        err.get_ref().is_some_and(|inner| inner.is::<Refused>())
+    }
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
 
 #[cfg(feature = "io")]
 pub use claims::{MeshClaims, NameClaim, NameClaimOutcome, policy_for, resolve_name_claim};

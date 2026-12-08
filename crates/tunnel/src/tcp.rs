@@ -360,7 +360,7 @@ pub(crate) async fn dial_once(
     let attempt = async {
         let prepared = prepare(runtime, flow, decision, dst.clone()).await?;
         let reached = OnceLock::new();
-        let mut cx = prepared.dial_cx(flow, decision.leaf.as_ref(), deadline)?;
+        let mut cx = prepared.dial_cx(flow, decision, deadline)?;
         cx.reached = Some(&reached);
         let stream = decision.leaf.connect(&cx, prepared.dst()).await?;
         if decision.leaf.info().kind.is_direct() {
@@ -410,7 +410,7 @@ pub(crate) fn new_record(
         None => (Arc::from(""), Arc::from("")),
     };
     let meta = ConnMeta {
-        dst_ip: dst_ip.or(decision.claim).or(flow.dst_ip),
+        dst_ip: dst_ip.or(decision.claimed_ip()).or(flow.dst_ip),
         ..flow.conn_meta(remote_destination)
     };
     let mut record = ConnRecord::new(
@@ -498,7 +498,7 @@ pub(crate) async fn associate_inner(
     let routed = decision.aim(&flow);
     let attempt = async {
         let prepared = prepare(runtime, &flow, &mut decision, routed).await?;
-        let cx = prepared.dial_cx(&flow, decision.leaf.as_ref(), deadline)?;
+        let cx = prepared.dial_cx(&flow, &decision, deadline)?;
         let leaf = decision.leaf.as_ref();
         let session = prepared.via.associate(leaf, &cx, prepared.dst()).await?;
         Ok::<_, io::Error>((session, prepared.dst().clone()))

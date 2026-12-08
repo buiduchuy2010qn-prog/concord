@@ -378,6 +378,29 @@ type Secured = tokio_rustls::client::TlsStream<TcpStream>;
 
 /// A TLS client through the core over SOCKS that trusts only the CA in `ca_pem`.
 async fn tls_through(mixed: u16, host: &str, port: u16, ca_pem: &str) -> std::io::Result<Secured> {
+    let stream = socks_connect(mixed, host, port).await?;
+    timeout(PATIENCE, tls_to(host, ca_pem, stream))
+        .await
+        .map_err(|_| std::io::Error::other("the handshake stalled"))?
+}
+
+/// A connection through the core over SOCKS to `host`, once the core accepted the request.
+async fn socks_connect(mixed: u16, host: &str, port: u16) -> std::io::Result<TcpStream> {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, mixed)).await?;
+    stream.write_all(&[5, 1, 0]).await?;
+    let mut method = [0u8; 2];
+    stream.read_exact(&mut method).await?;
+    let mut request = vec![5, 1, 0, 3, u8::try_from(host.len()).unwrap()];
+    request.extend_from_slice(host.as_bytes());
+    request.extend_from_slice(&port.to_be_bytes());
+    stream.write_all(&request).await?;
+    let mut reply = [0u8; 10];
+    stream.read_exact(&mut reply).await?;
+    Ok(stream)
+}
+
+/// A TLS handshake with `host` over `stream`, trusting only the CA in `ca_pem`.
+async fn tls_to(host: &str, ca_pem: &str, stream: TcpStream) -> std::io::Result<Secured> {
     use rustls_pki_types::pem::PemObject;
     use rustls_pki_types::{CertificateDer, ServerName};
 
@@ -390,22 +413,8 @@ async fn tls_through(mixed: u16, host: &str, port: u16, ca_pem: &str) -> std::io
             .with_root_certificates(roots)
             .with_no_client_auth(),
     ));
-    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, mixed)).await?;
-    stream.write_all(&[5, 1, 0]).await?;
-    let mut method = [0u8; 2];
-    stream.read_exact(&mut method).await?;
-    let mut request = vec![5, 1, 0, 3, u8::try_from(host.len()).unwrap()];
-    request.extend_from_slice(host.as_bytes());
-    request.extend_from_slice(&port.to_be_bytes());
-    stream.write_all(&request).await?;
-    let mut reply = [0u8; 10];
-    stream.read_exact(&mut reply).await?;
-    timeout(
-        PATIENCE,
-        tls.connect(ServerName::try_from(host.to_string()).unwrap(), stream),
-    )
-    .await
-    .map_err(|_| std::io::Error::other("the handshake stalled"))?
+    tls.connect(ServerName::try_from(host.to_string()).unwrap(), stream)
+        .await
 }
 
 /// One request on a kept connection: its status and its body.
@@ -980,5 +989,104 @@ async fn held_sessions_neither_grow_nor_stay_once_closed() {
             .map(|mib| format!("{:.1}", mib - start))
             .collect::<Vec<_>>()
     );
+    rig.engine.shutdown().await;
+}
+
+/// Holds `mitm.test` through a handover that withdraws it: the first wait for the network to
+/// settle ends with the name gone.
+#[derive(Default)]
+struct Handover {
+    withdrawn: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl concord_common::mesh::MeshClaims for Handover {
+    fn name(&self, host: &str) -> concord_common::mesh::NameClaim {
+        use concord_common::mesh::NameClaim;
+        match host == "mitm.test" && !self.withdrawn.load(Ordering::SeqCst) {
+            true => NameClaim::Guarded,
+            false => NameClaim::No,
+        }
+    }
+
+    fn addr(&self, _ip: std::net::IpAddr) -> Option<Arc<str>> {
+        None
+    }
+
+    fn subnet(&self, _ip: std::net::IpAddr) -> Option<Arc<str>> {
+        None
+    }
+
+    fn has_subnets(&self) -> bool {
+        false
+    }
+
+    async fn answer(&self, _host: &str, _query: &[u8]) -> std::io::Result<Vec<u8>> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    async fn settled(&self) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        self.withdrawn.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A nameserver that never answers, and how many queries it was sent.
+async fn counting_nameserver() -> (SocketAddr, Arc<AtomicUsize>) {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counting = asked.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while socket.recv_from(&mut buf).await.is_ok() {
+            counting.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    (addr, asked)
+}
+
+/// A listed connection the network refused once MITM routed it there, for a name the network
+/// withdrew, is closed rather than handed back to the tunnel: routed again, the name would go to
+/// the profile's nameserver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mitm_closes_a_connection_the_network_refused_instead_of_routing_it_again() {
+    let (nameserver, asked) = counting_nameserver().await;
+    let build = |config| Engine::with_mesh(config, Arc::new(Handover::default()));
+    let platform = Arc::new(NativePlatform::new());
+    let rig = Rig::built(tempfile::tempdir().unwrap(), build, platform);
+    let info = rig.engine.mitm().generate_certificate().unwrap();
+    let config = format!(
+        "dns:\n  enable: true\n  nameserver:\n    - {nameserver}\n\
+         proxies:\n  - {{name: TAILSCALE, type: socks5, server: 127.0.0.1, port: 9}}\n\
+         {}rules:\n  - MATCH,DIRECT\n",
+        mitm_section(
+            443,
+            &format!(
+                "  decrypt-tls: true\n  ca-fingerprint: {}\n",
+                info.fingerprint
+            )
+        )
+    );
+    rig.apply(&config).await.unwrap();
+    rig.engine.start_listeners().await;
+
+    let stream = socks_connect(rig.mixed, "mitm.test", 443).await.unwrap();
+    let handshake = timeout(PATIENCE, tls_to("mitm.test", &info.pem, stream))
+        .await
+        .expect("the core held the refused connection open");
+    let Err(closed) = handshake else {
+        panic!("a refused connection was answered");
+    };
+    assert!(
+        matches!(
+            closed.kind(),
+            std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+        ),
+        "the core did not close the connection: {closed}"
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
     rig.engine.shutdown().await;
 }

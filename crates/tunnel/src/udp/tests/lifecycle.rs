@@ -146,16 +146,24 @@ impl Outbound for GateOutbound {
         self.local
     }
 
-    /// The network's node takes no name here, so a target left as one shows.
-    async fn resolve_udp(&self, _cx: &DialCx<'_>, _host: &str) -> Option<io::Result<IpAddr>> {
+    /// The network's node takes no name here, so a target left as one shows; a name the route
+    /// claimed for the node is refused, as the node refuses one it no longer holds.
+    async fn resolve_udp(&self, cx: &DialCx<'_>, host: &str) -> Option<io::Result<IpAddr>> {
         if !self.delay.is_zero() {
             tokio::time::sleep(self.delay).await;
             return Some(Ok("192.0.2.1".parse().unwrap()));
         }
-        (&*self.info.name == TAILSCALE).then(|| Err(io::ErrorKind::Unsupported.into()))
+        let kind = match cx.mesh_name() == Some(host) {
+            true => io::ErrorKind::AddrNotAvailable,
+            false => io::ErrorKind::Unsupported,
+        };
+        (&*self.info.name == TAILSCALE).then(|| Err(kind.into()))
     }
 
-    async fn connect(&self, _cx: &DialCx<'_>, _dst: &Address) -> io::Result<BoxStream> {
+    async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
+        if cx.mesh_name().is_some() && cx.mesh_name() == dst.domain() {
+            return Err(io::ErrorKind::AddrNotAvailable.into());
+        }
         Err(io::Error::new(io::ErrorKind::Unsupported, "udp-only gate"))
     }
 
@@ -2495,7 +2503,7 @@ async fn preparing_a_held_address_the_route_did_not_see_takes_the_attempt() {
     let rule = decision.rule.as_ref().expect("the network's rule");
     assert_eq!((&*rule.type_name, &*rule.payload), ("Tailscale", "peer"));
     assert_eq!(prepared.dst(), &held);
-    assert_eq!(decision.claim, Some(held_ip()));
+    assert_eq!(decision.claimed_ip(), Some(held_ip()));
 }
 
 #[tokio::test]
@@ -2510,7 +2518,78 @@ async fn a_datagram_name_answered_in_a_subnet_is_prepared_as_that_address() {
         .unwrap();
     assert_eq!(sent, SocketAddr::new(held_ip(), 53));
     assert_eq!(via, Via::Leaf);
-    assert_eq!(decision.claim, Some(held_ip()));
+    assert_eq!(decision.claimed_ip(), Some(held_ip()));
+}
+
+/// A joined network that holds `private.mesh.test` until it is withdrawn.
+struct Withdrawing(AtomicBool);
+
+#[async_trait]
+impl MeshClaims for Withdrawing {
+    fn name(&self, host: &str) -> NameClaim {
+        match host == "private.mesh.test" && self.0.load(Ordering::SeqCst) {
+            true => NameClaim::Yes,
+            false => NameClaim::No,
+        }
+    }
+
+    fn addr(&self, _ip: IpAddr) -> Option<Arc<str>> {
+        None
+    }
+
+    fn subnet(&self, _ip: IpAddr) -> Option<Arc<str>> {
+        None
+    }
+
+    fn has_subnets(&self) -> bool {
+        false
+    }
+
+    async fn answer(&self, _host: &str, _query: &[u8]) -> io::Result<Vec<u8>> {
+        Err(io::ErrorKind::NotConnected.into())
+    }
+
+    async fn settled(&self) {}
+}
+
+#[tokio::test]
+async fn a_name_the_route_claimed_reaches_the_network_as_its_own_after_withdrawal() {
+    let (tunnel, inner) = inner();
+    let mesh = Arc::new(Withdrawing(AtomicBool::new(true)));
+    let runtime = test_runtime_joined(
+        &tunnel,
+        &inner,
+        GateOutbound::node("DIRECT", true),
+        Dispatcher::new(DispatcherConfig::default()),
+        profile_of("{}"),
+        Some(mesh.clone()),
+    );
+    let live = runtime.live();
+    for network in [Network::Tcp, Network::Udp] {
+        mesh.0.store(true, Ordering::SeqCst);
+        let mut flow = udp_state(Address::new("private.mesh.test", 443));
+        flow.meta.network = network;
+        let mut decision = crate::route::route(&mut flow, &runtime, &live, Touch::No)
+            .await
+            .unwrap();
+        assert_eq!(decision.target, TAILSCALE);
+        mesh.0.store(false, Ordering::SeqCst);
+        let err = match network {
+            Network::Tcp => {
+                let dst = crate::target::stream_target(&runtime, &mut flow, &decision);
+                crate::tcp::dial_once(&runtime, &mut flow, &mut decision, &dst, far_off())
+                    .await
+                    .map(drop)
+                    .unwrap_err()
+            }
+            Network::Udp => {
+                crate::target::datagram_target(&runtime, &flow, &mut decision, far_off())
+                    .await
+                    .unwrap_err()
+            }
+        };
+        assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable, "{network:?}");
+    }
 }
 
 #[tokio::test]

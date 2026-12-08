@@ -6,13 +6,14 @@ use concord_common::addr::unmap;
 use concord_common::mesh::TAILSCALE;
 use concord_common::{
     Address, CORE_NAME, ConnMeta, ConnTiming, DialCx, DialEnv, DnsMode, FlowKey, FlowMeta, Host,
-    HttpFacts, InboundKind, Initiator, Outbound, ProcessInfo, RouteState,
+    HttpFacts, InboundKind, Initiator, ProcessInfo, RouteState,
 };
 use concord_dns::Resolver;
 use concord_rules::Observed;
 use tokio::time::Instant;
 
 use crate::intercept::InterceptFlow;
+use crate::route::Decision;
 use crate::sniff::SniffTarget;
 
 /// Whether a flow may go through the network the device joined.
@@ -142,19 +143,20 @@ impl FlowState {
 
     /// The context `leaf` is dialed in for this flow. A flow barred from the joined network
     /// is dialed neither through the network's policy nor through anything that is.
-    pub fn dial_cx<'a>(
+    pub(crate) fn dial_cx<'a>(
         &self,
         env: &'a DialEnv,
-        leaf: &dyn Outbound,
+        decision: &'a Decision,
         deadline: Instant,
     ) -> io::Result<DialCx<'a>> {
-        let mut cx = DialCx::new(env, Initiator::Other, Some(deadline));
+        let mut cx = DialCx::new(env, Initiator::Other, Some(deadline))
+            .with_mesh_name(decision.claimed_name());
         cx.inbound = Some((self.meta.src, self.meta.arrived_at()));
         match self.mesh_use {
             MeshUse::Allowed => Ok(cx),
             MeshUse::Barred => {
                 let cx = cx.barring(TAILSCALE);
-                cx.admits(&leaf.info().name).map(|()| cx)
+                cx.admits(&decision.leaf.info().name).map(|()| cx)
             }
         }
     }

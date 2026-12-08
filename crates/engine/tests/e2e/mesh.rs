@@ -115,10 +115,10 @@ async fn a_joined_network_takes_its_names_and_addresses_in_every_mode() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_connection_the_network_took_names_the_peer_as_its_rule() {
     let echo = tcp_echo().await;
-    let (port, _seen) = upstream_socks().await;
+    let (port, seen) = upstream_socks_to(Some(echo.port())).await;
     let rig = joined();
     rig.apply(&format!(
-        "hosts: {{phone.tail.example: 127.0.0.1}}\nproxies:\n  - {{name: TAILSCALE, type: socks5, server: 127.0.0.1, port: {port}}}\nrules:\n  - MATCH,REJECT\n"
+        "proxies:\n  - {{name: TAILSCALE, type: socks5, server: 127.0.0.1, port: {port}}}\nrules:\n  - MATCH,REJECT\n"
     ))
     .await
     .unwrap();
@@ -127,6 +127,10 @@ async fn a_connection_the_network_took_names_the_peer_as_its_rule() {
     let mut reply = [0u8; 10];
     stream.read_exact(&mut reply).await.unwrap();
     round_trip(&mut stream).await;
+    assert_eq!(
+        *lock(&seen),
+        [format!("phone.tail.example:{}", echo.port())]
+    );
     assert!(eventually(|| rig.engine.connection_count() == 1).await);
     let record = &rig.engine.connections()[0];
     assert_eq!(

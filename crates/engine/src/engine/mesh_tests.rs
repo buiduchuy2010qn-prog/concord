@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use concord_common::mesh::{MeshClaims, NameClaim};
+use concord_common::mesh::{MeshClaims, NameClaim, Refused};
 use concord_common::{Address, CoreError};
 use concord_dns::{RESPECT_RULES, UpstreamDialer, UpstreamTunnel};
 use concord_test_support::{port_to_bind_later, tcp_echo};
@@ -4774,4 +4774,234 @@ async fn the_cores_own_datagrams_to_a_fake_address_go_where_its_name_was_prepare
     let got = tokio::time::timeout(Duration::from_secs(5), receiver.recv_from(&mut buf)).await;
     let (len, _) = got.expect("the datagram went to the fake address").unwrap();
     assert_eq!(&buf[..len], b"datagram");
+}
+
+const CLAIMED_NETMAP: &str = r#"{"state":"Running","self":{"id":"s","addrs":["100.64.0.1"]},"peers":[{"id":"p","name":"peer","addrs":["100.64.0.9"]}],"dns":{"forward":["mesh.test"]}}"#;
+const WITHDRAWN_NETMAP: &str = r#"{"state":"Running","self":{"id":"s","addrs":["100.64.0.1"]},"peers":[{"id":"p","name":"peer","addrs":["100.64.0.9"]}]}"#;
+const CLAIMED_HOST: &str = "private.mesh.test";
+
+/// An engine joined to a stub node whose netmap claims `mesh.test`, with the profile's server
+/// and the network's resolver counting what they are asked.
+struct ClaimRig {
+    engine: Arc<Engine>,
+    bridges: Arc<StdMutex<Vec<concord_mesh::test_support::StubBridge>>>,
+    up_asked: Arc<AtomicUsize>,
+    mesh_asked: Arc<AtomicUsize>,
+    up_srv: tokio::task::JoinHandle<()>,
+    _dir: tempfile::TempDir,
+}
+
+impl ClaimRig {
+    /// `stack_up` says whether the node brings its stack up as it starts; without it the
+    /// network claims the name while it has no stack to answer it on.
+    async fn new(extra: &str, stack_up: bool) -> ClaimRig {
+        use concord_mesh::test_support::{StubDnsHandler, TestNodeStarter, spawn_stub};
+
+        let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 99)).await;
+        let mesh_asked = Arc::new(AtomicUsize::new(0));
+        let bridges: Arc<StdMutex<Vec<_>>> = Arc::default();
+        let starter: TestNodeStarter = {
+            let (bridges, mesh_asked) = (bridges.clone(), mesh_asked.clone());
+            Arc::new(move |start, tasks, _cancel| {
+                let (bridges, mesh_asked) = (bridges.clone(), mesh_asked.clone());
+                Box::pin(async move {
+                    let dns: StubDnsHandler = Arc::new(move |id, query, bridge| {
+                        mesh_asked.fetch_add(1, Ordering::SeqCst);
+                        let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 0, 9)));
+                        bridge.dns_answer(id, Ok(&reply));
+                        true
+                    });
+                    let (node, bridge) = spawn_stub(start, &tasks, None, Some(dns), Box::new(()));
+                    if stack_up {
+                        bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+                    }
+                    bridge.emit_netmap(CLAIMED_NETMAP);
+                    lock(&bridges).push(bridge);
+                    Ok(node)
+                })
+            })
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = format!(
+            "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
+             mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-plan\n\
+             {extra}rules:\n  - MATCH,DIRECT\n"
+        );
+        std::fs::write(dir.path().join("config.yaml"), cfg).unwrap();
+        let engine = engine_with_mesh_starter(quiet_config(), starter);
+        engine
+            .init_async(dir.path().to_str().unwrap(), 0)
+            .await
+            .unwrap();
+        engine.setup(setup_request()).await.unwrap();
+        engine.start_listeners().await;
+        let rig = ClaimRig {
+            engine,
+            bridges,
+            up_asked,
+            mesh_asked,
+            up_srv,
+            _dir: dir,
+        };
+        rig.until_claim(NameClaim::Yes).await;
+        rig
+    }
+
+    async fn until_claim(&self, claim: NameClaim) {
+        let mesh = self.engine.runtime().unwrap().mesh.clone().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while mesh.name(CLAIMED_HOST) != claim {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the network's claim never became {claim:?}"));
+    }
+
+    async fn withdraw(&self) {
+        lock(&self.bridges)[0].emit_netmap(WITHDRAWN_NETMAP);
+        self.until_claim(NameClaim::No).await;
+    }
+
+    fn bring_stack_up(&self) {
+        lock(&self.bridges)[0].emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+    }
+
+    /// The saved plan for a request to `dst`, with `sniffed` as the name the rules saw.
+    async fn plan(
+        &self,
+        dst: &str,
+        sniffed: Option<&str>,
+    ) -> (
+        concord_common::intercept::Route,
+        concord_common::intercept::UpstreamRequest,
+    ) {
+        use concord_common::intercept::{InterceptFlow, UpstreamRequest};
+        use concord_common::mesh::TAILSCALE;
+        use concord_common::{ConnTiming, FlowMeta, InboundInfo, InboundKind, Network};
+
+        let flow = InterceptFlow {
+            meta: FlowMeta {
+                dscp: 0,
+                network: Network::Tcp,
+                inbound: InboundInfo::new(InboundKind::Socks5),
+                src: "127.0.0.1:40000".parse().unwrap(),
+                dst: Address::Domain(dst.into(), 80),
+            },
+            host: Some(sniffed.unwrap_or(dst).into()),
+            sniffed: sniffed.is_some(),
+            dst_ip: None,
+            port: 80,
+            timing: ConnTiming::default(),
+            dns_queries: Vec::new(),
+        };
+        let request = UpstreamRequest {
+            flow,
+            hold: false,
+            http: None,
+        };
+        let dialer = self.engine.shared.tunnel.upstream_dialer();
+        let route = dialer.route(&request).await.unwrap();
+        assert_eq!(&route.chain[..], [Arc::from(TAILSCALE)]);
+        (route, request)
+    }
+
+    /// How many queries the profile's server and the network's resolver were asked.
+    async fn finish(self) -> (usize, usize) {
+        self.engine.shutdown().await;
+        self.up_srv.abort();
+        let asked = |count: &AtomicUsize| count.load(Ordering::SeqCst);
+        (asked(&self.up_asked), asked(&self.mesh_asked))
+    }
+}
+
+/// Routes a request for `dst`, with `sniffed` as the name the rules saw, to the network for the
+/// name it claims, withdraws the name, then dials the saved plan. Returns the dial's error and how
+/// many queries the profile's server and the network's resolver were asked.
+async fn withdrawn_saved_plan(
+    extra: &str,
+    dst: &str,
+    sniffed: Option<&str>,
+) -> (std::io::Error, usize, usize) {
+    let rig = ClaimRig::new(extra, true).await;
+    let (route, request) = rig.plan(dst, sniffed).await;
+    rig.withdraw().await;
+    let failure = tokio::time::timeout(Duration::from_secs(10), route.dial(request))
+        .await
+        .expect("the saved plan settles")
+        .err()
+        .expect("the saved plan must not dial a withdrawn name");
+    let (up, mesh) = rig.finish().await;
+    (failure.error, up, mesh)
+}
+
+/// The network claims a name before it has a stack, and a saved plan for the name is dialing
+/// and waiting for one when the same generation withdraws it: the dial ends refused at that
+/// netmap, not at its deadline, and asks no server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_plan_awaiting_the_first_stack_is_refused_when_the_name_is_withdrawn() {
+    use std::task::Poll;
+
+    let rig = ClaimRig::new("", false).await;
+    let (route, request) = rig.plan(CLAIMED_HOST, None).await;
+    let mut dial = std::pin::pin!(route.dial(request));
+    assert!(std::future::poll_fn(|cx| Poll::Ready(dial.as_mut().poll(cx).is_pending())).await);
+    rig.withdraw().await;
+    let failure = tokio::time::timeout(Duration::from_secs(3), dial)
+        .await
+        .expect("the dial waited on for a stack after the name was withdrawn")
+        .err()
+        .expect("the saved plan must not dial a withdrawn name");
+    assert!(Refused::is(&failure.error), "{}", failure.error);
+    assert_eq!(rig.finish().await, (0, 0));
+}
+
+/// The same wait for the first stack, with the name kept: the dial goes on once the stack is up
+/// and the network answers the name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dial_awaiting_the_first_stack_goes_on_once_it_is_up() {
+    use std::task::Poll;
+
+    let rig = ClaimRig::new("", false).await;
+    let (general, _) = dialers(&rig.engine);
+    let target = Address::Domain(CLAIMED_HOST.into(), 53);
+    let mut bind = std::pin::pin!(general.bind_udp(RESPECT_RULES, &target));
+    assert!(std::future::poll_fn(|cx| Poll::Ready(bind.as_mut().poll(cx).is_pending())).await);
+    rig.bring_stack_up();
+    let session = tokio::time::timeout(Duration::from_secs(5), bind)
+        .await
+        .expect("the dial settles once the stack is up");
+    assert!(session.is_ok(), "{:?}", session.err());
+    let (up, mesh) = rig.finish().await;
+    assert_eq!(up, 0);
+    assert!(mesh > 0, "the network was not asked the name");
+}
+
+/// A request routed to the network for a name it claimed keeps that claim when its saved plan
+/// dials after the network withdrew the name: the dial fails and no profile server is asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_plan_for_a_claimed_name_fails_after_withdrawal_without_profile_dns() {
+    let (error, up, mesh) = withdrawn_saved_plan("", "private.mesh.test", None).await;
+    assert!(Refused::is(&error), "{error}");
+    assert_eq!((up, mesh), (0, 0));
+}
+
+/// The rules saw the sniffed name in lower case while the flow keeps the name it was sent to:
+/// both spell the name the network withdrew, so neither reaches the profile's server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claimed_name_spelled_otherwise_for_the_dial_stays_the_networks() {
+    let sniffed = Some("private.mesh.test");
+    let (error, up, mesh) = withdrawn_saved_plan("", "Private.Mesh.Test.", sniffed).await;
+    assert!(Refused::is(&error), "{error}");
+    assert_eq!((up, mesh), (0, 0));
+}
+
+/// A hosts entry for a name the network claimed does not turn the dial into one to the address,
+/// which the network still admits for its peer: the withdrawn name refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosts_entry_does_not_carry_a_withdrawn_claimed_name_to_its_peer() {
+    let hosts = "hosts:\n  'private.mesh.test': '100.64.0.9'\n";
+    let (error, up, mesh) = withdrawn_saved_plan(hosts, "private.mesh.test", None).await;
+    assert!(Refused::is(&error), "{error}");
+    assert_eq!((up, mesh), (0, 0));
 }

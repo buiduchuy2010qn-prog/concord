@@ -650,6 +650,51 @@ impl TailnetSlot {
         }
     }
 
+    /// This generation's ready stack when `permit`'s view names it; `None` while only a later
+    /// view can bring one, so a caller judging a name waits for that view and not for a stack.
+    pub(crate) fn ready_tunnel(&self, permit: ViewPermit) -> io::Result<Option<Arc<Tunnel>>> {
+        match self.stack(permit.generation) {
+            Ok(Stack::Ready(tunnel)) if permit.ready_stack_id == Some(tunnel.stack_id()) => {
+                Ok(Some(tunnel))
+            }
+            Ok(_) | Err(TunnelGenErr::GenChanged) => Ok(None),
+            Err(TunnelGenErr::Io(err)) => Err(err),
+        }
+    }
+
+    /// What a dial that gave up waiting for the stack reports.
+    pub(crate) fn not_running(&self) -> io::Error {
+        let generation = self.view().generation;
+        let complaint = match self.stack(generation) {
+            Ok(Stack::Starting(complaint)) => complaint,
+            _ => None,
+        };
+        not_running(complaint)
+    }
+
+    fn stack(&self, expected_gen: u64) -> Result<Stack, TunnelGenErr> {
+        let state = lock(&self.0.state);
+        if state.generation != expected_gen {
+            return Err(TunnelGenErr::GenChanged);
+        }
+        if let Some(err) = state.phase.refusal() {
+            return Err(TunnelGenErr::Io(err));
+        }
+        match &state.phase {
+            SlotPhase::Active { launch, tunnel, .. } => match tunnel {
+                TunnelState::Ready(t) if t.usable() => Ok(Stack::Ready(t.clone())),
+                TunnelState::NeedsLogin(url) => Err(TunnelGenErr::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("tailscale node needs login: visit {url}"),
+                ))),
+                _ => Ok(Stack::Starting(
+                    launch.as_ref().and_then(|launch| launch.last_complaint()),
+                )),
+            },
+            _ => Ok(Stack::Starting(None)),
+        }
+    }
+
     /// Waits for a ready tunnel strictly belonging to `expected_gen`.
     pub(crate) async fn tunnel_for_gen(
         &self,
@@ -661,40 +706,29 @@ impl TailnetSlot {
             let notified = self.0.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let complaint = {
-                let state = lock(&self.0.state);
-                if state.generation != expected_gen {
-                    return Err(TunnelGenErr::GenChanged);
-                }
-                if let Some(err) = state.phase.refusal() {
-                    return Err(TunnelGenErr::Io(err));
-                }
-                match &state.phase {
-                    SlotPhase::Active { launch, tunnel, .. } => match tunnel {
-                        TunnelState::Ready(t) if t.usable() => return Ok(t.clone()),
-                        TunnelState::NeedsLogin(url) => {
-                            return Err(TunnelGenErr::Io(io::Error::new(
-                                io::ErrorKind::PermissionDenied,
-                                format!("tailscale node needs login: visit {url}"),
-                            )));
-                        }
-                        _ => launch.as_ref().and_then(|launch| launch.last_complaint()),
-                    },
-                    _ => None,
-                }
+            let complaint = match self.stack(expected_gen)? {
+                Stack::Ready(tunnel) => return Ok(tunnel),
+                Stack::Starting(complaint) => complaint,
             };
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                let msg = match complaint {
-                    Some(why) => format!("tailscale node is not running yet: {why}"),
-                    None => "tailscale node is not running yet".into(),
-                };
-                return Err(TunnelGenErr::Io(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    msg,
-                )));
+                return Err(TunnelGenErr::Io(not_running(complaint)));
             }
         }
     }
+}
+
+enum Stack {
+    Ready(Arc<Tunnel>),
+    /// Not up yet, with the node's last complaint.
+    Starting(Option<String>),
+}
+
+fn not_running(complaint: Option<String>) -> io::Error {
+    let msg = match complaint {
+        Some(why) => format!("tailscale node is not running yet: {why}"),
+        None => "tailscale node is not running yet".into(),
+    };
+    io::Error::new(io::ErrorKind::TimedOut, msg)
 }
 
 pub(crate) struct ScopedClaims {

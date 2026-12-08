@@ -392,6 +392,7 @@ pub struct DialCx<'a> {
     barred: Option<&'a str>,
     trace: Option<&'a ConnTiming>,
     found: Option<&'a Found>,
+    mesh_name: Option<&'a str>,
     /// The inbound's source and arrival address, for DIRECT's own socket to refuse a loop.
     pub inbound: Option<(SocketAddr, Option<SocketAddr>)>,
     /// Where the attempt's target was reached, told by the dialer that reached it; a remote
@@ -411,6 +412,7 @@ impl<'a> DialCx<'a> {
             barred: None,
             trace: None,
             found: None,
+            mesh_name: None,
             inbound: None,
             reached: None,
         }
@@ -446,6 +448,17 @@ impl<'a> DialCx<'a> {
 
     pub fn found(&self) -> Option<&'a Found> {
         self.found
+    }
+
+    /// The name the joined network claimed when the flow was routed: only the network may
+    /// answer it, so a dial that finds the claim withdrawn fails instead of asking elsewhere.
+    pub fn with_mesh_name(mut self, name: Option<&'a str>) -> Self {
+        self.mesh_name = name;
+        self
+    }
+
+    pub fn mesh_name(&self) -> Option<&'a str> {
+        self.mesh_name
     }
 
     pub fn reach(&self, ip: IpAddr) {
@@ -499,6 +512,7 @@ impl<'a> DialCx<'a> {
             barred: self.barred,
             trace: self.trace,
             found: None,
+            mesh_name: self.mesh_name,
             inbound: None,
             reached: None,
         })

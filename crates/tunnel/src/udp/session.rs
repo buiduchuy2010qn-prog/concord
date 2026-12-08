@@ -226,7 +226,7 @@ pub(super) async fn associate(
     }
     let env = runtime.env_for(state);
     let cx = state
-        .dial_cx(&env, leaf.as_ref(), deadline)
+        .dial_cx(&env, spec.decision, deadline)
         .map_err(AssociateError::PreDial)?
         .with_source(state.meta.src)
         .with_trace(Some(&state.timing));

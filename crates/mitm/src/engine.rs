@@ -8,6 +8,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use concord_common::intercept::{ConnInterceptor, InterceptFlow, Offer, UpstreamDialer};
+use concord_common::mesh::Refused;
 use concord_common::sync::lock;
 use concord_common::{BoxStream, CoreEvent, EventSink, ScriptNotification};
 use concord_tls::{ClientConfig, TlsError, TrustStore};
@@ -439,11 +440,7 @@ impl MitmEngine {
             flow.clone(),
         );
         if let Err(err) = session.connect().await {
-            tracing::debug!(
-                "[MITM] {} --> {server_name} is relayed as is: {err}",
-                flow.meta.src
-            );
-            return declined(peeker);
+            return unconnected(&flow, &server_name, peeker, &err);
         }
         // Taken only now, so trust withdrawn while the hello and the upstream were awaited holds.
         let Some(authorized) = core.authority() else {
@@ -561,6 +558,23 @@ async fn read_hello(
         }
         Err(_) => None,
     }
+}
+
+/// A client whose first upstream failed is relayed as is, unless the joined network refused it:
+/// routed again it could leave the network, so its connection ends here.
+fn unconnected(flow: &InterceptFlow, server_name: &str, peeker: Peeker, err: &io::Error) -> Offer {
+    if Refused::is(err) {
+        tracing::debug!(
+            "[MITM] {} --> {server_name} is closed, the network refused it: {err}",
+            flow.meta.src
+        );
+        return Offer::Taken;
+    }
+    tracing::debug!(
+        "[MITM] {} --> {server_name} is relayed as is: {err}",
+        flow.meta.src
+    );
+    declined(peeker)
 }
 
 fn declined(peeker: Peeker) -> Offer {

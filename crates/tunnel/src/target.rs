@@ -41,7 +41,7 @@ impl Prepared {
     pub(crate) fn dial_cx<'a>(
         &'a self,
         flow: &'a FlowState,
-        leaf: &dyn Outbound,
+        decision: &'a Decision,
         deadline: Instant,
     ) -> io::Result<DialCx<'a>> {
         let found = match &self.aim {
@@ -49,7 +49,7 @@ impl Prepared {
             _ => None,
         };
         Ok(flow
-            .dial_cx(&self.env, leaf, deadline)?
+            .dial_cx(&self.env, decision, deadline)?
             .with_trace(Some(&flow.timing))
             .with_found(found))
     }
@@ -81,14 +81,14 @@ impl Via {
     }
 }
 
-/// The address a flow is dialed at: the one the joined network took it for, else a hosts
-/// entry picked again as mihomo's `handleTCPConn` does, else its name.
+/// The address a flow is dialed at: what the joined network took it for, else a hosts entry
+/// picked again as mihomo's `handleTCPConn` does, else its name.
 pub(crate) fn stream_target(
     runtime: &Runtime,
     flow: &mut FlowState,
     decision: &Decision,
 ) -> Address {
-    if let Some(claimed) = decision.claimed_target(flow.port) {
+    if let Some(claimed) = decision.claimed_target(flow) {
         return claimed;
     }
     if let Some(host) = &flow.host
@@ -115,7 +115,7 @@ pub(crate) async fn datagram_target(
     let address = match prepared.dst() {
         Address::Socket(addr) => *addr,
         Address::Domain(host, port) => {
-            let cx = state.dial_cx(&prepared.env, decision.leaf.as_ref(), deadline)?;
+            let cx = state.dial_cx(&prepared.env, decision, deadline)?;
             let own = decision.leaf.resolve_udp(&cx, host).await;
             let ip = match (own, state.dst_ip) {
                 (Some(ip), _) => ip?,
