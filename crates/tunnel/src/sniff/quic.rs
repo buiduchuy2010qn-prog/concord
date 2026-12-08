@@ -11,13 +11,13 @@ use super::tls::{HANDSHAKE_HEADER_LEN, client_hello_size, read_client_hello};
 pub(crate) const QUIC_WAIT: Duration = Duration::from_secs(3);
 
 /// A resource policy sharing the 64 KiB TCP budget, not a protocol limit.
-const MAX_CRYPTO_STREAM_OFFSET: usize = 64 * 1024;
+pub(super) const MAX_CRYPTO_STREAM_OFFSET: usize = 64 * 1024;
 
 const FRAME_PADDING: u8 = 0x00;
 const FRAME_PING: u8 = 0x01;
 const FRAME_ACK: u8 = 0x02;
 const FRAME_ACK_WITH_ECN: u8 = 0x03;
-const FRAME_CRYPTO: u8 = 0x06;
+pub(super) const FRAME_CRYPTO: u8 = 0x06;
 const FRAME_CONNECTION_CLOSE: u8 = 0x1c;
 
 struct Reader<'a> {
@@ -98,6 +98,11 @@ pub(crate) struct SniffOutcome {
 }
 
 impl SniffOutcome {
+    #[cfg(any(test, feature = "fuzzing"))]
+    pub(super) fn host(&self) -> &str {
+        self.host.as_str()
+    }
+
     pub(crate) fn apply(&self, target: &mut SniffTarget<'_>) {
         if !self.policy.is_skipped_domain(&self.host) {
             replace_domain(target, &self.host, self.override_dest);

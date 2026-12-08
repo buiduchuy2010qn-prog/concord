@@ -3,6 +3,8 @@
 mod accept;
 mod bind;
 mod ctx;
+#[cfg(any(test, feature = "fuzzing"))]
+pub mod fuzzing;
 mod http;
 mod listener;
 mod listeners;

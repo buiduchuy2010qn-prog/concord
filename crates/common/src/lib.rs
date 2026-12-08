@@ -29,6 +29,8 @@ pub mod error;
 pub mod event;
 #[cfg(feature = "io")]
 pub mod flow;
+#[cfg(feature = "fuzzing")]
+pub mod fuzzing;
 #[cfg(feature = "io")]
 pub mod intercept;
 #[cfg(feature = "io")]

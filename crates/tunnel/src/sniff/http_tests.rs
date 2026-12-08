@@ -225,6 +225,30 @@ fn http2_header_blocks() {
 }
 
 #[test]
+fn http2_keeps_the_first_name_a_block_gives_whatever_follows_it() {
+    let empty_authority = [0x01, 0x00];
+    let other_authority = [0x01, 0x05, b'o', b't', b'h', b'e', b'r'];
+    let mut host = vec![0x66, DOMAIN.len() as u8];
+    host.extend_from_slice(DOMAIN.as_bytes());
+    for (first, later) in [
+        (header_block(), &empty_authority[..]),
+        (header_block(), &other_authority[..]),
+        (host, &other_authority[..]),
+    ] {
+        let mut payload = first;
+        payload.extend_from_slice(later);
+        let input = h2_input(&[frame(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, 1, &payload)]);
+        let first = input.len() - later.len();
+        assert_eq!(sniff(&input[..first]), Ok(DOMAIN.to_string()));
+        assert_eq!(
+            sniff(&input),
+            Ok(DOMAIN.to_string()),
+            "followed by {later:?}"
+        );
+    }
+}
+
+#[test]
 fn http2_reads_the_preface_incrementally() {
     for end in [1, 3, H2_CLIENT_PREFACE.len() - 1] {
         assert_eq!(

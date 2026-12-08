@@ -1,4 +1,6 @@
 mod cert;
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) mod fuzzing;
 mod hello;
 pub(crate) mod quic;
 pub(crate) mod rate_limit;

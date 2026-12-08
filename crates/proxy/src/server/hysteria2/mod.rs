@@ -2,7 +2,7 @@
 //! `hysteria2/service.go`. HTTP/3 carries the authentication; TCP requests and UDP
 //! datagrams are served once a connection has authenticated.
 
-mod dispatch;
+pub(super) mod dispatch;
 mod masquerade;
 mod realm;
 #[cfg(test)]

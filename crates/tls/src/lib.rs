@@ -164,5 +164,5 @@ fn alpn_bytes(alpn: &[&str]) -> Vec<Vec<u8>> {
     alpn.iter().map(|proto| proto.as_bytes().to_vec()).collect()
 }
 
-#[cfg(feature = "fuzzing")]
+#[cfg(any(test, feature = "fuzzing"))]
 pub mod fuzzing;

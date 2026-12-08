@@ -2415,7 +2415,7 @@ mod tests {
 
     #[cfg(feature = "server")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_closed_stream_emits_nothing_and_leaves_the_lent_reader_to_its_owner() {
+    async fn a_finished_stream_answers_only_its_synack_and_leaves_the_lent_reader_to_its_owner() {
         use tokio_util::task::TaskTracker;
 
         let (gate, mut client, ctrl) = make_gate_stream();
@@ -2445,7 +2445,7 @@ mod tests {
             .await
             .unwrap();
         client.flush().await.unwrap();
-        let s1 = acc_rx.recv().await.unwrap();
+        let mut s1 = acc_rx.recv().await.unwrap();
         let mut s2 = acc_rx.recv().await.unwrap();
         let mut s3 = acc_rx.recv().await.unwrap();
         let session = s1.test_session();
@@ -2453,7 +2453,13 @@ mod tests {
         let _handshake = collect_until_heart(&ctrl, &mut wire_cursor, 100).await;
         let mut buf = [0u8; 32];
 
-        // The peer closes stream 1: its late SYNACK and its drop reach nothing.
+        // The peer sends stream 1 its request and closes it before the server answers: the
+        // request is still read, the SYNACK still sent as sing-anytls sends it, and the drop
+        // sends nothing more.
+        client
+            .write_all(&frame(CMD_PSH, 1, b"early"))
+            .await
+            .unwrap();
         client.write_all(&frame(CMD_FIN, 1, &[])).await.unwrap();
         client
             .write_all(&frame(CMD_HEART_REQUEST, 101, &[]))
@@ -2462,11 +2468,12 @@ mod tests {
         client.flush().await.unwrap();
         let after_fin = collect_until_heart(&ctrl, &mut wire_cursor, 101).await;
         assert!(after_fin.is_empty(), "{after_fin:?}");
-        let err = s1
-            .handshake_success()
+        let mut early = Vec::new();
+        s1.read_to_end(&mut early).await.unwrap();
+        assert_eq!(early, b"early");
+        s1.handshake_success()
             .await
-            .expect_err("a closed stream must not send a late SYNACK");
-        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+            .expect("a stream its peer finished still answers its SYNACK");
         drop(s1);
 
         // Warm stream 3 into continued owned direct-write mode.
@@ -2484,9 +2491,14 @@ mod tests {
         let mut post_close_cursor = lock(&ctrl.written).len();
         let between_frames =
             parse_wire_frames(&lock(&ctrl.written)[wire_cursor..post_close_cursor]);
-        assert!(
-            between_frames.iter().all(|(_, sid, _)| *sid != 1),
-            "closed stream 1 must emit no frame: {between_frames:?}"
+        let stream_1: Vec<_> = between_frames
+            .iter()
+            .filter(|(_, sid, _)| *sid == 1)
+            .collect();
+        assert_eq!(
+            stream_1,
+            [&(CMD_SYNACK, 1, Vec::new())],
+            "closed stream 1 must emit its SYNACK only: {between_frames:?}"
         );
 
         client.write_all(&frame(CMD_FIN, 3, &[])).await.unwrap();

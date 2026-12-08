@@ -5,6 +5,8 @@ mod auth;
 mod cert;
 mod dest;
 mod fallback;
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) mod fuzzing;
 mod hello;
 mod limit;
 mod listen;

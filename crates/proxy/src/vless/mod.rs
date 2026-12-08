@@ -23,8 +23,9 @@ pub(crate) async fn test_encrypt_handshake(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty encryption"))?;
     Ok(Box::new(client.handshake(io).await?))
 }
+pub(crate) use self::stream::request_header;
+use self::stream::response_skip;
 pub(crate) use self::stream::{CMD_MUX, CMD_TCP, CMD_UDP, FLOW_VISION, Vision};
-use self::stream::{request_header, response_skip};
 use crate::addr_codec::{MAX_ADDR_LEN, PACKET_ADDR};
 use crate::ctx::{BuildCtx, BuildError};
 use crate::dgram::{Decoded, Decoder, Encoder, StreamSession};

@@ -3,6 +3,8 @@
 mod bitmap;
 mod dispatcher;
 mod error;
+#[cfg(any(test, feature = "fuzzing"))]
+pub mod fuzzing;
 mod hpack;
 mod hpack_tables;
 mod http;

@@ -264,7 +264,7 @@ impl Decoder {
         self.table.iter().cloned().collect()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fuzzing"))]
     pub(super) fn dynamic_size(&self) -> usize {
         self.size
     }

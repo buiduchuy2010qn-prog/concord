@@ -19,7 +19,7 @@ use super::{DomainMatch, IpMatch};
 /// Bounds the per-connection read-ahead: it covers the HTTP/2 preface and
 /// several default-sized frames while keeping lengths read from untrusted
 /// headers bounded.
-const MAX_SNIFF_BUFFER: usize = 64 * 1024;
+pub(super) const MAX_SNIFF_BUFFER: usize = 64 * 1024;
 const READ_CHUNK: usize = 4096;
 const FIRST_BYTE_WAIT: Duration = Duration::from_secs(1);
 const SNIFF_WAIT: Duration = Duration::from_secs(1);
@@ -185,7 +185,7 @@ impl Policy {
         self.skip_domain.iter().any(|m| m.matches(host.as_str()))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fuzzing"))]
     pub(super) fn permissive() -> Arc<Policy> {
         Arc::new(Policy {
             force_domain: Vec::new(),

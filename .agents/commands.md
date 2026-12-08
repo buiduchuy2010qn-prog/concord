@@ -207,12 +207,21 @@ release `libconcord.so` of the other two Android ABIs against their budgets).
 - `fuzz/` is a separate workspace of libFuzzer targets for config parsing, profile loading, share links, rule
   parsing, as `tls_record_read` the read side of the TLS record engine (`concord_tls::fuzzing`), and as
   `netstack_tcp` and `netstack_frag` the TCP stack driven through segment, clock and application sequences and the IP
-  fragment reassembler checked against a byte-map model (`concord_netstack::fuzzing`), each behind its crate's
-  `fuzzing` feature. A target's seeds are the files in `fuzz/seeds/<target>/`; the netstack ones are written from
-  scripts in `concord-netstack`'s tests, and `CONCORD_BLESS=1` rewrites them. With nightly and `cargo-fuzz` they
+  fragment reassembler checked against a byte-map model (`concord_netstack::fuzzing`). The network-facing parsers
+  each have one: the HTTP, TLS and QUIC sniffers and the HPACK decoder (`sniff_stream`, `sniff_quic`,
+  `hpack_decode`), the ClientHello parsers checked against each other with REALITY's and JLS's authentication
+  (`client_hello`) and their record reads (`hello_records`), the sing-mux session (`mux_session`), the SOCKS and HTTP
+  inbound heads (`inbound_head`), and the proxy servers' request heads in the clear (`server_head`, Trojan, VLESS
+  with Mux.Cool, AnyTLS, Hysteria2) and sealed by the harness as their clients would (`server_head_sealed`, VMess,
+  Shadowsocks, Snell). Each is behind its crate's `fuzzing` feature, and most compare what arrives whole with what
+  arrives cut at points the fuzzer picks, on a paused clock. A target's seeds are the files in
+  `fuzz/seeds/<target>/`, written from scripts in its crate's tests that also check each seed reaches its point;
+  `CONCORD_BLESS=1` rewrites them. An input a run once failed on is kept in `fuzz/findings/<target>/`, named for
+  what it found, and its target's tests replay it. With nightly and `cargo-fuzz` they
   build as usual; point `CARGO_TARGET_DIR` at the main `target`. It depends on `libfuzzer-sys`, which is partly `NCSA`-licensed, so `cargo deny` does not check it.
-  Three have been run on the Linux VM: `tls_record_read` 31 minutes, `netstack_frag` 15 from its seeds, and
-  `netstack_tcp` 20 from its seeds and the units shorter runs before it had added; the others are compiled only. They
+  On the Linux VM, `tls_record_read` has run 31 minutes, `netstack_frag` 15 from its seeds, `netstack_tcp` 20 from its
+  seeds and the units shorter runs before it had added, and each network-facing target 10 from its seeds; every
+  target has also run its two minutes as the weekly job does. They
   were built on the pinned stable toolchain, with coverage instrumentation and no sanitizer (the fuzz workspace's
   dependencies are fetched first, `cargo fetch --locked --manifest-path fuzz/Cargo.toml`, as its lockfile is separate):
 

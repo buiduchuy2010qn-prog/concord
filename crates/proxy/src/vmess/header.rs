@@ -331,15 +331,7 @@ impl OutboundRequest {
 
         let mut connection_nonce = [0u8; 8];
         rng.fill(&mut connection_nonce);
-        let length = u16::try_from(header.len()).map_err(|_| invalid_data("header too long"))?;
-        let aead = HeaderAead::request(user, &auth_id, &connection_nonce);
-
-        let mut out = Vec::with_capacity(16 + SEALED_LENGTH + 8 + header.len() + OVERHEAD);
-        out.extend_from_slice(&auth_id);
-        out.extend_from_slice(&aead.seal(REQ_LENGTH_STAGE, &length.to_be_bytes())?);
-        out.extend_from_slice(&connection_nonce);
-        out.extend_from_slice(&aead.seal(REQ_HEADER_STAGE, &header)?);
-        Ok(out)
+        seal_request_header(user, &auth_id, &connection_nonce, &header)
     }
 
     /// The legacy handshake used when `alterId > 0`.
@@ -365,6 +357,25 @@ impl OutboundRequest {
         })?;
         Ok(out)
     }
+}
+
+/// The AEAD handshake of `header`, whatever it holds: auth id, sealed length, nonce, sealed
+/// header.
+pub(crate) fn seal_request_header(
+    user: &[u8; 16],
+    auth_id: &[u8; 16],
+    connection_nonce: &[u8; 8],
+    header: &[u8],
+) -> io::Result<Vec<u8>> {
+    let length = u16::try_from(header.len()).map_err(|_| invalid_data("header too long"))?;
+    let aead = HeaderAead::request(user, auth_id, connection_nonce);
+
+    let mut out = Vec::with_capacity(16 + SEALED_LENGTH + 8 + header.len() + OVERHEAD);
+    out.extend_from_slice(auth_id);
+    out.extend_from_slice(&aead.seal(REQ_LENGTH_STAGE, &length.to_be_bytes())?);
+    out.extend_from_slice(connection_nonce);
+    out.extend_from_slice(&aead.seal(REQ_HEADER_STAGE, header)?);
+    Ok(out)
 }
 
 pub(crate) struct Request {

@@ -261,7 +261,7 @@ impl Ss {
     }
 
     /// A request's own user wins over `signed` (`listener/sing_shadowsocks/server.go:320-330`).
-    async fn serve_stream(
+    pub(super) async fn serve_stream(
         self: Arc<Self>,
         stream: BoxStream,
         signed: Option<Arc<str>>,

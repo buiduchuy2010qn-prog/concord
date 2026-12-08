@@ -168,8 +168,7 @@ pub(super) fn sniff_http2(input: &[u8]) -> Result<String, SniffError> {
     let total = input.len();
     let mut b = input.get(H2_CLIENT_PREFACE.len()..).unwrap_or_default();
 
-    let mut authority: Vec<u8> = Vec::new();
-    let mut host: Vec<u8> = Vec::new();
+    let mut named: Option<Vec<u8>> = None;
     let mut header_stream_id = 0u32;
     let mut decoder = Decoder::new(HEADER_TABLE_SIZE);
 
@@ -246,16 +245,15 @@ pub(super) fn sniff_http2(input: &[u8]) -> Result<String, SniffError> {
         let available_end = b.len().min(fragment_end);
         if available_end > fragment_start {
             let fragment = b.get(fragment_start..available_end).unwrap_or_default();
-            let outcome = decoder.write(fragment, |name, value| match name {
-                b":authority" => authority = value.to_vec(),
-                b"host" => host = value.to_vec(),
-                _ => {}
+            // The first name decides: one that a later field could replace would depend on
+            // where the reads happened to end.
+            let outcome = decoder.write(fragment, |name, value| {
+                if named.is_none() && !value.is_empty() && matches!(name, b":authority" | b"host") {
+                    named = Some(value.to_vec());
+                }
             });
-            if !authority.is_empty() {
-                return parse_host(&authority);
-            }
-            if !host.is_empty() {
-                return parse_host(&host);
+            if let Some(named) = &named {
+                return parse_host(named);
             }
             if outcome.is_err() {
                 return Err(SniffError::NoClue);

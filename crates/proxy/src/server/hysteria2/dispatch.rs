@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 
 use crate::hysteria2::wire::{FRAME_TCP_REQUEST, read_varint};
 
-pub(super) enum Route {
+pub(in crate::server) enum Route {
     /// A TCP request, whose frame type has been read.
     Tcp,
     /// Anything else, for h3, with the varint that was read.
@@ -23,7 +23,7 @@ pub(super) enum Route {
     Ended,
 }
 
-pub(super) async fn route<R: AsyncRead + Unpin>(recv: &mut R) -> io::Result<Route> {
+pub(in crate::server) async fn route<R: AsyncRead + Unpin>(recv: &mut R) -> io::Result<Route> {
     Ok(match read_varint(recv).await? {
         Some((FRAME_TCP_REQUEST, _)) => Route::Tcp,
         Some((_, raw)) => Route::H3(raw),

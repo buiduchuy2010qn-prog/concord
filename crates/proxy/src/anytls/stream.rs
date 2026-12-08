@@ -13,8 +13,6 @@ use super::session::{Chunk, Flow, Out, OwnedWrite, Payload, Session};
 #[cfg(feature = "server")]
 use super::writer::ControlEnd;
 use super::writer::OwnedWriteTry;
-#[cfg(feature = "server")]
-use crate::util::lock;
 
 struct Closer {
     sid: u32,
@@ -209,9 +207,6 @@ impl AnyTlsStream {
         let session = &self.closer.session;
         if session.peer_version() < 2 {
             return Ok(());
-        }
-        if !lock(&session.streams).holds(self.closer.sid, &self.closer.flow) {
-            return Err(io::ErrorKind::BrokenPipe.into());
         }
         let deadline = tokio::time::Instant::now() + super::session::CONTROL_WRITE_TIMEOUT;
         if session

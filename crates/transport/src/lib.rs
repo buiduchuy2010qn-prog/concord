@@ -55,6 +55,10 @@ pub mod fuzzing {
     pub fn xhttp_server_parse(data: &[u8]) {
         crate::xhttp::server::parse::fuzz_parse(data);
     }
+
+    pub fn mux_session(data: &[u8]) {
+        crate::singmux::fuzzing::run(data);
+    }
 }
 
 /// How long a tunnel that ends with a reset rather than a half close waits for its writes first:

@@ -74,9 +74,24 @@ impl<'a> ClientHello<'a> {
         self.random
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fuzzing"))]
     pub(crate) fn session_id(&self) -> &'a [u8] {
         self.session_id
+    }
+
+    #[cfg(any(test, feature = "fuzzing"))]
+    pub(super) fn facts(&self) -> crate::fuzzing::Facts {
+        crate::fuzzing::Facts {
+            random: self.random,
+            session_id: self.session_id.to_vec(),
+            server_name: self.server_name.map(<[u8]>::to_vec),
+            tls13: self.tls13,
+            shares: self
+                .shares
+                .iter()
+                .map(|&(group, share)| (group, share.to_vec()))
+                .collect(),
+        }
     }
 
     /// The first share of `group`, as `reality.go:237-242` takes it.
@@ -88,7 +103,7 @@ impl<'a> ClientHello<'a> {
     }
 
     /// `reality.go:388-402`.
-    fn auth_share(&self) -> Option<&'a [u8]> {
+    pub(super) fn auth_share(&self) -> Option<&'a [u8]> {
         let first = |group, len| {
             self.shares
                 .iter()

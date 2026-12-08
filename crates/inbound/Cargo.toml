@@ -11,6 +11,10 @@ repository.workspace = true
 [lib]
 doctest = false
 
+[features]
+# The entry points the targets in `fuzz/` drive.
+fuzzing = ["concord-common/fuzzing"]
+
 [dependencies]
 concord-common = { workspace = true, features = ["io"] }
 concord-platform = { workspace = true }
@@ -25,6 +29,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+concord-common = { workspace = true, features = ["io", "fuzzing"] }
 concord-test-support = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
 

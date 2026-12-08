@@ -1,4 +1,5 @@
 use super::*;
+use crate::sniff::fuzzing::{crypto_frame, protected_initial};
 use crate::sniff::quic_crypto::{self, DRAFT_29, Labels, V1, V2};
 use crate::sniff::testdata::{
     QUIC_CLOUDFLARE, QUIC_GOOGLE, QUIC_MANY_OUT_OF_ORDER, QUIC_NGINX, QUIC_OPENAI,
@@ -19,54 +20,6 @@ fn reassembler_mut(sniffer: &mut QuicSniffer) -> &mut Reassembler {
 
 fn unhex(text: &str) -> Vec<u8> {
     hex::decode(text).unwrap()
-}
-
-fn varint(value: u64) -> Vec<u8> {
-    match value {
-        0..=63 => vec![value as u8],
-        64..=16383 => ((value as u16) | 0x4000).to_be_bytes().to_vec(),
-        _ => ((value as u32) | 0x8000_0000).to_be_bytes().to_vec(),
-    }
-}
-
-fn crypto_frame(offset: u64, data: &[u8]) -> Vec<u8> {
-    let mut frame = vec![FRAME_CRYPTO];
-    frame.extend(varint(offset));
-    frame.extend(varint(data.len() as u64));
-    frame.extend_from_slice(data);
-    frame
-}
-
-/// A protected Initial packet and the offset of its packet number.
-fn protected_initial(
-    version: &Version,
-    dest_conn_id: &[u8],
-    labels: &Labels,
-    packet_number: i64,
-    packet_number_len: usize,
-    plaintext: &[u8],
-) -> (Vec<u8>, usize) {
-    let mut header = vec![0xc0 | (version.type_initial << 4) | (packet_number_len as u8 - 1)];
-    header.extend_from_slice(&version.id.to_be_bytes());
-    header.push(dest_conn_id.len() as u8);
-    header.extend_from_slice(dest_conn_id);
-    header.extend_from_slice(&[0, 0]);
-    header.extend(varint((packet_number_len + plaintext.len() + 16) as u64));
-    let pn_offset = header.len();
-    for shift in (0..packet_number_len).rev() {
-        header.push((packet_number as u64 >> (shift * 8)) as u8);
-    }
-
-    let mut packet = header.clone();
-    packet.extend(labels.seal_for_test(packet_number, &header, plaintext));
-    let mask = labels
-        .mask_for_test(&packet[pn_offset + 4..pn_offset + 20])
-        .unwrap();
-    packet[0] ^= mask[0] & 0x0f;
-    for i in 0..packet_number_len {
-        packet[pn_offset + i] ^= mask[1 + i];
-    }
-    (packet, pn_offset)
 }
 
 fn feed_all(sniffer: &mut QuicSniffer, packets: &[Vec<u8>]) {

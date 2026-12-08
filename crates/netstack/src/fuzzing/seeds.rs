@@ -1,9 +1,6 @@
 //! The seed corpora in `fuzz/seeds/`, written from the scripts below. `CONCORD_BLESS=1`
 //! rewrites them after a change to the input format.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
-
 use super::reassembly;
 use super::tcp::{Summary, run};
 use crate::wire::{FLAG_ACK, FLAG_FIN, FLAG_PSH, FLAG_RST, FLAG_SYN};
@@ -592,50 +589,15 @@ fn frag_seeds() -> Vec<(&'static str, Vec<u8>, usize)> {
     ]
 }
 
-fn seed_dir(target: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fuzz/seeds")
-        .join(target)
-}
-
-fn check_corpus(target: &str, seeds: BTreeMap<&str, Vec<u8>>) {
-    let dir = seed_dir(target);
-    if std::env::var("CONCORD_BLESS").as_deref() == Ok("1") {
-        std::fs::create_dir_all(&dir).unwrap();
-        for (name, bytes) in &seeds {
-            std::fs::write(dir.join(name), bytes).unwrap();
-        }
-    }
-    let mut stored = BTreeMap::new();
-    for entry in std::fs::read_dir(&dir).unwrap() {
-        let entry = entry.unwrap();
-        let name = entry.file_name().into_string().unwrap();
-        stored.insert(name, std::fs::read(entry.path()).unwrap());
-    }
-    let written: BTreeMap<String, Vec<u8>> = seeds
-        .into_iter()
-        .map(|(name, bytes)| (name.to_owned(), bytes))
-        .collect();
-    assert!(
-        stored == written,
-        "{} differs from the scripts; CONCORD_BLESS=1 rewrites what they write after checking \
-         the change, and a file no script writes is removed by hand",
-        dir.display()
-    );
-}
-
 #[test]
 fn tcp_seeds_are_current_and_reach_their_point() {
     let seeds = tcp_seeds();
     for (name, bytes, expected) in &seeds {
         assert_eq!(run(bytes).unwrap(), *expected, "{name}");
     }
-    check_corpus(
+    concord_test_support::fuzz_seeds::check(
         "netstack_tcp",
-        seeds
-            .into_iter()
-            .map(|(name, bytes, _)| (name, bytes))
-            .collect(),
+        seeds.into_iter().map(|(name, bytes, _)| (name, bytes)),
     );
 }
 
@@ -645,11 +607,8 @@ fn frag_seeds_are_current_and_reach_their_point() {
     for (name, bytes, whole) in &seeds {
         assert_eq!(reassembly(bytes), *whole, "{name}");
     }
-    check_corpus(
+    concord_test_support::fuzz_seeds::check(
         "netstack_frag",
-        seeds
-            .into_iter()
-            .map(|(name, bytes, _)| (name, bytes))
-            .collect(),
+        seeds.into_iter().map(|(name, bytes, _)| (name, bytes)),
     );
 }

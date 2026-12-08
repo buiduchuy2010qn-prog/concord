@@ -1,5 +1,30 @@
 //! What the libFuzzer targets in `fuzz/` drive.
 
+mod hello;
+#[cfg(test)]
+mod seeds;
+
+pub use hello::{client_hello, hello_records};
+
+/// The REALITY listener the `client_hello` target seals hellos for: the name it serves, a
+/// short ID it knows and one it does not, its key, its clock and its time window.
+pub(crate) const REALITY_SERVER_NAME: &str = "example.com";
+pub(crate) const REALITY_SHORT_ID: [u8; 8] = [0xab, 0xcd, 0, 0, 0, 0, 0, 0];
+pub(crate) const REALITY_UNKNOWN_SHORT_ID: [u8; 8] = [0xee; 8];
+pub(crate) const REALITY_PRIVATE_KEY: [u8; 32] = [0x42; 32];
+pub(crate) const REALITY_NOW: u64 = 1_700_000_000;
+pub(crate) const REALITY_MAX_TIME_DIFF: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What a listener reads from a ClientHello, compared between the REALITY and JLS readers.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Facts {
+    pub(crate) random: [u8; 32],
+    pub(crate) session_id: Vec<u8>,
+    pub(crate) server_name: Option<Vec<u8>>,
+    pub(crate) tls13: bool,
+    pub(crate) shares: Vec<(u16, Vec<u8>)>,
+}
+
 use std::cell::RefCell;
 use std::io::{self, Write};
 use std::pin::Pin;

@@ -158,6 +158,46 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_stream_whose_request_and_fin_arrive_together_still_opens() {
+        use std::time::Duration;
+
+        use tokio::io::AsyncWriteExt;
+
+        let flows = Arc::new(Flows::default());
+        let tracked = Tracked::new();
+        let cx = inbound_cx_on(flows.clone(), tracked.tasks.clone());
+        let peer = Peer {
+            src: "127.0.0.1:41000".parse().unwrap(),
+            local: "127.0.0.1:8443".parse().unwrap(),
+        };
+        let (mut client, srv) = tokio::io::duplex(4096);
+        let handle =
+            Arc::new(server()).handle(Box::new(srv), AuthHandle::noop(), peer, cx, Mux::UotOnly);
+
+        let mut request = vec![3, 11];
+        request.extend_from_slice(b"example.com");
+        request.extend_from_slice(&443u16.to_be_bytes());
+        request.extend_from_slice(b"hello");
+        let mut wire = Sha256::digest("pw").to_vec();
+        wire.extend_from_slice(&0u16.to_be_bytes());
+        wire.extend_from_slice(&[4, 0, 0, 0, 0, 0, 3, b'v', b'=', b'2']);
+        wire.extend_from_slice(&[1, 0, 0, 0, 1, 0, 0]);
+        wire.extend_from_slice(&[2, 0, 0, 0, 1]);
+        wire.extend_from_slice(&(request.len() as u16).to_be_bytes());
+        wire.extend_from_slice(&request);
+        wire.extend_from_slice(&[3, 0, 0, 0, 1, 0, 0]);
+        client.write_all(&wire).await.unwrap();
+        tokio::spawn(handle);
+
+        let opened = tokio::time::timeout(Duration::from_secs(1), flows.wait_for(1))
+            .await
+            .expect("a request followed at once by its FIN must still open its flow");
+        assert_eq!(opened[0].0.to_string(), "example.com:443");
+        tracked.stop();
+        drop(client);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn silent_stream_closes_after_handshake_timeout() {
         use std::time::Duration;
 

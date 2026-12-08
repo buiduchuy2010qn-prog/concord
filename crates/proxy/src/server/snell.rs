@@ -85,7 +85,7 @@ impl StreamService for Snell {
 }
 
 impl Snell {
-    async fn serve_stream(
+    pub(super) async fn serve_stream(
         self: Arc<Self>,
         stream: BoxStream,
         signed: Option<Arc<str>>,

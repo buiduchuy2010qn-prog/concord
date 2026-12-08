@@ -199,7 +199,7 @@ pub(super) fn decrypt_initial(
     Ok((data, packet_number))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 impl Labels {
     pub(super) fn seal_for_test(
         &self,

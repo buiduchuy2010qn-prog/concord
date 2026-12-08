@@ -4,6 +4,8 @@ mod anytls;
 mod certs;
 mod flows;
 mod front;
+#[cfg(any(test, feature = "fuzzing"))]
+pub mod fuzzing;
 mod hysteria2;
 mod inner;
 mod jls;

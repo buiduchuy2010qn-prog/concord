@@ -11,6 +11,7 @@ use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 pub mod ech;
+pub mod fuzz_seeds;
 pub mod tap;
 
 /// Runs one libtest case in its own process so it can install a global tracing subscriber.

@@ -17,6 +17,7 @@ default = ["io"]
 io = ["dep:bytes", "dep:thiserror", "dep:tokio", "dep:tokio-util", "dep:async-trait", "dep:uuid"]
 hyper = ["io", "dep:hyper"]
 testing = []
+fuzzing = ["io", "tokio/test-util"]
 
 [dependencies]
 compact_str = { workspace = true }

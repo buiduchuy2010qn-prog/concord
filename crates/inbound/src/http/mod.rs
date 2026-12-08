@@ -1,5 +1,7 @@
 mod body;
 mod forward;
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) mod fuzzing;
 mod head;
 mod target;
 

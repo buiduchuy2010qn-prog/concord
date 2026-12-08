@@ -242,11 +242,16 @@ where
         }
         let limit = max_bytes.saturating_sub(buf.len()).saturating_add(1);
         if fill_at_most(reader, buf, limit).await? == 0 {
-            return if buf.is_empty() {
-                Ok(None)
-            } else {
-                Err(io::ErrorKind::UnexpectedEof.into())
-            };
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            // A start line without its newline is checked as it first arrives only, so one
+            // that arrived in pieces is judged here, as it would have been arriving whole.
+            if !start_line_checked {
+                let window = buf.get(..buf.len().min(max_bytes)).unwrap_or_default();
+                P::check_start_line(window)?;
+            }
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
     }
 }
@@ -336,6 +341,29 @@ mod tests {
         let h = headers(&[("Connection", "keep-alive"), ("connection", " Upgrade ")]);
         assert!(h.has_token("Connection", "upgrade"));
         assert!(!h.has_token("Connection", "close"));
+    }
+
+    #[tokio::test]
+    async fn a_start_line_cut_before_its_newline_fails_as_it_would_whole() {
+        for line in [&b"tp://a/ GET"[..], &b"HTTP/1.1 200 O\x01"[..]] {
+            for cuts in [&[][..], &[1][..], &[2, 5][..]] {
+                let mut reader = concord_common::fuzzing::Pieces::new(line, cuts);
+                let mut buf = BytesMut::new();
+                let got = if line.starts_with(b"HTTP") {
+                    read_response_head_bounded(&mut reader, &mut buf, MAX_RESPONSE_HEAD)
+                        .await
+                        .map(|_| ())
+                } else {
+                    read_request_head(&mut reader, &mut buf).await.map(|_| ())
+                };
+                let kind = got.err().map(|err| err.kind());
+                assert_eq!(
+                    kind,
+                    Some(io::ErrorKind::InvalidData),
+                    "{line:?} cut at {cuts:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

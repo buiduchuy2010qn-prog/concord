@@ -11,6 +11,8 @@ repository.workspace = true
 [features]
 server = ["dep:flate2", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:ml-kem", "dep:percent-encoding", "dep:regex", "dep:serde"]
 testing = ["concord-common/testing", "concord-transport/testing"]
+# The entry points the targets in `fuzz/` drive.
+fuzzing = ["server", "concord-common/fuzzing"]
 
 [lib]
 doctest = false
@@ -78,6 +80,7 @@ serde = { workspace = true, optional = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+concord-common = { workspace = true, features = ["io", "fuzzing"] }
 h2 = { workspace = true }
 concord-test-support = { workspace = true, features = ["tls"] }
 tokio = { workspace = true, features = ["full", "test-util"] }

@@ -386,7 +386,7 @@ pub(crate) fn build_client_hello(
     build_client_hello_with(spec, params, &mut rand::rng(), &mut p256_decoy)
 }
 
-fn build_client_hello_with(
+pub(crate) fn build_client_hello_with(
     spec: Tls13Fingerprint,
     params: &HelloParams<'_>,
     rng: &mut impl Rng,
