@@ -93,10 +93,12 @@ fn android(target: &str) -> bool {
 fn build(options: &Options) -> Result<Built, String> {
     let xtask = Path::new(env!("CARGO_MANIFEST_DIR"));
     let workspace = xtask.parent().ok_or("xtask has no workspace")?;
+    let metadata = metadata(workspace, &options.target)?;
     let request = environment::Request {
         workspace,
         target: &options.target,
         remaps: &options.remaps,
+        build_dirs: &metadata.build_dirs,
         plist: options.plist.as_deref(),
     };
     let toolchain = environment::Toolchain::of(workspace)?;
@@ -142,7 +144,8 @@ fn build(options: &Options) -> Result<Built, String> {
         let text = fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
         listed.extend(inputs::dep_info(&text).map_err(|err| format!("{}: {err}", path.display()))?);
     }
-    let inputs = inputs::collect(workspace, &build_directories(workspace)?, &listed)
+    let cargo_home = environment::cargo_home(|name| std::env::var(name).ok());
+    let inputs = watched(workspace, &metadata, listed, cargo_home.as_deref())
         .map_err(|err| format!("collecting inputs: {err}"))?;
     Ok(Built {
         core: artifacts.core,
@@ -229,11 +232,49 @@ fn artifacts(messages: &str, manifest: &Path) -> Result<Artifacts, String> {
     })
 }
 
-/// Where cargo writes, which a workspace walk must not take for sources.
-fn build_directories(workspace: &Path) -> Result<Vec<PathBuf>, String> {
-    let output = Command::new(env!("CARGO"))
+/// What dep-info lists, with what cargo reads besides: its configuration and the manifests of
+/// local packages, whose features and dependencies change the build; `collect` decides which
+/// lie outside the workspace.
+fn watched(
+    workspace: &Path,
+    metadata: &Metadata,
+    mut listed: Vec<PathBuf>,
+    cargo_home: Option<&Path>,
+) -> io::Result<inputs::Inputs> {
+    listed.extend(cargo_configs(workspace, cargo_home));
+    listed.extend(metadata.local_manifests.iter().cloned());
+    inputs::collect(workspace, &metadata.build_dirs, &listed)
+}
+
+/// Every place cargo reads configuration from for a build run in `workspace`.
+fn cargo_configs(workspace: &Path, cargo_home: Option<&Path>) -> Vec<PathBuf> {
+    workspace
+        .ancestors()
+        .map(|dir| dir.join(".cargo"))
+        .chain(cargo_home.map(Path::to_path_buf))
+        .flat_map(|dir| [dir.join("config.toml"), dir.join("config")])
+        .collect()
+}
+
+struct Metadata {
+    /// Where cargo writes, which a workspace walk must not take for sources.
+    build_dirs: Vec<PathBuf>,
+    local_manifests: Vec<PathBuf>,
+}
+
+/// Resolved for `target` alone, so a host that fetched only that target's dependencies can
+/// run it offline.
+fn metadata_command(workspace: &Path, target: &str) -> Command {
+    let mut cargo = Command::new(env!("CARGO"));
+    cargo
         .current_dir(workspace)
-        .args(["metadata", "--format-version", "1", "--no-deps", "--locked"])
+        .args(["metadata", "--format-version", "1", "--locked"])
+        .args(["--filter-platform", target]);
+    cargo
+}
+
+fn metadata(workspace: &Path, target: &str) -> Result<Metadata, String> {
+    let output = metadata_command(workspace, target)
         .stderr(Stdio::inherit())
         .stdout(Stdio::piped())
         .output()
@@ -243,10 +284,27 @@ fn build_directories(workspace: &Path) -> Result<Vec<PathBuf>, String> {
     }
     let metadata: Value =
         serde_json::from_slice(&output.stdout).map_err(|err| format!("cargo metadata: {err}"))?;
-    Ok(["target_directory", "build_directory"]
+    Ok(read_metadata(&metadata))
+}
+
+fn read_metadata(metadata: &Value) -> Metadata {
+    let path = |value: &Value| value.as_str().map(PathBuf::from);
+    let mut build_dirs: Vec<PathBuf> = ["target_directory", "build_directory"]
         .iter()
-        .filter_map(|key| metadata[key].as_str().map(PathBuf::from))
-        .collect())
+        .filter_map(|key| path(&metadata[key]))
+        .collect();
+    build_dirs.dedup();
+    let local_manifests = metadata["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|package| package["source"].is_null())
+        .filter_map(|package| path(&package["manifest_path"]))
+        .collect();
+    Metadata {
+        build_dirs,
+        local_manifests,
+    }
 }
 
 fn publish(options: &Options, built: &Built) -> Result<(), String> {
@@ -584,6 +642,90 @@ mod tests {
         });
         assert!(artifacts(&[silent.to_string(), core].join("\n"), manifest).is_err());
         assert!(artifacts("", manifest).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_configs_from_the_workspace_up_and_in_cargo_home_are_read() {
+        let found = cargo_configs(Path::new("/a/b/w"), Some(Path::new("/h/.cargo")));
+        let expected = [
+            "/a/b/w/.cargo/config.toml",
+            "/a/b/w/.cargo/config",
+            "/a/b/.cargo/config.toml",
+            "/a/b/.cargo/config",
+            "/a/.cargo/config.toml",
+            "/a/.cargo/config",
+            "/.cargo/config.toml",
+            "/.cargo/config",
+            "/h/.cargo/config.toml",
+            "/h/.cargo/config",
+        ];
+        assert_eq!(found, expected.map(PathBuf::from));
+    }
+
+    #[test]
+    fn metadata_names_the_build_directories_and_every_local_package() {
+        let found = read_metadata(&json!({
+            "workspace_root": "/w",
+            "target_directory": "/w/target",
+            "build_directory": "/w/target",
+            "packages": [
+                {"source": null, "manifest_path": "/w/crates/a/Cargo.toml"},
+                {"source": null, "manifest_path": "/fork/b/Cargo.toml"},
+                {
+                    "source": "registry+https://github.com/rust-lang/crates.io-index",
+                    "manifest_path": "/h/.cargo/registry/src/c/Cargo.toml"
+                },
+            ],
+        }));
+        assert_eq!(found.build_dirs, [PathBuf::from("/w/target")]);
+        let local = ["/w/crates/a/Cargo.toml", "/fork/b/Cargo.toml"];
+        assert_eq!(found.local_manifests, local.map(PathBuf::from));
+    }
+
+    #[test]
+    fn what_cargo_reads_besides_dep_info_is_watched() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("w");
+        let home = temp.path().join("h/.cargo");
+        let files = [
+            workspace.join("Cargo.toml"),
+            workspace.join(".cargo/config.toml"),
+            temp.path().join(".cargo/config"),
+            home.join("config.toml"),
+            temp.path().join("fork/Cargo.toml"),
+            workspace.join("crates/a/Cargo.toml"),
+        ];
+        for file in &files {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "x").unwrap();
+        }
+        let metadata = Metadata {
+            build_dirs: vec![workspace.join("target")],
+            local_manifests: vec![
+                temp.path().join("fork/Cargo.toml"),
+                workspace.join("crates/a/Cargo.toml"),
+            ],
+        };
+        let inputs = watched(&workspace, &metadata, Vec::new(), Some(&home)).unwrap();
+        for file in &files {
+            assert!(
+                inputs.files.contains(file),
+                "{} is not watched",
+                file.display()
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_resolves_the_target_alone() {
+        let cargo = metadata_command(Path::new("/w"), "aarch64-linux-android");
+        let args: Vec<&OsStr> = cargo.get_args().collect();
+        let filter = args.windows(2).find(|pair| pair[0] == "--filter-platform");
+        assert_eq!(
+            filter.map(|pair| pair[1]),
+            Some(OsStr::new("aarch64-linux-android"))
+        );
     }
 
     #[test]

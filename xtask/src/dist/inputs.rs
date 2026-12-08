@@ -1,18 +1,13 @@
 //! What a host watches to know when to run `dist` again. A directory in the list stands for its
-//! child names alone, which is how Flutter's hook runner compares one, so every directory a
-//! source could appear in is listed beside the files.
+//! child names alone, which is how Flutter's hook runner compares one, so every directory in the
+//! workspace a source could appear in is listed beside the files. Outside the workspace only
+//! files are listed, and a directory there is refused.
 
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-const ALWAYS: &[&str] = &[
-    "Cargo.toml",
-    "Cargo.lock",
-    "rust-toolchain.toml",
-    ".cargo/config.toml",
-    "cmake",
-];
+const ALWAYS: &[&str] = &["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "cmake"];
 
 #[derive(Debug, Default)]
 pub struct Inputs {
@@ -60,14 +55,16 @@ fn refuse_relative(path: &Path) -> Result<(), String> {
     ))
 }
 
-/// Keeps what is inside `workspace` and outside the build directories. Symbolic links are
-/// resolved to decide that, but a path is listed by the name the build reached it through,
-/// spelled from `workspace` as given: a link pointed elsewhere later is still the same name.
-pub fn collect(workspace: &Path, built: &[PathBuf], listed: &[PathBuf]) -> io::Result<Inputs> {
+/// Lists what is outside the build directories. Symbolic links are resolved to decide where a
+/// path is, but it is listed by the name the build reached it through, spelled from `workspace`
+/// as given: a link pointed elsewhere later is still the same name. A file outside the workspace
+/// is listed by that name alone; a directory outside it is refused, since its listing would
+/// have to be walked somewhere dist does not own.
+pub fn collect(workspace: &Path, build_dirs: &[PathBuf], listed: &[PathBuf]) -> io::Result<Inputs> {
     let mut walk = Walk {
         workspace,
         root: std::fs::canonicalize(workspace)?,
-        built: built
+        build_dirs: build_dirs
             .iter()
             .filter_map(|dir| std::fs::canonicalize(dir).ok())
             .collect(),
@@ -77,18 +74,30 @@ pub fn collect(workspace: &Path, built: &[PathBuf], listed: &[PathBuf]) -> io::R
     };
     let always = ALWAYS.iter().map(|path| workspace.join(path));
     for path in listed.iter().cloned().chain(always) {
-        if let Some(relative) = walk.relative(&path)? {
-            walk.add(&relative)?;
-            walk.parents(&relative);
+        match walk.place(&path)? {
+            Place::Inside(relative) => {
+                walk.add(&relative)?;
+                walk.parents(&relative);
+            }
+            Place::Outside(named) => {
+                walk.inputs.files.insert(named);
+            }
+            Place::Skipped => {}
         }
     }
     Ok(walk.inputs)
 }
 
+enum Place {
+    Inside(PathBuf),
+    Outside(PathBuf),
+    Skipped,
+}
+
 struct Walk<'a> {
     workspace: &'a Path,
     root: PathBuf,
-    built: Vec<PathBuf>,
+    build_dirs: Vec<PathBuf>,
     walked: BTreeSet<PathBuf>,
     /// The resolved directories being read, so a link back up stops instead of looping.
     descending: Vec<PathBuf>,
@@ -96,20 +105,28 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    fn relative(&self, path: &Path) -> io::Result<Option<PathBuf>> {
+    fn place(&self, path: &Path) -> io::Result<Place> {
         let Ok(real) = std::fs::canonicalize(path) else {
-            return Ok(None);
+            return Ok(Place::Skipped);
         };
-        if self.built.iter().any(|dir| real.starts_with(dir)) {
-            return Ok(None);
-        }
-        let Ok(inside) = real.strip_prefix(&self.root) else {
-            return Ok(None);
-        };
-        if inside.components().any(|part| part.as_os_str() == ".git") {
-            return Ok(None);
+        if self.build_dirs.iter().any(|dir| real.starts_with(dir)) {
+            return Ok(Place::Skipped);
         }
         let named = accessed(path)?;
+        let Ok(inside) = real.strip_prefix(&self.root) else {
+            if real.is_dir() {
+                return Err(io::Error::other(format!(
+                    "{} is a directory outside the workspace {}, and dist watches none there: \
+                     put it in the workspace, or have the build depend on its files instead",
+                    path.display(),
+                    self.workspace.display()
+                )));
+            }
+            return Ok(Place::Outside(named));
+        };
+        if inside.components().any(|part| part.as_os_str() == ".git") {
+            return Ok(Place::Skipped);
+        }
         let name = named
             .strip_prefix(self.workspace)
             .or_else(|_| named.strip_prefix(&self.root))
@@ -119,7 +136,7 @@ impl Walk<'_> {
                     path.display()
                 ))
             })?;
-        Ok(Some(name.to_path_buf()))
+        Ok(Place::Inside(name.to_path_buf()))
     }
 
     fn add(&mut self, relative: &Path) -> io::Result<()> {
@@ -140,8 +157,12 @@ impl Walk<'_> {
         }
         self.descending.push(real);
         for entry in std::fs::read_dir(&spelled)? {
-            if let Some(child) = self.relative(&entry?.path())? {
-                self.add(&child)?;
+            match self.place(&entry?.path())? {
+                Place::Inside(child) => self.add(&child)?,
+                Place::Outside(named) => {
+                    self.inputs.files.insert(named);
+                }
+                Place::Skipped => {}
             }
         }
         self.descending.pop();
@@ -243,7 +264,7 @@ mod tests {
             root.join("xtask/src/main.rs"),
             root.join("target/release/build/out/gen.rs"),
             root.join("missing.rs"),
-            outside,
+            outside.clone(),
         ];
         let inputs = collect(&root, &[root.join("target")], &listed).unwrap();
         let files = [
@@ -256,7 +277,9 @@ mod tests {
             "xtask/Cargo.toml",
             "xtask/src/main.rs",
         ];
-        assert_eq!(inputs.files, files.map(|file| root.join(file)).into());
+        let mut files: BTreeSet<PathBuf> = files.map(|file| root.join(file)).into();
+        files.insert(outside);
+        assert_eq!(inputs.files, files);
         let directories = [
             "cmake",
             "vendor",
@@ -323,10 +346,31 @@ mod tests {
                     .files
                     .contains(&root.join("vendor/ts/tsnet/sub/up/Cargo.toml"))
             );
-            for gone in ["away.rs", "built", "built/build/out/gen.rs"] {
+            assert!(inputs.files.contains(&root.join("away.rs")));
+            for gone in ["built", "built/build/out/gen.rs"] {
                 let gone = root.join(gone);
                 assert!(!inputs.files.contains(&gone) && !inputs.directories.contains(&gone));
             }
+
+            let away = temp.path().join("fork");
+            std::fs::create_dir_all(away.join("sub")).unwrap();
+            std::fs::write(away.join("sub/fork.go"), "x").unwrap();
+            symlink(&away, root.join("vendor/ts/tsnet/sub/fork")).unwrap();
+            for (listed, named) in [
+                (away.join("sub"), away.join("sub")),
+                (
+                    root.join("vendor/ts/tsnet"),
+                    root.join("vendor/ts/tsnet/sub/fork"),
+                ),
+            ] {
+                let refused = collect(&root, &[], &[listed]).unwrap_err().to_string();
+                assert!(
+                    refused.starts_with(&format!("{} is a directory outside", named.display())),
+                    "{refused}"
+                );
+                assert!(refused.contains("put it in the workspace"), "{refused}");
+            }
+            std::fs::remove_file(root.join("vendor/ts/tsnet/sub/fork")).unwrap();
 
             let through_a_link = [root.join("linked/../ts/tsnet/tsnet.go")];
             let refused = collect(&root, &[], &through_a_link).unwrap_err();

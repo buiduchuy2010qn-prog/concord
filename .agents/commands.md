@@ -48,10 +48,14 @@ cargo run --locked --target <host triple> -p xtask -- dist --target <triple> --o
 
 builds the core for `<triple>` in the release profile with the library required, and puts both in `<dir>` with
 `dist.json`: the target, the core's version, each file's name and SHA-256, whether the core pins the library
-(everywhere but Android, whose package nothing can be swapped into), and the files and directories to watch. `<dir>`
+(everywhere but Android, whose package nothing can be swapped into), and the files and directories to watch: what
+the build read, plus the cargo configuration from the workspace up and in `$CARGO_HOME` and the manifest of every local
+package, with a file outside the workspace (`go`, `clang`, a path dependency kept elsewhere)
+listed by its absolute name; a directory outside it, such
+as a Go `replace` pointing elsewhere, fails the run, since its listing is not dist's to walk. `<dir>`
 belongs to one run at a time, and a run whose old manifest was removed leaves no `dist.json` unless it completes (the manifest is renamed into
-place last). A file already in `<dir>` is kept, with its modification time, only if it is a regular file with the staged file's bytes and, on Unix, its permissions; otherwise it is replaced. It remaps the home, workspace, cargo and
-toolchain paths out of the binaries (`--remap <dir>=<name>` adds the host's own), defines `NDEBUG` for the C
+place last). A file already in `<dir>` is kept, with its modification time, only if it is a regular file with the staged file's bytes and, on Unix, its permissions; otherwise it is replaced. It remaps the home, workspace, cargo, target
+(`cargo metadata`'s target and build directories, as `/target`) and toolchain paths out of the binaries (`--remap <dir>=<name>` adds the host's own), defines `NDEBUG` for the C
 dependencies, and links the file `--macos-info-plist` names into the macOS executable. It tells the two build
 scripts what it asks for through one variable, `CONCORD_DIST_RELEASE`: set (to the plist's absolute path, or empty for
 none), the build is a release one that requires the library, and the host's own `CONCORD_TSNET_REQUIRED` and

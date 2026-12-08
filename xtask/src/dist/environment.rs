@@ -53,6 +53,8 @@ pub struct Request<'a> {
     pub target: &'a str,
     /// The host's own directories and what they are to be called.
     pub remaps: &'a [(PathBuf, String)],
+    /// Where cargo writes, which holds build scripts' outputs such as `BoringSSL`'s sources.
+    pub build_dirs: &'a [PathBuf],
     pub plist: Option<&'a Path>,
 }
 
@@ -105,6 +107,18 @@ pub fn release(
     Ok(changes)
 }
 
+/// `CARGO_HOME`, or `.cargo` in the home directory cargo itself reads: `USERPROFILE` on
+/// Windows and `HOME` elsewhere, an empty value counting as unset. A relative one is taken from
+/// the current directory, as cargo takes it.
+pub fn cargo_home(env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let set = |name: &str| env(name).filter(|value| !value.is_empty());
+    let dir = set("CARGO_HOME").map(PathBuf::from).or_else(|| {
+        set(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+            .map(|home| PathBuf::from(home).join(".cargo"))
+    })?;
+    Some(std::path::absolute(&dir).unwrap_or(dir))
+}
+
 /// The compiler applies the last matching prefix, so the prefixes go from shortest to longest:
 /// a directory inside another, such as a host's remap inside the workspace, wins over it.
 fn path_prefixes(
@@ -116,14 +130,17 @@ fn path_prefixes(
         .or_else(|| env("USERPROFILE"))
         .filter(|home| !home.is_empty())
         .map(PathBuf::from);
-    let cargo_home = env("CARGO_HOME")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home.as_ref().map(|home| home.join(".cargo")));
+    let cargo_home = cargo_home(env);
     let mut directories: Vec<(PathBuf, String)> = Vec::new();
     directories.extend(home.map(|home| (home, "~".to_string())));
     directories.extend_from_slice(request.remaps);
     directories.push((request.workspace.to_path_buf(), ".".to_string()));
+    directories.extend(
+        request
+            .build_dirs
+            .iter()
+            .map(|dir| (dir.clone(), "/target".to_string())),
+    );
     directories.extend(cargo_home.map(|dir| (dir, "/cargo".to_string())));
     directories.push((
         toolchain.sysroot.join("lib/rustlib/src/rust"),
@@ -216,6 +233,7 @@ mod tests {
             workspace: Path::new(workspace),
             target,
             remaps: &remaps,
+            build_dirs: &[],
             plist: None,
         };
         release(&request, &toolchain, |name| {
@@ -236,6 +254,7 @@ mod tests {
             workspace: Path::new("/w"),
             target: "aarch64-apple-darwin",
             remaps: &inside,
+            build_dirs: &[],
             plist: None,
         };
         let toolchain = Toolchain {
@@ -295,6 +314,80 @@ mod tests {
         assert!(value(&found, "CXXFLAGS_aarch64_apple_darwin").is_some());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_build_directories_are_named_wherever_they_are() {
+        let build_dirs = [PathBuf::from("/hm/u/caches/t"), PathBuf::from("/scratch/b")];
+        let request = Request {
+            workspace: Path::new("/hm/u/host/concord"),
+            target: "aarch64-linux-android",
+            remaps: &[],
+            build_dirs: &build_dirs,
+            plist: None,
+        };
+        let toolchain = Toolchain {
+            commit: "abc".to_string(),
+            sysroot: PathBuf::from("/toolchain"),
+        };
+        let found = release(&request, &toolchain, |name| {
+            (name == "HOME").then(|| "/hm/u".to_string())
+        })
+        .unwrap();
+        for (name, flag) in [
+            (
+                "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS",
+                "--remap-path-prefix=",
+            ),
+            ("CFLAGS_aarch64_linux_android", "-ffile-prefix-map="),
+        ] {
+            for (source, wanted) in [
+                (
+                    "/hm/u/caches/t/release/build/boring-sys/out/a.c",
+                    "/hm/u/caches/t=/target",
+                ),
+                (
+                    "/scratch/b/release/build/boring-sys/out/a.c",
+                    "/scratch/b=/target",
+                ),
+            ] {
+                let last = value(&found, name)
+                    .unwrap()
+                    .split(' ')
+                    .rev()
+                    .filter_map(|word| word.strip_prefix(flag))
+                    .find(|mapping| {
+                        Path::new(source).starts_with(mapping.split_once('=').unwrap().0)
+                    });
+                assert_eq!(last, Some(wanted), "{name} {source}");
+            }
+        }
+    }
+
+    #[test]
+    fn cargo_home_is_read_as_cargo_reads_it() {
+        let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let other = if cfg!(windows) { "HOME" } else { "USERPROFILE" };
+        let root = if cfg!(windows) { "C:\\" } else { "/" };
+        let (c, h, o) = (format!("{root}c"), format!("{root}h"), format!("{root}o"));
+        let found = |env: &[(&str, &str)]| {
+            let env: HashMap<&str, &str> = env.iter().copied().collect();
+            cargo_home(|name| env.get(name).map(ToString::to_string))
+        };
+        assert_eq!(
+            found(&[("CARGO_HOME", &c), (home, &h)]),
+            Some(PathBuf::from(&c))
+        );
+        assert_eq!(
+            found(&[("CARGO_HOME", ""), (home, &h)]),
+            Some(Path::new(&h).join(".cargo"))
+        );
+        assert_eq!(found(&[(home, ""), (other, &o)]), None);
+        assert_eq!(
+            found(&[("CARGO_HOME", "c")]),
+            Some(std::env::current_dir().unwrap().join("c"))
+        );
+    }
+
     #[test]
     fn the_release_is_one_variable_that_carries_the_plist() {
         let found = changes("aarch64-apple-darwin", "/w", &[]);
@@ -303,6 +396,7 @@ mod tests {
             workspace: Path::new("/w"),
             target: "aarch64-apple-darwin",
             remaps: &[],
+            build_dirs: &[],
             plist: Some(Path::new("/a b/Info.plist")),
         };
         let toolchain = Toolchain {
