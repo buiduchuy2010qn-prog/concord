@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 
 use concord_common::sync::lock;
-use concord_common::{BoxRead, BoxStream, BoxWrite, Stream, Tasks};
+use concord_common::{BoxRead, BoxStream, BoxWrite, Stream, Tasks, shared};
 use futures_util::task::AtomicWaker;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::task::JoinHandle;
@@ -23,7 +23,7 @@ struct Slot {
     result: Option<io::Result<BoxStream>>,
     read: Option<BoxRead>,
     write: Option<BoxWrite>,
-    failed: Option<(io::ErrorKind, String)>,
+    failed: Option<Arc<io::Error>>,
 }
 
 impl Slot {
@@ -34,7 +34,7 @@ impl Slot {
                 self.read = Some(read);
                 self.write = Some(write);
             }
-            Some(Err(err)) => self.failed = Some((err.kind(), err.to_string())),
+            Some(Err(err)) => self.failed = Some(Arc::new(err)),
             None => {}
         }
     }
@@ -65,7 +65,7 @@ enum State {
     Idle(Option<Parts>),
     Connecting { _abort: Abort },
     Ready(BoxStream),
-    Failed(io::ErrorKind, String),
+    Failed(Arc<io::Error>),
 }
 
 /// Holds the handshake back until the first write, so up to `max` bytes of it can
@@ -107,13 +107,11 @@ impl LazyWs {
             match finished {
                 None => return Poll::Pending,
                 Some(Ok(io)) => self.state = State::Ready(io),
-                Some(Err(err)) => self.state = State::Failed(err.kind(), err.to_string()),
+                Some(Err(err)) => self.state = State::Failed(Arc::new(err)),
             }
         }
         match &self.state {
-            State::Failed(kind, message) => {
-                Poll::Ready(Err(io::Error::new(*kind, message.clone())))
-            }
+            State::Failed(err) => Poll::Ready(Err(shared(err))),
             _ => Poll::Ready(Ok(())),
         }
     }
@@ -201,10 +199,8 @@ impl AsyncWrite for LazyWs {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         if matches!(this.state, State::Idle(_)) {
-            this.state = State::Failed(
-                io::ErrorKind::BrokenPipe,
-                "closed before the handshake".into(),
-            );
+            this.state = State::Failed(Arc::new(closed_before_handshake()));
+            this.shared.read.wake();
             return Poll::Ready(Ok(()));
         }
         ready!(this.poll_connect(cx, Side::Write))?;
@@ -217,14 +213,14 @@ impl AsyncWrite for LazyWs {
 
 struct Guard(Mutex<Option<Abort>>);
 
-fn failure(kind: io::ErrorKind, message: &str) -> io::Error {
-    io::Error::new(kind, message.to_owned())
+fn closed_before_handshake() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "closed before the handshake")
 }
 
 enum ReadState {
     Waiting,
     Ready(BoxRead),
-    Failed(io::ErrorKind, String),
+    Failed(Arc<io::Error>),
 }
 
 struct LazyRead {
@@ -246,15 +242,15 @@ impl AsyncRead for LazyRead {
             slot.settle();
             if let Some(read) = slot.read.take() {
                 this.state = ReadState::Ready(read);
-            } else if let Some((kind, message)) = slot.failed.clone() {
-                this.state = ReadState::Failed(kind, message);
+            } else if let Some(err) = slot.failed.clone() {
+                this.state = ReadState::Failed(err);
             } else {
                 return Poll::Pending;
             }
         }
         match &mut this.state {
             ReadState::Ready(io) => Pin::new(io).poll_read(cx, buf),
-            ReadState::Failed(kind, message) => Poll::Ready(Err(failure(*kind, message))),
+            ReadState::Failed(err) => Poll::Ready(Err(shared(err))),
             ReadState::Waiting => Poll::Pending,
         }
     }
@@ -264,7 +260,7 @@ enum WriteState {
     Idle(Option<Parts>),
     Connecting,
     Ready(BoxWrite),
-    Failed(io::ErrorKind, String),
+    Failed(Arc<io::Error>),
 }
 
 struct LazyWrite {
@@ -302,9 +298,9 @@ impl LazyWrite {
 
     /// The handshake starts only on a write, so without one the read half has nothing to wait for.
     fn close_before_handshake(&mut self) {
-        let message = "closed before the handshake";
-        self.state = WriteState::Failed(io::ErrorKind::BrokenPipe, message.into());
-        self.shared.slot().failed = Some((io::ErrorKind::BrokenPipe, message.into()));
+        let err = Arc::new(closed_before_handshake());
+        self.state = WriteState::Failed(Arc::clone(&err));
+        self.shared.slot().failed = Some(err);
         self.shared.read.wake();
     }
 
@@ -315,14 +311,14 @@ impl LazyWrite {
             slot.settle();
             if let Some(write) = slot.write.take() {
                 self.state = WriteState::Ready(write);
-            } else if let Some((kind, message)) = slot.failed.clone() {
-                self.state = WriteState::Failed(kind, message);
+            } else if let Some(err) = slot.failed.clone() {
+                self.state = WriteState::Failed(err);
             } else {
                 return Poll::Pending;
             }
         }
         match &self.state {
-            WriteState::Failed(kind, message) => Poll::Ready(Err(failure(*kind, message))),
+            WriteState::Failed(err) => Poll::Ready(Err(shared(err))),
             _ => Poll::Ready(Ok(())),
         }
     }
@@ -401,10 +397,7 @@ impl Stream for LazyWs {
                 let (read, write) = io.into_split();
                 (ReadState::Ready(read), WriteState::Ready(write))
             }
-            State::Failed(kind, message) => (
-                ReadState::Failed(kind, message.clone()),
-                WriteState::Failed(kind, message),
-            ),
+            State::Failed(err) => (ReadState::Failed(Arc::clone(&err)), WriteState::Failed(err)),
         };
         (
             Box::new(LazyRead {

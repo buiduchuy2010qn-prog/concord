@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 
+use concord_common::error::context;
 use concord_common::sync::lock;
 use concord_common::{Address, PacketBuf, PacketSession};
 
@@ -52,7 +53,11 @@ impl<T: SessionTunnel> StackSession<T> {
     }
 
     pub async fn seed(&self, host: &str) -> io::Result<()> {
-        let ip = self.tunnel.resolve(host.to_string()).await?;
+        let ip = self
+            .tunnel
+            .resolve(host.to_string())
+            .await
+            .map_err(|err| context(err, "can't resolve ip"))?;
         lock(&self.names).insert(host.to_string(), ip);
         Ok(())
     }
@@ -242,6 +247,39 @@ mod tests {
         assert_eq!(data, b"ping");
         assert_eq!(from, Address::Socket(echo()));
         assert_eq!(probe.lookups.load(Ordering::Relaxed), 0);
+    }
+
+    struct Rejected;
+
+    impl SessionTunnel for Rejected {
+        fn resolve(
+            &self,
+            _host: String,
+        ) -> impl Future<Output = io::Result<IpAddr>> + Send + 'static {
+            std::future::ready(Err(
+                concord_common::CoreError::Rejected("REJECT".into()).into()
+            ))
+        }
+
+        fn usable(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn a_seed_that_fails_keeps_what_the_lookup_decided() {
+        let stack = looped();
+        let session = StackSession::new(stack.bind_udp().unwrap(), Rejected);
+        let err = session.seed(NAME).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "can't resolve ip: connection rejected by REJECT"
+        );
+        assert!(matches!(
+            concord_common::CoreError::find(&err),
+            Some(concord_common::CoreError::Rejected(_))
+        ));
+        assert!(!concord_common::is_refused(&err), "{err}");
     }
 
     #[tokio::test]

@@ -2,7 +2,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use concord_common::{CoreError, DialCx};
+use concord_common::{DialCx, shared};
 use tokio::sync::watch;
 
 use crate::util::lock;
@@ -37,23 +37,6 @@ pub(crate) fn overtaken() -> io::Error {
         io::ErrorKind::ConnectionAborted,
         "the network changed while connecting",
     )
-}
-
-/// A shared dial's failure as each waiting caller gets it, with the error it carries whole, so
-/// that one saying the process ran out of descriptors still says so.
-#[derive(Debug)]
-struct SharedFailure(Arc<io::Error>);
-
-impl std::fmt::Display for SharedFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl std::error::Error for SharedFailure {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&*self.0)
-    }
 }
 
 type Outcome<T> = Option<Result<Arc<T>, Arc<io::Error>>>;
@@ -195,10 +178,7 @@ impl<T> SessionSlot<T> {
         };
         match settled.map_err(|_| dropped())?.clone() {
             Some(Ok(conn)) => Ok(conn),
-            Some(Err(err)) => match CoreError::of(&err) {
-                Some(core) => Err(core.clone().into()),
-                None => Err(io::Error::new(err.kind(), SharedFailure(err))),
-            },
+            Some(Err(err)) => Err(shared(&err)),
             None => Err(dropped()),
         }
     }
@@ -253,6 +233,7 @@ impl<T> SessionSlot<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use concord_common::CoreError;
 
     #[test]
     fn a_connection_dialled_before_a_reset_is_not_kept() {

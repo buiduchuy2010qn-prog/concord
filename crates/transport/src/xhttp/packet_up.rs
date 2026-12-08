@@ -1,5 +1,3 @@
-use std::error::Error;
-use std::fmt;
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -20,30 +18,6 @@ struct State {
     failure: Option<Arc<io::Error>>,
     closed: bool,
     posting: bool,
-}
-
-/// The upload's failure as each later write, flush or shutdown gets it, with the failure itself as
-/// the cause.
-#[derive(Debug)]
-struct Failed(Arc<io::Error>);
-
-impl fmt::Display for Failed {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl Error for Failed {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(&*self.0)
-    }
-}
-
-fn failed(err: &Arc<io::Error>) -> io::Error {
-    match concord_common::CoreError::of(err) {
-        Some(core) => core.clone().into(),
-        None => io::Error::new(err.kind(), Failed(Arc::clone(err))),
-    }
 }
 
 struct Shared {
@@ -197,7 +171,7 @@ impl AsyncWrite for PacketUp {
         let shared = &this.shared;
         let mut state = lock(shared);
         if let Some(failure) = &state.failure {
-            return Poll::Ready(Err(failed(failure)));
+            return Poll::Ready(Err(concord_common::shared(failure)));
         }
         if state.closed {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
@@ -231,7 +205,7 @@ impl AsyncWrite for PacketUp {
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let state = lock(&self.shared);
         if let Some(failure) = &state.failure {
-            return Poll::Ready(Err(failed(failure)));
+            return Poll::Ready(Err(concord_common::shared(failure)));
         }
         Poll::Ready(Ok(()))
     }
@@ -241,7 +215,7 @@ impl AsyncWrite for PacketUp {
         let shared = &this.shared;
         let mut state = lock(shared);
         if let Some(failure) = &state.failure {
-            return Poll::Ready(Err(failed(failure)));
+            return Poll::Ready(Err(concord_common::shared(failure)));
         }
         state.closed = true;
         if state.buf.is_empty() && !state.posting {

@@ -367,6 +367,13 @@ fn only_node_level_failures_are_worth_a_redial() {
     assert!(!Outbounds::smart_retryable(&io::Error::from(
         CoreError::FdPressure
     )));
+    let wrapped = |core: CoreError| concord_common::error::context(core.into(), "ws handshake");
+    assert!(!Outbounds::smart_retryable(&wrapped(CoreError::Rejected(
+        "a".into()
+    ))));
+    assert!(!Outbounds::smart_retryable(&wrapped(
+        CoreError::BarredNode("a".into())
+    )));
 }
 
 #[test]

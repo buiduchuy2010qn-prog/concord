@@ -278,6 +278,61 @@ async fn running_out_of_descriptors_survives_the_batch_and_the_flight() {
     );
 }
 
+/// Outbounds that a rule keeps every upstream from.
+struct Rejecting;
+
+impl crate::UpstreamTunnel for Rejecting {
+    fn begin(self: Arc<Self>) -> Arc<dyn crate::UpstreamDialer> {
+        self
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::UpstreamDialer for Rejecting {
+    fn knows(&self, _via: &str) -> bool {
+        true
+    }
+
+    async fn connect(
+        &self,
+        _via: &str,
+        _target: &Address,
+    ) -> std::io::Result<concord_common::BoxStream> {
+        Err(concord_common::CoreError::Rejected("REJECT".into()).into())
+    }
+
+    async fn bind_udp(
+        &self,
+        _via: &str,
+        _target: &Address,
+    ) -> std::io::Result<Arc<dyn concord_common::PacketSession>> {
+        Err(concord_common::CoreError::Rejected("REJECT".into()).into())
+    }
+}
+
+#[tokio::test]
+async fn one_upstream_kept_off_does_not_speak_for_a_failed_lookup() {
+    let dialer = Arc::new(Rejecting);
+    let sink = Arc::new(Sink::default());
+    let mut deps = deps(&sink);
+    deps.dialer = Arc::downgrade(&dialer) as std::sync::Weak<dyn crate::UpstreamTunnel>;
+    let resolver = crate::Resolver::new(
+        &config(&["udp://127.0.0.1:53#node".into()]),
+        &HostsConfig::default(),
+        deps,
+    )
+    .unwrap();
+    let err = lookup_v4(&resolver, "kept-off.test").await.unwrap_err();
+    assert!(
+        err.to_string()
+            .starts_with("all DNS requests failed, first error: "),
+        "{err}"
+    );
+    assert!(err.to_string().contains("rejected by REJECT"), "{err}");
+    assert_eq!(concord_common::CoreError::find(&err), None, "{err:?}");
+    assert!(!concord_common::is_refused(&err), "{err:?}");
+}
+
 #[tokio::test]
 async fn another_upstream_answers_when_the_first_is_silent() {
     let dead = serve_udp(silent(), Duration::ZERO).await;

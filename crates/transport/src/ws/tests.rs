@@ -594,3 +594,126 @@ async fn fast_open_hands_an_owned_write_to_the_stream_under_it() {
     assert_eq!(*concord_common::sync::lock(&owned), [b"data".to_vec()]);
     assert!(concord_common::sync::lock(&sliced).starts_with(b"GET /up "));
 }
+
+/// A connection whose writes fail with what the dial under it decided.
+struct Rejecting;
+
+impl tokio::io::AsyncRead for Rejecting {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl tokio::io::AsyncWrite for Rejecting {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Ready(Err(
+            concord_common::CoreError::Rejected("REJECT".into()).into()
+        ))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl concord_common::Stream for Rejecting {
+    concord_common::stream_policy!(default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, into_split);
+}
+
+fn assert_rejected(err: &std::io::Error) {
+    assert!(
+        matches!(
+            concord_common::CoreError::find(err),
+            Some(concord_common::CoreError::Rejected(_))
+        ),
+        "{err:?}"
+    );
+    assert!(!concord_common::is_refused(err), "{err:?}");
+}
+
+#[tokio::test]
+async fn a_failed_lazy_handshake_keeps_what_the_dial_decided_for_every_later_call() {
+    for split in [false, true] {
+        let mut o = opts("/");
+        o.max_early_data = 2;
+        o.early_data_header_name = "Sec-WebSocket-Protocol".into();
+        let stream = apply(
+            Box::new(Rejecting),
+            &o,
+            "h",
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        )
+        .await
+        .unwrap();
+        let mut buf = [0u8; 1];
+        if split {
+            let (mut read, mut write) = stream.into_split();
+            assert_eq!(write.write(b"early").await.unwrap(), 2);
+            assert_rejected(&write.write(b"rest").await.unwrap_err());
+            assert_rejected(&write.write(b"rest").await.unwrap_err());
+            assert_rejected(&read.read(&mut buf).await.unwrap_err());
+        } else {
+            let mut stream = stream;
+            assert_eq!(stream.write(b"early").await.unwrap(), 2);
+            assert_rejected(&stream.write(b"rest").await.unwrap_err());
+            assert_rejected(&stream.write(b"rest").await.unwrap_err());
+            assert_rejected(&stream.read(&mut buf).await.unwrap_err());
+        }
+    }
+}
+
+struct Woken(std::sync::atomic::AtomicBool);
+
+impl std::task::Wake for Woken {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn a_read_waiting_for_the_handshake_wakes_when_the_stream_closes_first() {
+    let (client, _server) = duplex(8192);
+    let mut o = opts("/");
+    o.max_early_data = 8;
+    o.early_data_header_name = "Sec-WebSocket-Protocol".into();
+    let mut stream = apply(
+        Box::new(client),
+        &o,
+        "h",
+        &concord_common::Tasks::current(Default::default(), Default::default()),
+    )
+    .await
+    .unwrap();
+    let woken = std::sync::Arc::new(Woken(std::sync::atomic::AtomicBool::new(false)));
+    let waker = std::task::Waker::from(woken.clone());
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut buf = [0u8; 1];
+    let mut read = tokio::io::ReadBuf::new(&mut buf);
+    let polled =
+        tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut stream), &mut cx, &mut read);
+    assert!(polled.is_pending());
+    stream.shutdown().await.unwrap();
+    assert!(woken.0.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(
+        stream.read(&mut buf).await.unwrap_err().kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+}

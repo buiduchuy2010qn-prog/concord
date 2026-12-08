@@ -1,4 +1,5 @@
 use std::error::Error;
+use std::sync::Arc;
 use std::{fmt, io};
 
 /// Failures a caller reacts to rather than just reports. They travel inside an
@@ -35,6 +36,23 @@ pub enum CoreError {
 impl CoreError {
     pub fn of(err: &io::Error) -> Option<&CoreError> {
         err.get_ref()?.downcast_ref()
+    }
+
+    /// The first `CoreError` down the causes, as Go's `errors.As` finds one. A [`Joined`] has no
+    /// one cause, so the search ends there: one attempt kept off a node says nothing of the others
+    /// that failed.
+    pub fn find(err: &io::Error) -> Option<&CoreError> {
+        let mut next: Option<&(dyn Error + 'static)> = err.get_ref().map(|inner| inner as _);
+        while let Some(current) = next {
+            if let Some(core) = current.downcast_ref::<CoreError>() {
+                return Some(core);
+            }
+            next = match current.downcast_ref::<io::Error>() {
+                Some(io) => io.get_ref().map(|inner| inner as _),
+                None => current.source(),
+            };
+        }
+        None
     }
 }
 
@@ -88,6 +106,32 @@ impl fmt::Display for Joined {
 }
 
 impl Error for Joined {}
+
+/// One failure handed to every caller that waited on it. `source` yields the original itself: an
+/// `Arc` as the payload would skip to the original's own causes and hide what the original carries.
+#[derive(Debug)]
+struct Shared(Arc<io::Error>);
+
+impl fmt::Display for Shared {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Error for Shared {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+/// `err` for one more of the callers that share it, with its kind and causes. A [`CoreError`] it
+/// carries directly comes back as its own, so [`CoreError::of`] still reads it.
+pub fn shared(err: &Arc<io::Error>) -> io::Error {
+    match CoreError::of(err) {
+        Some(core) => core.clone().into(),
+        None => io::Error::new(err.kind(), Shared(Arc::clone(err))),
+    }
+}
 
 /// An error with what was being done in front of it, as Go's `fmt.Errorf("...: %w", err)` makes:
 /// the kind is the cause's, and the cause stays reachable, so [`is_refused`] still sees what it
@@ -216,6 +260,50 @@ mod tests {
     #[derive(Debug, thiserror::Error)]
     #[error("dialing through a layer")]
     struct Layer(#[source] CoreError);
+
+    #[test]
+    fn find_reaches_a_core_error_under_wrappers_but_not_into_joined_attempts() {
+        let barred = || io::Error::from(CoreError::BarredNode("ts".into()));
+        assert!(matches!(
+            CoreError::find(&context(barred(), "dial")),
+            Some(CoreError::BarredNode(_))
+        ));
+        assert!(matches!(
+            CoreError::find(&shared(&Arc::new(context(barred(), "dial")))),
+            Some(CoreError::BarredNode(_))
+        ));
+        let layered = io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            Layer(CoreError::Rejected("REJECT".into())),
+        );
+        assert!(matches!(
+            CoreError::find(&layered),
+            Some(CoreError::Rejected(_))
+        ));
+        let joined = io::Error::new(
+            io::ErrorKind::TimedOut,
+            Joined(vec![io::Error::from(io::ErrorKind::TimedOut), barred()]),
+        );
+        assert_eq!(CoreError::find(&joined), None);
+        assert_eq!(CoreError::find(&io::Error::other("plain")), None);
+    }
+
+    #[test]
+    fn a_shared_failure_keeps_its_kind_causes_and_direct_core_error() {
+        let direct = shared(&Arc::new(CoreError::Rejected("REJECT".into()).into()));
+        assert!(matches!(
+            CoreError::of(&direct),
+            Some(CoreError::Rejected(_))
+        ));
+        assert!(!is_refused(&direct));
+        let refused = shared(&Arc::new(context(
+            io::Error::from(io::ErrorKind::ConnectionRefused),
+            "realm connect",
+        )));
+        assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
+        assert_eq!(refused.to_string(), "realm connect: connection refused");
+        assert!(is_refused(&refused));
+    }
 
     #[test]
     fn a_context_keeps_its_cause_for_the_refusal_check() {

@@ -21,7 +21,7 @@ struct OnChain<'a> {
 }
 
 fn fail_kind(err: &io::Error) -> Option<FailKind> {
-    match CoreError::of(err) {
+    match CoreError::find(err) {
         Some(CoreError::TargetRefused(_)) => return Some(FailKind::TargetRefused),
         Some(
             CoreError::UdpUnsupported(_)

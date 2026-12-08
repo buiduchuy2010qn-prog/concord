@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use concord_common::query_trail;
 use concord_common::sync::lock;
-use concord_common::{CoreError, EventSink, Initiator, LookupIps, Tasks};
+use concord_common::{CoreError, EventSink, Initiator, Joined, LookupIps, Tasks, shared};
 use concord_config::dns::CacheAlgorithm;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
@@ -22,7 +22,6 @@ use crate::client::{ClientRef, timed_out};
 use crate::dialer::{self, Cx};
 use crate::lru::{ArcCache, LruCache};
 use crate::record::Trace;
-use crate::shared_dial::shared;
 use crate::trie::DomainTrie;
 use crate::{DomainMatch, IpMatch, msg};
 
@@ -94,18 +93,21 @@ pub(crate) async fn batch_exchange(
             .map(io::Error::kind)
             .unwrap_or(io::ErrorKind::Other)
     };
-    Err(io::Error::new(kind, AllFailed(first_error)))
+    Err(io::Error::new(
+        kind,
+        AllFailed(Joined(first_error.into_iter().collect())),
+    ))
 }
 
-/// Every upstream of a batch failed; the first failure is kept as the source, so a reader can
-/// still tell what it was.
+/// Every upstream of a batch failed. The first failure is kept as one of several attempts, so a
+/// reader can still tell what it was, but no one upstream's failure stands for the batch.
 #[derive(Debug)]
-struct AllFailed(Option<io::Error>);
+struct AllFailed(Joined);
 
 impl fmt::Display for AllFailed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("all DNS requests failed")?;
-        match &self.0 {
+        match self.0.0.first() {
             Some(err) => write!(f, ", first error: {err}"),
             None => Ok(()),
         }
@@ -114,7 +116,7 @@ impl fmt::Display for AllFailed {
 
 impl Error for AllFailed {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        self.0.as_ref().map(|err| err as &(dyn Error + 'static))
+        Some(&self.0)
     }
 }
 
@@ -453,7 +455,7 @@ impl Group {
         note_for(initiator, id);
         match result {
             Ok(message) => Ok((*message).clone()),
-            Err(err) => Err(shared(err)),
+            Err(err) => Err(shared(&err)),
         }
     }
 

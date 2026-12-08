@@ -14,6 +14,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use concord_common::error::context;
 use concord_common::{
     Address, BoxStream, DialCx, Outbound, OutboundInfo, OutboundKind, PacketSession, Tasks,
 };
@@ -145,10 +146,7 @@ impl Outbound for WireGuard {
             cx.initiator,
         )?;
         if let Address::Domain(host, _) = hint {
-            session
-                .seed(host)
-                .await
-                .map_err(|err| io::Error::other(format!("can't resolve ip: {err}")))?;
+            session.seed(host).await?;
         }
         Ok(Arc::new(session))
     }
@@ -173,7 +171,7 @@ impl Outbound for WireGuard {
         Some(
             resolved
                 .await
-                .map_err(|err| io::Error::other(format!("can't resolve ip: {err}"))),
+                .map_err(|err| context(err, "can't resolve ip")),
         )
     }
 

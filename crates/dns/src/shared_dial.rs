@@ -1,9 +1,8 @@
-use std::error::Error;
-use std::fmt;
 use std::future::Future;
 use std::io;
 use std::sync::{Arc, Mutex};
 
+use concord_common::shared;
 use concord_common::sync::lock;
 use tokio::sync::watch;
 
@@ -172,7 +171,7 @@ impl<T> SharedDial<T> {
                 .map_err(io::Error::other)?
                 .clone();
             if let Outcome::Done(Err(err)) = result {
-                return Err(shared(err));
+                return Err(shared(&err));
             }
         }
     }
@@ -192,7 +191,7 @@ impl<T> Turn<'_, T> {
     fn fail(self, err: io::Error) -> io::Error {
         let err = Arc::new(err);
         self.finish_err(Arc::clone(&err));
-        shared(err)
+        shared(&err)
     }
 
     fn finish_err(&self, err: Arc<io::Error>) {
@@ -215,26 +214,4 @@ impl<T> Drop for Turn<'_, T> {
             "DNS session dial cancelled",
         )));
     }
-}
-
-/// One failure handed to every caller that waited on it, with the original's kind and text.
-/// `source` yields the original itself: an `Arc` as the payload would skip to the original's own
-/// causes and hide what the original carries.
-#[derive(Debug)]
-pub(crate) struct Shared(pub(crate) Arc<io::Error>);
-
-impl fmt::Display for Shared {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl Error for Shared {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(self.0.as_ref())
-    }
-}
-
-pub(crate) fn shared(err: Arc<io::Error>) -> io::Error {
-    io::Error::new(err.kind(), Shared(err))
 }

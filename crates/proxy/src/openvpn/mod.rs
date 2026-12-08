@@ -170,10 +170,7 @@ impl Outbound for OpenVpn {
             cx.initiator,
         )?;
         if let Address::Domain(host, _) = hint {
-            session
-                .seed(host)
-                .await
-                .map_err(|err| io::Error::other(format!("can't resolve ip: {err}")))?;
+            session.seed(host).await?;
         }
         Ok(Arc::new(session))
     }
@@ -192,7 +189,7 @@ impl Outbound for OpenVpn {
         Some(
             resolved
                 .await
-                .map_err(|err| io::Error::other(format!("can't resolve ip: {err}"))),
+                .map_err(|err| context(err, "can't resolve ip")),
         )
     }
 

@@ -773,6 +773,45 @@ async fn a_stop_ends_a_tunnel_s_tasks_once_the_outbound_is_gone() {
     assert!(tracked.ended_within(Duration::from_secs(5)).await);
 }
 
+/// Keeps `kept.example` from resolving, as a rule that rejects its lookup does.
+struct KeptOff;
+
+#[async_trait::async_trait]
+impl HostResolver for KeptOff {
+    async fn lookup(
+        &self,
+        host: &str,
+        version: IpVersion,
+        initiator: Initiator,
+    ) -> std::io::Result<LookupIps> {
+        if host != "kept.example" {
+            return IpOnly.lookup(host, version, initiator).await;
+        }
+        Err(concord_common::CoreError::Rejected("REJECT".into()).into())
+    }
+}
+
+#[tokio::test]
+async fn a_udp_target_whose_lookup_was_rejected_keeps_that_reason() {
+    let (_server, outbound) = setup(json!({})).await;
+    let mut env = test_env();
+    env.resolver = Arc::new(KeptOff);
+    let cx = DialCx::new(&env, Initiator::Direct, None);
+    let err = outbound
+        .associate(&cx, &Address::new("kept.example", 7001))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            concord_common::CoreError::find(&err),
+            Some(concord_common::CoreError::Rejected(_))
+        ),
+        "{err}"
+    );
+    assert!(!concord_common::is_refused(&err), "{err}");
+}
+
 /// Resolves `wg.test` to wherever it was last moved.
 struct Moved(std::sync::Mutex<IpAddr>);
 

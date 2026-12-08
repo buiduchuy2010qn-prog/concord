@@ -1,10 +1,11 @@
 use std::error::Error;
 use std::io;
 
-use concord_common::CoreError;
+use concord_common::{CoreError, Joined};
 
-/// Whether `err`, or an error it carries at any depth, says this process ran out of descriptors,
-/// socket buffers or memory, which says nothing about the peer being dialed.
+/// Whether `err`, or an error it carries at any depth or in any of its joined attempts, says this
+/// process ran out of descriptors, socket buffers or memory, which says nothing about the peer
+/// being dialed.
 pub fn is_local_exhaustion(err: &io::Error) -> bool {
     let mut next: Option<&(dyn Error + 'static)> = Some(err);
     while let Some(current) = next {
@@ -20,6 +21,9 @@ pub fn is_local_exhaustion(err: &io::Error) -> bool {
         }
         if matches!(current.downcast_ref(), Some(CoreError::FdPressure)) {
             return true;
+        }
+        if let Some(Joined(attempts)) = current.downcast_ref::<Joined>() {
+            return attempts.iter().any(is_local_exhaustion);
         }
         next = current.source();
     }
@@ -80,6 +84,22 @@ mod tests {
         #[cfg(unix)]
         assert!(is_local_exhaustion(&wrap(io::Error::from_raw_os_error(
             libc::EMFILE
+        ))));
+    }
+
+    #[test]
+    fn exhaustion_in_any_joined_attempt_counts() {
+        let joined = |second: io::Error| {
+            wrap(io::Error::new(
+                io::ErrorKind::TimedOut,
+                Joined(vec![io::Error::from(io::ErrorKind::TimedOut), second]),
+            ))
+        };
+        assert!(is_local_exhaustion(&joined(io::Error::from(
+            CoreError::FdPressure
+        ))));
+        assert!(!is_local_exhaustion(&joined(io::Error::from(
+            io::ErrorKind::ConnectionRefused
         ))));
     }
 

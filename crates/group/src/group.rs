@@ -745,7 +745,7 @@ impl Group {
                     | OutboundKind::PassRule
             )
         }) || matches!(
-            CoreError::of(err),
+            CoreError::find(err),
             Some(CoreError::UdpUnsupported(_) | CoreError::BarredNode(_))
         ) || is_local_exhaustion(err)
         {

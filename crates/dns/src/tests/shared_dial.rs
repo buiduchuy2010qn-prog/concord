@@ -15,7 +15,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::shared_dial::{Got, Shared, SharedDial};
+use crate::shared_dial::{Got, SharedDial};
 
 fn live(_: &usize) -> bool {
     true
@@ -83,10 +83,11 @@ async fn only_the_waiting_batch_shares_a_dial_error() {
         let err = waiter.await.err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
         assert_eq!(err.to_string(), "dial failed");
-        let shared = |err: &io::Error| {
-            Arc::as_ptr(&err.get_ref().unwrap().downcast_ref::<Shared>().unwrap().0)
+        let original = |err: &io::Error| {
+            let original = err.get_ref().unwrap().source().unwrap();
+            std::ptr::from_ref(original).cast::<()>()
         };
-        assert_eq!(shared(&first), shared(&err));
+        assert_eq!(original(&first), original(&err));
     }
 }
 
@@ -108,6 +109,13 @@ async fn a_refusal_concord_made_stays_its_own_for_the_dialer_and_every_waiter() 
     for err in [first.await.err().unwrap(), waiter.await.err().unwrap()] {
         assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
         assert!(!concord_common::is_refused(&err), "{err}");
+        assert!(
+            matches!(
+                concord_common::CoreError::of(&err),
+                Some(concord_common::CoreError::Rejected(_))
+            ),
+            "{err:?}"
+        );
     }
 }
 

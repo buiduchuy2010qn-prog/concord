@@ -162,12 +162,15 @@ proxy-groups:
   - {{name: u, type: url-test, proxies: [a], url: '{TEST_URL}', max-failed-times: 2}}
 "
     ));
-    let barred = io::Error::from(concord_common::CoreError::BarredNode("a".into()));
+    let barred = || io::Error::from(concord_common::CoreError::BarredNode("a".into()));
+    let wrapped = || concord_common::error::context(barred(), "ws handshake");
     for group in ["f", "u"] {
         let chain: Vec<Arc<str>> = vec![Arc::from("a"), Arc::from(group)];
-        for _ in 0..3 {
-            rig.out
-                .note_dial_failed(&chain, OutboundKind::Shadowsocks, Network::Tcp, &barred);
+        for err in [barred(), wrapped()] {
+            for _ in 0..3 {
+                rig.out
+                    .note_dial_failed(&chain, OutboundKind::Shadowsocks, Network::Tcp, &err);
+            }
         }
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
