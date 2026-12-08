@@ -13,6 +13,7 @@ doctest = false
 
 [features]
 testing = []
+fuzzing = ["tokio/test-util"]
 
 [dependencies]
 concord-common = { workspace = true, features = ["io"] }

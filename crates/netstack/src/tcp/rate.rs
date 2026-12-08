@@ -193,7 +193,7 @@ impl Tcb {
         {
             return false;
         }
-        self.pace_at = Some(self.pace_next / 1000 - PACING_TICK);
+        self.pace_at = Some(self.pace_next.div_ceil(1000) - PACING_TICK);
         true
     }
 
@@ -227,5 +227,48 @@ impl Tcb {
         let room = u64::from(room.max(1));
         let segments = (bytes.min(frame) / room).max(u64::from(self.cc.min_tso_segments()));
         u32::try_from((segments * room).min(frame)).unwrap_or(u32::MAX)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cc::Congestion;
+    use crate::tcp::TcpConfig;
+    use crate::wire::{FLAG_SYN, TcpOptions, TcpSegment};
+
+    #[test]
+    fn the_pacing_timer_fires_once_the_send_is_due() {
+        let syn = TcpSegment {
+            src_port: 5000,
+            dst_port: 80,
+            seq: 1,
+            ack: 0,
+            flags: FLAG_SYN,
+            window: 65_535,
+            options: TcpOptions::default(),
+            payload: &[],
+        };
+        let config = TcpConfig {
+            congestion: Congestion::Bbr,
+            ..TcpConfig::default()
+        };
+        let mut tcb = Tcb::passive(
+            "10.0.0.1:80".parse().unwrap(),
+            "10.0.0.2:5000".parse().unwrap(),
+            &syn,
+            config,
+            Seq(500),
+            0,
+        );
+        let now = 1_000_000;
+        tcb.segs_out = PACING_UNPACED_SEGMENTS;
+        tcb.pace_next = (now + PACING_TICK) * 1000 + 1;
+        assert!(tcb.pace_blocked(now));
+        let at = tcb.pace_at.unwrap();
+        assert!(
+            !tcb.pace_blocked(at),
+            "the pacing timer at {at} µs still finds the send held"
+        );
     }
 }

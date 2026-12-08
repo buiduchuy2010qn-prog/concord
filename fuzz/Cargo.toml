@@ -13,6 +13,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 concord-config = { path = "../crates/config" }
+concord-netstack = { path = "../crates/netstack", features = ["fuzzing"] }
 concord-rules = { path = "../crates/rules" }
 concord-tls = { path = "../crates/tls", features = ["fuzzing"] }
 concord-transport = { path = "../crates/transport", features = ["fuzzing"] }
@@ -70,5 +71,17 @@ doc = false
 [[bin]]
 name = "xhttp_server_parse"
 path = "fuzz_targets/xhttp_server_parse.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "netstack_tcp"
+path = "fuzz_targets/netstack_tcp.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "netstack_frag"
+path = "fuzz_targets/netstack_frag.rs"
 test = false
 doc = false

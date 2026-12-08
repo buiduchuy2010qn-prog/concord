@@ -453,6 +453,28 @@ impl Tcb {
         self.cc.set_mss(mss);
     }
 
+    #[cfg(any(test, feature = "fuzzing"))]
+    pub(crate) fn out_of_order(&self) -> (usize, usize) {
+        let (ranges, bytes, _) = self.ooo.held();
+        (ranges, bytes)
+    }
+
+    /// Whether this connection is in TIME_WAIT without a deadline within TIME_WAIT of `now`.
+    #[cfg(any(test, feature = "fuzzing"))]
+    pub(crate) fn lingers_in_time_wait(&self, now: u64) -> bool {
+        self.state == State::TimeWait && !self.close_at.is_some_and(|at| at <= now + TIME_WAIT)
+    }
+
+    /// How far received data, in order or not, reaches past the edge this end published.
+    #[cfg(any(test, feature = "fuzzing"))]
+    pub(crate) fn held_past_offer(&self, state: &SharedState) -> u32 {
+        let in_order = self.rcv_nxt - u32::from(state.recv_eof);
+        let (_, _, ahead) = self.ooo.held();
+        ahead
+            .map_or(in_order, |end| end.max(in_order))
+            .since(self.rcv_published)
+    }
+
     pub(super) fn rcv_cap_max(&self) -> u32 {
         (self.config.recv_buffer_max as u32).min(self.window_limit())
     }
@@ -685,7 +707,7 @@ impl Tcb {
         state: &mut SharedState,
         wakes: &mut Wakes,
     ) -> bool {
-        if seg.has(FLAG_ACK) && Seq(seg.ack) != self.iss + 1 {
+        if seg.has(FLAG_ACK) && (Seq(seg.ack).le(self.iss) || Seq(seg.ack).gt(self.snd_nxt)) {
             if !seg.has(FLAG_RST) {
                 self.reset_pending = true;
             }

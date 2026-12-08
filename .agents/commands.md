@@ -194,11 +194,16 @@ release `libconcord.so` of the other two Android ABIs against their budgets).
   | `CONCORD_LARGE_PROFILE` | A large YAML profile; reports heap per stage |
 
 - `fuzz/` is a separate workspace of libFuzzer targets for config parsing, profile loading, share links, rule
-  parsing and, as `tls_record_read`, the read side of the TLS record engine (`concord_tls::fuzzing`, behind the
-  crate's `fuzzing` feature). With nightly and `cargo-fuzz` they build as usual; point `CARGO_TARGET_DIR` at the
-  main `target`. It depends on `libfuzzer-sys`, which is partly `NCSA`-licensed, so `cargo deny` does not check it.
-  Only `tls_record_read` has been run, 31 minutes on the Linux VM; the others are compiled only. It was built on
-  the pinned stable toolchain, with coverage instrumentation and no sanitizer:
+  parsing, as `tls_record_read` the read side of the TLS record engine (`concord_tls::fuzzing`), and as
+  `netstack_tcp` and `netstack_frag` the TCP stack driven through segment, clock and application sequences and the IP
+  fragment reassembler checked against a byte-map model (`concord_netstack::fuzzing`), each behind its crate's
+  `fuzzing` feature. A target's seeds are the files in `fuzz/seeds/<target>/`; the netstack ones are written from
+  scripts in `concord-netstack`'s tests, and `CONCORD_BLESS=1` rewrites them. With nightly and `cargo-fuzz` they
+  build as usual; point `CARGO_TARGET_DIR` at the main `target`. It depends on `libfuzzer-sys`, which is partly `NCSA`-licensed, so `cargo deny` does not check it.
+  Three have been run on the Linux VM: `tls_record_read` 31 minutes, `netstack_frag` 15 from its seeds, and
+  `netstack_tcp` 20 from its seeds and the units shorter runs before it had added; the others are compiled only. They
+  were built on the pinned stable toolchain, with coverage instrumentation and no sanitizer (the fuzz workspace's
+  dependencies are fetched first, `cargo fetch --locked --manifest-path fuzz/Cargo.toml`, as its lockfile is separate):
 
   ```sh
   RUSTFLAGS="-Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=4 \

@@ -1,4 +1,6 @@
 mod arrival;
+#[cfg(any(test, feature = "fuzzing"))]
+mod audit;
 mod inline;
 #[cfg(test)]
 mod tests;

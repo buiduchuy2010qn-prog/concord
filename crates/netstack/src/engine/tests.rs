@@ -5,8 +5,8 @@ use tokio::io::AsyncWriteExt;
 
 use super::*;
 use crate::wire::{
-    FLAG_ACK, FLAG_SYN, L4Checksum, Parsed, TcpHeader, TcpOptions, emit_tcp, parse_packet,
-    parse_tcp,
+    FLAG_ACK, FLAG_RST, FLAG_SYN, L4Checksum, Parsed, TcpHeader, TcpOptions, emit_tcp,
+    parse_packet, parse_tcp,
 };
 
 #[derive(Default)]
@@ -96,5 +96,50 @@ async fn a_connection_that_keeps_going_idle_holds_a_bounded_number_of_timers() {
         stack.timers.len() <= 2,
         "{} timer entries for one connection after ten minutes",
         stack.timers.len()
+    );
+}
+
+fn sent_flags(out: &mut Sent) -> Vec<(u8, u32)> {
+    out.0
+        .drain(..)
+        .map(|packet| {
+            let Ok(Parsed::Packet(view)) = parse_packet(&packet) else {
+                panic!("invalid packet");
+            };
+            let segment = parse_tcp(view.l4).unwrap();
+            (segment.flags, segment.seq)
+        })
+        .collect()
+}
+
+/// A connection reopened on the same addresses in the same clock tick takes the same ISS
+/// (RFC 6528), so the peer's SYN-ACK to the first can reach the second before its SYN is out.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_syn_ack_before_the_syn_is_sent_does_not_open_the_connection() {
+    let local: SocketAddr = "10.0.0.2:40000".parse().unwrap();
+    let remote: SocketAddr = "10.0.0.1:443".parse().unwrap();
+    let mut stack = TcpStack::new(StackConfig::default());
+    let mut out = Sent::default();
+    let first = stack.connect(local, remote, Congestion::Cubic).unwrap();
+    stack.poll(&mut out);
+    let acked = sent_end(&mut out);
+    from_peer(&mut stack, &mut out, FLAG_RST | FLAG_ACK, 0, acked);
+    drop(first);
+    stack.poll(&mut out);
+    out.0.clear();
+    let _second = stack.connect(local, remote, Congestion::Cubic).unwrap();
+    from_peer(&mut stack, &mut out, FLAG_SYN | FLAG_ACK, 999, acked);
+    stack.poll(&mut out);
+    let sent: Vec<_> = sent_flags(&mut out)
+        .into_iter()
+        .map(|(flags, seq)| (flags & (FLAG_SYN | FLAG_RST), seq))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            (FLAG_RST, acked.wrapping_sub(1)),
+            (FLAG_SYN, acked.wrapping_sub(1))
+        ],
+        "the SYN-ACK acknowledged a SYN not yet sent"
     );
 }

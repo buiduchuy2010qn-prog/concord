@@ -1,7 +1,8 @@
 name: fuzz-smoke
 
 # `ci` only compiles the fuzz targets. This builds them as `.agents/commands.md` describes, on the pinned stable
-# toolchain with coverage instrumentation and no sanitizer, and runs each one for a short while from an empty corpus.
+# toolchain with coverage instrumentation and no sanitizer, and runs each one for a short while, from the seeds under
+# `fuzz/seeds/` where a target has them.
 on:
   schedule:
     - cron: "17 6 * * 1"
@@ -57,9 +58,11 @@ jobs:
           for source in fuzz/fuzz_targets/*.rs; do
             name=$(basename "$source" .rs)
             mkdir -p "fuzz/corpus/$name"
+            seeds=()
+            if [ -d "fuzz/seeds/$name" ]; then seeds=("fuzz/seeds/$name"); fi
             echo "::group::$name"
             if ! "$FUZZ_BIN/$name" -max_total_time="$SECONDS_PER_TARGET" -rss_limit_mb=2048 \
-              -artifact_prefix="fuzz/artifacts/$name-" "fuzz/corpus/$name"; then
+              -artifact_prefix="fuzz/artifacts/$name-" "fuzz/corpus/$name" "${seeds[@]}"; then
               echo "::error::$name failed"
               failed=1
             fi

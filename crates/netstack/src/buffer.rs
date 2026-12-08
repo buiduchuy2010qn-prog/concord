@@ -302,6 +302,17 @@ impl Reassembly {
         self.ranges.is_empty()
     }
 
+    /// How many ranges are held, their bytes, and where the last one ends.
+    #[cfg(any(test, feature = "fuzzing"))]
+    pub fn held(&self) -> (usize, usize, Option<Seq>) {
+        let bytes = self.ranges.iter().map(|(_, data)| data.len()).sum();
+        let end = self
+            .ranges
+            .last()
+            .map(|(start, data)| *start + data.len() as u32);
+        (self.ranges.len(), bytes, end)
+    }
+
     /// Stores `data` at `seq`, which is after `rcv_nxt`. Bytes already held are dropped.
     /// Returns false when nothing new was stored.
     pub fn insert(&mut self, seq: Seq, data: &[u8]) -> bool {

@@ -2,10 +2,10 @@ use std::net::IpAddr;
 
 use crate::wire::{FragmentView, IPV4_HEADER, IPV6_HEADER, be16, finish, put16, sum_bytes};
 
-const MAX_ENTRIES: usize = if cfg!(target_os = "ios") { 4 } else { 8 };
-const MAX_RANGES: usize = 8;
+pub(crate) const MAX_ENTRIES: usize = if cfg!(target_os = "ios") { 4 } else { 8 };
+pub(crate) const MAX_RANGES: usize = 8;
 const MAX_PAYLOAD: usize = u16::MAX as usize;
-const TIMEOUT: u64 = 3_000_000;
+pub(crate) const TIMEOUT: u64 = 3_000_000;
 
 type Key = (IpAddr, IpAddr, u32, u8);
 

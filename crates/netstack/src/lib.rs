@@ -6,6 +6,8 @@ mod buffer;
 mod cc;
 mod engine;
 pub mod frag;
+#[cfg(any(test, feature = "fuzzing"))]
+pub mod fuzzing;
 pub mod icmp;
 mod readiness;
 mod seq;

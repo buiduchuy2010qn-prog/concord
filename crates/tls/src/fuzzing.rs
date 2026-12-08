@@ -88,8 +88,8 @@ fn keys(tls13: bool) -> io::Result<(Keys, Server)> {
             .concat()
         };
         (
-            tls12_keys(TLS12_SUITE, &block([0x11, 0x22], [0x33, 0x44]), 1, 1)?,
-            tls12_keys(TLS12_SUITE, &block([0x22, 0x11], [0x44, 0x33]), 1, 1)?,
+            tls12_keys(TLS12_SUITE, &block([0x11, 0x22], [0x33, 0x44]), 1, 1, false)?,
+            tls12_keys(TLS12_SUITE, &block([0x22, 0x11], [0x44, 0x33]), 1, 1, false)?,
         )
     };
     let (seq, encrypter) = server.tx;

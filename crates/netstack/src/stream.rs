@@ -188,6 +188,11 @@ pub struct NetStream {
 }
 
 impl NetStream {
+    #[cfg(any(test, feature = "fuzzing"))]
+    pub(crate) fn conn_id(&self) -> ConnId {
+        self.closing.0.id
+    }
+
     pub(crate) fn new(shared: Arc<Shared>, local: SocketAddr, remote: SocketAddr) -> Self {
         NetStream {
             closing: Closing(shared),
