@@ -90,7 +90,8 @@ impl Doh3Client {
             .send_request(request)
             .await
             .map_err(io::Error::other)?;
-        stream.finish().await.map_err(io::Error::other)?;
+        // A server may stop reading the request once it has answered (RFC 9114 section 4.1).
+        let _ = stream.finish().await;
         let response = stream.recv_response().await.map_err(io::Error::other)?;
         let mut body = Vec::new();
         while let Some(chunk) = stream.recv_data().await.map_err(io::Error::other)? {

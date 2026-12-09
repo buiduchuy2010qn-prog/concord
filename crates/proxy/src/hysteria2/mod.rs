@@ -95,7 +95,8 @@ async fn authenticate(
         .body(())
         .map_err(io_error)?;
     let mut exchange = requests.send_request(request).await.map_err(io_error)?;
-    exchange.finish().await.map_err(io_error)?;
+    // A server may stop reading the request once it has answered (RFC 9114 section 4.1).
+    let _ = exchange.finish().await;
     let response = exchange.recv_response().await.map_err(io_error)?;
     let held = conn.clone();
     tasks.spawn(async move {
@@ -586,6 +587,25 @@ mod tests {
             }
         });
         (port, accepted, endpoint)
+    }
+
+    #[tokio::test]
+    async fn a_server_that_stops_reading_the_auth_request_once_it_answers_still_admits() {
+        let (port, _, _server) = accepting_server_tuned(
+            |transport| {
+                // One byte of credit past what the server reads holds the GREASE frame
+                // `finish` writes until the answered request stream has been stopped.
+                transport.stream_receive_window(1u32.into());
+            },
+            |_| {},
+        );
+        let built = loopback_hy2(port, serde_json::json!({}));
+        let env = crate::testing::test_env();
+        let cx = DialCx::new(&env, Initiator::Other, None);
+        tokio::time::timeout(Duration::from_secs(10), built.offer(&cx))
+            .await
+            .expect("the authentication stalled")
+            .unwrap();
     }
 
     #[tokio::test]

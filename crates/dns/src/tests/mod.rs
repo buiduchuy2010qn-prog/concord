@@ -119,6 +119,26 @@ async fn a_doh_upstream_with_h3_true_speaks_http3() {
 }
 
 #[tokio::test]
+async fn a_doh3_server_that_stops_reading_the_query_once_it_answers_still_answers() {
+    let mut transport = quinn::TransportConfig::default();
+    // One byte of credit past what the server reads holds the GREASE frame `finish` writes
+    // until the answered request stream has been stopped.
+    transport.stream_receive_window(1u32.into());
+    let server = serve_h3_with(answer_with(Ipv4Addr::new(10, 0, 0, 10)), transport).await;
+    let url = format!(
+        "https://127.0.0.1:{}/dns-query#skip-cert-verify=true&h3=true",
+        server.addr.port()
+    );
+    let (resolver, _) = build(&config(&[url]));
+    for name in ["a.stopped.test", "b.stopped.test"] {
+        let answer = tokio::time::timeout(Duration::from_secs(10), lookup_v4(&resolver, name))
+            .await
+            .expect("the DoH3 query stalled");
+        assert_eq!(answer.unwrap(), vec![ip("10.0.0.10")]);
+    }
+}
+
+#[tokio::test]
 async fn prefer_h3_uses_http3_when_it_answers_first_and_h2_otherwise() {
     let server = serve_h3(answer_with(Ipv4Addr::new(10, 0, 0, 9))).await;
     let url = format!(
@@ -497,6 +517,90 @@ async fn hosts_win_over_upstreams_and_literals_are_not_asked() {
     assert_eq!(server.hits(), 0);
     let (value, ok) = resolver.hosts().search("alias.test", true);
     assert!(ok && value.unwrap().domain == "pinned.test");
+}
+
+#[tokio::test]
+async fn a_served_hosts_alias_is_faked_and_mapped_under_its_target() {
+    let server = serve_udp(answer_with(Ipv4Addr::new(93, 184, 0, 7)), Duration::ZERO).await;
+    let hosts = HostsConfig {
+        entries: vec![HostEntry {
+            domain: "alias.test".into(),
+            value: ConfigHostValue::Domain("target.test".into()),
+        }],
+    };
+    for mode in [EnhancedMode::FakeIp, EnhancedMode::RedirHost] {
+        let mut cfg = config(&[server.udp_url()]);
+        cfg.use_hosts = true;
+        cfg.enhanced_mode = mode;
+        cfg.fake_ip_range = IpCidr::parse("198.18.0.1/16");
+        let (resolver, _) = build_with_hosts(&cfg, &hosts);
+        let query = query_bytes("alias.test", RecordType::A);
+        let reply = parse(&resolver.handle_query(&query, Initiator::App).await.unwrap());
+        assert_eq!(reply.queries[0].name.to_ascii(), "alias.test.");
+        assert_eq!(reply.answers[0].record_type(), RecordType::CNAME);
+        let address = crate::msg::answer_ips(&reply)[0];
+        let (name, _) = resolver.find_answer_by_ip(address).unwrap();
+        assert_eq!(name, "target.test", "{mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_dual_lookup_from_the_cache_records_both_answers_and_refreshes_stale_ones() {
+    let v6: std::net::Ipv6Addr = "2606:2800::1".parse().unwrap();
+    let handler: Handler = Arc::new(move |req| {
+        let query = req.queries.first()?;
+        let mut resp = crate::msg::empty_answer(req);
+        resp.answers.push(match query.query_type {
+            RecordType::A => crate::msg::a_record(&query.name, 1, Ipv4Addr::new(93, 184, 0, 1)),
+            _ => crate::msg::aaaa_record(&query.name, 1, v6),
+        });
+        Some(resp)
+    });
+    let server = serve_udp(handler, Duration::ZERO).await;
+    let (resolver, sink) = build(&config(&[server.udp_url()]));
+    let lookup = || resolver.lookup("dual.test", IpVersion::Dual, Initiator::App);
+    let both = (vec![ip("93.184.0.1")], vec![IpAddr::V6(v6)]);
+
+    for _ in 0..2 {
+        let answer = lookup().await.unwrap();
+        assert_eq!((answer.v4, answer.v6), both);
+    }
+    assert_eq!(server.hits(), 2);
+    assert_eq!(sink.records().iter().filter(|r| r.cached).count(), 2);
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let stale = lookup().await.unwrap();
+    assert_eq!((stale.v4, stale.v6), both);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.hits() < 4 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(server.hits(), 4);
+}
+
+#[tokio::test]
+async fn a_dual_lookup_does_not_wait_out_a_late_aaaa() {
+    let handler: Handler = Arc::new(|req| {
+        let query = req.queries.first()?;
+        if query.query_type != RecordType::A {
+            return None;
+        }
+        let mut resp = crate::msg::empty_answer(req);
+        let ip = Ipv4Addr::new(93, 184, 0, 1);
+        resp.answers.push(crate::msg::a_record(&query.name, 60, ip));
+        Some(resp)
+    });
+    let server = serve_udp(handler, Duration::ZERO).await;
+    let (resolver, _) = build(&config(&[server.udp_url()]));
+    // Far past `ipv6-timeout`, and short of the upstream's own deadline.
+    let answer = tokio::time::timeout(
+        Duration::from_secs(2),
+        resolver.lookup("late.test", IpVersion::Dual, Initiator::App),
+    )
+    .await
+    .expect("the A answer waits only `ipv6-timeout` for AAAA")
+    .unwrap();
+    assert_eq!((answer.v4, answer.v6), (vec![ip("93.184.0.1")], Vec::new()));
 }
 
 #[tokio::test]
