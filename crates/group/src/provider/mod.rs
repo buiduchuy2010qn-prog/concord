@@ -276,6 +276,10 @@ impl ProxyProvider {
         self.nodes.load_full()
     }
 
+    pub(crate) fn current_nodes(&self) -> arc_swap::Guard<Arc<ProviderNodes>> {
+        self.nodes.load()
+    }
+
     pub fn count(&self) -> usize {
         self.nodes.load().len()
     }

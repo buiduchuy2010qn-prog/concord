@@ -186,7 +186,8 @@ pub(crate) fn info_for(
 pub(crate) struct Link {
     pub(crate) egress: Egress,
     pub(crate) server: Address,
-    pub(crate) tls: Option<TlsConnector>,
+    /// Boxed because most nodes of a large profile have none.
+    pub(crate) tls: Option<Box<TlsConnector>>,
     pub(crate) sni_fallback: String,
     pub(crate) stack: TransportStack,
     pub(crate) transport_host: String,
@@ -319,7 +320,7 @@ mod tests {
         );
         let tls = connector(&options, spec, &ctx, false).unwrap();
         let link = Link {
-            tls: Some(tls),
+            tls: Some(Box::new(tls)),
             sni_fallback: "localhost".to_string(),
             ..Link::plain(&def, "127.0.0.1", port, &ctx.tasks)
         };
@@ -385,7 +386,7 @@ mod tests {
             );
             let tls = connector(&options, spec, &ctx, false).unwrap();
             let link = Link {
-                tls: Some(tls),
+                tls: Some(Box::new(tls)),
                 sni_fallback: "localhost".to_string(),
                 ..Link::plain(&def, "127.0.0.1", port, &ctx.tasks)
             };

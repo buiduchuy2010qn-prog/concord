@@ -1,6 +1,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::LazyLock;
 use std::task::{Context, Poll, ready};
 
 use concord_common::stream_buffer::{self, BufferRequirements, OwnedDrain, StreamBuffer};
@@ -55,28 +56,44 @@ pub(crate) fn parse_method(name: &str) -> Result<CipherKind, BuildError> {
 
 pub(crate) struct SsKey {
     pub(crate) kind: CipherKind,
-    pub(crate) config: ServerConfig,
+    key: Box<[u8]>,
+    identity_keys: Box<[bytes::Bytes]>,
 }
 
 impl SsKey {
     pub(crate) fn new(kind: CipherKind, password: &str) -> Result<Self, BuildError> {
         let config = ServerConfig::new(SocketAddr::from(([0, 0, 0, 0], 0)), password, kind)
             .map_err(|err| BuildError::invalid(format!("shadowsocks password: {err}")))?;
-        Ok(SsKey { kind, config })
+        Ok(SsKey {
+            kind,
+            key: config.key().into(),
+            identity_keys: config.identity_keys().into(),
+        })
     }
 
     pub(crate) fn key(&self) -> &[u8] {
-        self.config.key()
+        &self.key
     }
 
     /// The iPSKs ahead of the user key, in config order.
     pub(crate) fn identity_keys(&self) -> &[bytes::Bytes] {
-        self.config.identity_keys()
+        &self.identity_keys
     }
 }
 
 pub(crate) fn new_context() -> SharedContext {
     SsContext::new_shared(ServerType::Local)
+}
+
+/// A client writes to its context only for AEAD-2022, whose server salts it remembers, so the
+/// nodes of every other cipher can hold one between them.
+pub(crate) fn client_context(kind: CipherKind) -> SharedContext {
+    static SHARED: LazyLock<SharedContext> = LazyLock::new(new_context);
+    if kind.is_aead_2022() {
+        new_context()
+    } else {
+        SHARED.clone()
+    }
 }
 
 /// The shadowsocks stream cipher alone, without the target-address header.
@@ -307,7 +324,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientStream<S> {
             Address::Domain(host, port) => SsAddress::DomainNameAddress(host.to_string(), *port),
         };
         ClientStream {
-            inner: ProxyClientStream::from_stream(context, stream, &key.config, target),
+            inner: ProxyClientStream::from_stream_with_key(
+                context,
+                stream,
+                key.kind,
+                key.key(),
+                key.identity_keys(),
+                target,
+            ),
             tail: Tail::new(requirements.mtu),
             requirements,
             owned_write: OwnedDrain::default(),
@@ -466,10 +490,128 @@ mod owned_buffer_tests;
 mod tests {
     use std::time::Duration;
 
+    use shadowsocks::config::{ReplayAttackPolicy, ServerUser, ServerUserManager};
     use shadowsocks::relay::tcprelay::ProxyServerStream;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_stream_built_from_a_nodes_keys_talks_both_ways() {
+        const IDENTITY: &str = "AAAAAAAAAAAAAAAAAAAAAA==";
+        const USER: &str = "AQEBAQEBAQEBAQEBAQEBAQ==";
+        for (method, password, server_key, user) in [
+            ("aes-128-gcm", "secret".to_string(), "secret", None),
+            ("2022-blake3-aes-128-gcm", USER.to_string(), USER, None),
+            (
+                "2022-blake3-aes-128-gcm",
+                format!("{IDENTITY}:{USER}"),
+                IDENTITY,
+                Some(USER),
+            ),
+        ] {
+            let kind = parse_method(method).unwrap();
+            let key = SsKey::new(kind, &password).unwrap();
+            let server_key = SsKey::new(kind, server_key).unwrap();
+            let users = user.map(|user| {
+                let mut users = ServerUserManager::new();
+                users.add_user(ServerUser::with_encoded_key("alice", user).unwrap());
+                std::sync::Arc::new(users)
+            });
+            let (near, far) = tokio::io::duplex(1 << 16);
+            let target = Address::new("example.test", 443);
+            let mut client = ClientStream::new(near, client_context(kind), &key, &target);
+            let mut server = ProxyServerStream::from_stream_with_user_manager(
+                SsContext::new_shared(ServerType::Server),
+                far,
+                kind,
+                server_key.key(),
+                users,
+            );
+            let exchange = async {
+                client.write_all(b"ping").await.unwrap();
+                client.flush().await.unwrap();
+                server.handshake().await.unwrap();
+                let mut got = [0u8; 4];
+                server.read_exact(&mut got).await.unwrap();
+                assert_eq!(&got, b"ping", "{password}");
+                server.write_all(b"pong").await.unwrap();
+                server.flush().await.unwrap();
+                client.read_exact(&mut got).await.unwrap();
+                assert_eq!(&got, b"pong", "{password}");
+            };
+            tokio::time::timeout(Duration::from_secs(10), exchange)
+                .await
+                .expect("the exchange ends");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_2022_answer_to_another_request_is_refused() {
+        let kind = CipherKind::AEAD2022_BLAKE3_AES_128_GCM;
+        let key = SsKey::new(kind, "AAAAAAAAAAAAAAAAAAAAAA==").unwrap();
+        let target = Address::new("example.test", 443);
+        let ask = || async {
+            let (near, mut wire) = tokio::io::duplex(1 << 16);
+            let mut client = ClientStream::new(near, client_context(kind), &key, &target);
+            client.write_all(b"ping").await.unwrap();
+            client.flush().await.unwrap();
+            let mut request = vec![0; 1 << 16];
+            let len = wire.read(&mut request).await.unwrap();
+            request.truncate(len);
+            (client, wire, request)
+        };
+        let exchange = async {
+            let (mut asked, mut asked_wire, request) = ask().await;
+            let (near, mut server_wire) = tokio::io::duplex(1 << 16);
+            let context = SsContext::new_shared(ServerType::Server);
+            let mut server = ProxyServerStream::from_stream(context, near, kind, key.key());
+            server_wire.write_all(&request).await.unwrap();
+            server.handshake().await.unwrap();
+            server.write_all(b"pong").await.unwrap();
+            server.flush().await.unwrap();
+            let mut answer = vec![0; 1 << 16];
+            let len = server_wire.read(&mut answer).await.unwrap();
+
+            let mut got = [0u8; 4];
+            let (mut other, mut other_wire, _) = ask().await;
+            other_wire.write_all(&answer[..len]).await.unwrap();
+            assert!(other.read_exact(&mut got).await.is_err());
+            asked_wire.write_all(&answer[..len]).await.unwrap();
+            asked.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"pong");
+        };
+        tokio::time::timeout(Duration::from_secs(10), exchange)
+            .await
+            .expect("the exchange ends");
+    }
+
+    #[test]
+    fn only_aead_2022_nodes_keep_a_context_of_their_own() {
+        let classic = client_context(CipherKind::AES_128_GCM);
+        let stream = client_context(CipherKind::AES_128_CTR);
+        assert!(std::sync::Arc::ptr_eq(&classic, &stream));
+        let first = client_context(CipherKind::AEAD2022_BLAKE3_AES_128_GCM);
+        let second = client_context(CipherKind::AEAD2022_BLAKE3_AES_128_GCM);
+        assert!(!std::sync::Arc::ptr_eq(&first, &second));
+        assert!(!std::sync::Arc::ptr_eq(&first, &classic));
+    }
+
+    /// What sharing a context rests on: turning on `shadowsocks/security-replay-attack-detect`
+    /// would have every cipher write to it.
+    #[test]
+    fn only_an_aead_2022_nonce_stays_in_a_context() {
+        let mut context = SsContext::new(ServerType::Local);
+        context.set_replay_attack_policy(ReplayAttackPolicy::Reject);
+        let nonce = [7u8; 16];
+        for kind in [CipherKind::AES_128_GCM, CipherKind::AES_128_CTR] {
+            context.check_nonce_replay(kind, &nonce).unwrap();
+            context.check_nonce_replay(kind, &nonce).unwrap();
+        }
+        let modern = CipherKind::AEAD2022_BLAKE3_AES_128_GCM;
+        context.check_nonce_replay(modern, &nonce).unwrap();
+        assert!(context.check_nonce_replay(modern, &nonce).is_err());
+    }
 
     #[tokio::test]
     async fn a_2022_header_with_a_short_payload_reaches_the_server() {

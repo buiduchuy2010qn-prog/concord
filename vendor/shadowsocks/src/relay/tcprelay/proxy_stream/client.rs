@@ -7,7 +7,7 @@ use std::{
     task::{self, Poll},
 };
 
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cfg_if::cfg_if;
 use futures::ready;
 use log::trace;
@@ -148,14 +148,36 @@ where
     where
         A: Into<Address>,
     {
+        Self::from_stream_with_key(
+            context,
+            stream,
+            svr_cfg.method(),
+            svr_cfg.key(),
+            svr_cfg.identity_keys(),
+            addr,
+        )
+    }
+
+    /// Concord: `from_stream` for a caller that keeps the cipher and its keys instead of a whole `ServerConfig`
+    pub fn from_stream_with_key<A>(
+        context: SharedContext,
+        stream: S,
+        method: CipherKind,
+        key: &[u8],
+        identity_keys: &[Bytes],
+        addr: A,
+    ) -> Self
+    where
+        A: Into<Address>,
+    {
         let addr = addr.into();
         let stream = CryptoStream::from_stream_with_identity(
             &context,
             stream,
             StreamType::Client,
-            svr_cfg.method(),
-            svr_cfg.key(),
-            svr_cfg.identity_keys(),
+            method,
+            key,
+            identity_keys,
             None,
         );
 
@@ -163,7 +185,7 @@ where
         let reader_state = ProxyClientStreamReadState::Established;
 
         #[cfg(feature = "aead-cipher-2022")]
-        let reader_state = if svr_cfg.method().is_aead_2022() {
+        let reader_state = if method.is_aead_2022() {
             // AEAD 2022 has a respond header
             ProxyClientStreamReadState::CheckRequestNonce
         } else {

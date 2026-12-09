@@ -15,7 +15,7 @@ pub enum Emptiness {
 
 pub struct Members {
     id: u64,
-    nodes: Vec<Node>,
+    nodes: Arc<[Node]>,
     ghosts: Vec<Arc<Ghost>>,
     index: HashMap<Arc<str>, usize>,
     factors: Box<[f64]>,
@@ -27,7 +27,7 @@ pub struct Members {
 impl Drop for Members {
     fn drop(&mut self) {
         if let Some(watch) = &self.watch {
-            for node in &self.nodes {
+            for node in self.nodes.iter() {
                 node.health().unwatch(watch);
             }
         }
@@ -38,7 +38,7 @@ impl Members {
     pub(crate) fn empty(provider_count: usize) -> Members {
         Members {
             id: 0,
-            nodes: Vec::new(),
+            nodes: Arc::new([]),
             ghosts: Vec::new(),
             index: HashMap::new(),
             factors: Box::new([]),
@@ -50,7 +50,7 @@ impl Members {
 
     pub(crate) fn new(
         id: u64,
-        nodes: Vec<Node>,
+        nodes: Arc<[Node]>,
         ghosts: Vec<Arc<Ghost>>,
         factors: Box<[f64]>,
         versions: Vec<u32>,
@@ -145,7 +145,7 @@ impl Members {
         };
         Members::new(
             TEST_ID.fetch_add(1, Ordering::Relaxed),
-            nodes,
+            nodes.into(),
             Vec::new(),
             factors,
             Vec::new(),

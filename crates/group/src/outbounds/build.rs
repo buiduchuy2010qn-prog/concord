@@ -303,27 +303,25 @@ impl Outbounds {
             node_order.push(name);
         }
         for def in std::mem::take(&mut profile.proxies) {
-            let name: Arc<str> = Arc::from(def.name.as_str());
-            if table.contains_key(&name) {
+            if table.contains_key(def.name.as_str()) {
                 return Err(
                     ConfigError::new(format!("proxy {} is the duplicate name", def.name)).into(),
                 );
             }
-            match factory.build_def(&def) {
+            let (name, entry) = match factory.build_def(&def) {
                 Ok(outbound) => {
-                    table.insert(name.clone(), Entry::Leaf(Leaf::new(outbound, None)));
+                    let name = outbound.info().name.clone();
+                    (name, Entry::Leaf(Leaf::new(outbound, None)))
                 }
                 Err(failure) => {
                     let message = format!("{}: {}", def.name, failure.message);
-                    profile
-                        .report
-                        .warn("proxy_quarantined", format!("proxies.{name}"), message);
-                    table.insert(
-                        name.clone(),
-                        Entry::Ghost(ghost(&def.name, def.kind.type_name(), &failure.message)),
-                    );
+                    let at = format!("proxies.{}", def.name);
+                    profile.report.warn("proxy_quarantined", at, message);
+                    let ghost = ghost(&def.name, def.kind.type_name(), &failure.message);
+                    (ghost.name.clone(), Entry::Ghost(ghost))
                 }
-            }
+            };
+            table.insert(name.clone(), entry);
             node_order.push(name);
         }
         let profile: &Profile = profile;

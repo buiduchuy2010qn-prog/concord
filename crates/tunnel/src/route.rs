@@ -446,10 +446,15 @@ async fn walk_rules<'a>(
                 state.scripts.push((id, matched));
             }
             Step::Candidate { target, rule } => {
-                let candidate = runtime
-                    .outbounds
-                    .resolve(target, &flow.meta, host_key, Touch::No);
-                let (target, candidate) = match candidate {
+                // A route that is taken is walked again below when the walk counts, so the
+                // chains of this one would be dropped.
+                let look = |name: &str| match touch {
+                    Touch::Yes => runtime.outbounds.preview(name, &flow.meta, host_key),
+                    Touch::No => runtime
+                        .outbounds
+                        .resolve(name, &flow.meta, host_key, Touch::No),
+                };
+                let (target, candidate) = match look(target) {
                     Resolved::Rematch(leaf) => {
                         if rematch(flow, &mut state, leaf.as_ref(), &mut rematch_chain) {
                             run.restart(state.special_rules.as_deref());
@@ -472,12 +477,7 @@ async fn walk_rules<'a>(
                         run.skip_pass_rule();
                         continue;
                     }
-                    Resolved::PassRule => (
-                        "REJECT",
-                        runtime
-                            .outbounds
-                            .resolve("REJECT", &flow.meta, host_key, Touch::No),
-                    ),
+                    Resolved::PassRule => ("REJECT", look("REJECT")),
                     Resolved::Route { udp: false, .. } if flow.meta.network == Network::Udp => {
                         run.skip();
                         continue;
@@ -500,10 +500,9 @@ async fn walk_rules<'a>(
 }
 
 fn matched_rule(program: &RouteProgram, rule: RuleRef) -> MatchedRule {
-    let info = program.rule_at(rule);
     MatchedRule {
-        type_name: Arc::from(info.type_name),
-        payload: Arc::from(info.payload),
+        type_name: program.shared_type_name(rule),
+        payload: Arc::from(program.rule_at(rule).payload),
         index: rule.main_index(),
     }
 }

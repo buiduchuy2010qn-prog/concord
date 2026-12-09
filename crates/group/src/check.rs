@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -39,8 +38,10 @@ impl PlanRow {
 
 pub(crate) enum Source {
     Static {
-        nodes: Vec<Node>,
-        own: HashSet<usize>,
+        /// Shared with the group's members when the two list the same nodes.
+        nodes: Arc<[Node]>,
+        /// The identities of `nodes`, in order of value.
+        own: Box<[usize]>,
     },
     Provider(Weak<ProxyProvider>),
 }
@@ -55,8 +56,12 @@ fn identity(node: &Node) -> usize {
 
 impl Source {
     pub(crate) fn static_nodes(nodes: Vec<Node>) -> Self {
-        let own = nodes.iter().map(identity).collect();
-        Source::Static { nodes, own }
+        let mut own: Box<[usize]> = nodes.iter().map(identity).collect();
+        own.sort_unstable();
+        Source::Static {
+            nodes: nodes.into(),
+            own,
+        }
     }
 }
 
@@ -218,7 +223,7 @@ impl Check {
 
     pub fn nodes(&self) -> (u32, Vec<Node>) {
         match &self.source {
-            Source::Static { nodes, .. } => (0, nodes.clone()),
+            Source::Static { nodes, .. } => (0, nodes.to_vec()),
             Source::Provider(provider) => match provider.upgrade() {
                 Some(provider) => {
                     let snapshot = provider.nodes();
@@ -237,10 +242,17 @@ impl Check {
         }
     }
 
+    pub(crate) fn static_list(&self) -> Option<&Arc<[Node]>> {
+        match &self.source {
+            Source::Static { nodes, .. } => Some(nodes),
+            Source::Provider(_) => None,
+        }
+    }
+
     /// Whether this schedule tests `node` itself, not merely one of its name.
     pub(crate) fn covers(&self, node: &Node) -> bool {
         match (&self.source, node) {
-            (Source::Static { own, .. }, node) => own.contains(&identity(node)),
+            (Source::Static { own, .. }, node) => own.binary_search(&identity(node)).is_ok(),
             (Source::Provider(provider), Node::Leaf(leaf)) => provider.upgrade().is_some_and(|p| {
                 let nodes = p.nodes();
                 nodes
@@ -342,6 +354,28 @@ mod tests {
     fn plan_matches(check: &Check, url: &TestUrl, name: &str) -> bool {
         let row = check.plan().into_iter().find(|row| &row.url == url);
         row.expect("registered url").matches(name)
+    }
+
+    #[test]
+    fn a_check_covers_its_own_nodes_in_whatever_order_it_was_given() {
+        let leaf = |name: &str| {
+            let behavior = Arc::new(crate::tests::Behavior::default());
+            let outbound = crate::tests::FakeNode::outbound(
+                name,
+                concord_common::OutboundKind::Direct,
+                true,
+                behavior,
+            );
+            Node::Leaf(crate::node::Leaf::new(outbound, None))
+        };
+        let mut nodes: Vec<Node> = (0..64).map(|at| leaf(&at.to_string())).collect();
+        nodes.sort_by_key(|node| std::cmp::Reverse(identity(node)));
+        let mut check = test_check();
+        Arc::get_mut(&mut check).expect("just made").source = Source::static_nodes(nodes.clone());
+        for node in &nodes {
+            assert!(check.covers(node), "{}", node.name());
+        }
+        assert!(!check.covers(&leaf("0")), "a namesake is another node");
     }
 
     #[test]

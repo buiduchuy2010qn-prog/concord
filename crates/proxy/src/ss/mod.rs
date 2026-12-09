@@ -18,7 +18,7 @@ use concord_transport::{
 use shadowsocks::context::SharedContext;
 use shadowsocks::crypto::CipherKind;
 
-use self::crypto::{ClientStream, SsKey, new_context, parse_method};
+use self::crypto::{ClientStream, SsKey, client_context, parse_method};
 use self::udp::SsUdp;
 use crate::ctx::{BuildCtx, BuildError, Clock};
 use crate::dgram::UdpRelay;
@@ -166,7 +166,7 @@ fn plugin_link(def: &ProxyDef, opts: &SsOpts, ctx: &BuildCtx) -> Result<Link, Bu
         }
     };
     Ok(Link {
-        tls,
+        tls: tls.map(Box::new),
         sni_fallback: sni,
         stack: TransportStack::new(layers, ctx.tasks.clone()),
         transport_host,
@@ -200,19 +200,21 @@ pub(crate) fn build(
         shadowsocks::relay::tcprelay::set_clock(Box::new(move || clock()));
     }
     let link = plugin_link(def, opts, ctx)?;
+    let mut info = info_for(
+        def,
+        OutboundKind::Shadowsocks,
+        &opts.server,
+        opts.port,
+        def.common.udp,
+    );
+    info.name = link.egress.name().clone();
     let version = uot_version(opts)?;
     let uot = opts.udp_over_tcp.then_some(version);
     Ok(Arc::new(Shadowsocks {
-        info: info_for(
-            def,
-            OutboundKind::Shadowsocks,
-            &opts.server,
-            opts.port,
-            def.common.udp,
-        ),
+        info,
         link,
         key,
-        context: new_context(),
+        context: client_context(kind),
         uot,
         clock: ctx.clock.clone(),
     }))

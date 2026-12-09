@@ -404,3 +404,39 @@ async fn pass_and_pass_rule_resolve_to_their_own_variants_through_a_group() {
     rig.out.select("g", "PASS-RULE").await.unwrap();
     assert!(matches!(rig.resolve("g"), Resolved::PassRule));
 }
+
+#[tokio::test]
+async fn an_exclude_filter_narrows_the_members_and_not_what_the_group_tests() {
+    let rig = Rig::new(&config(
+        "  - {name: g, type: select, proxies: [a, b], exclude-filter: '^b$'}\n",
+    ));
+    assert_eq!(members(&rig, "g"), ["a"]);
+    let group = rig.out.group("g").expect("group");
+    let (_, tested) = group.own_check().expect("check").nodes();
+    let tested: Vec<_> = tested.iter().map(|node| node.name().as_ref()).collect();
+    assert_eq!(tested, ["a", "b"]);
+}
+
+#[tokio::test]
+async fn a_group_keeps_its_own_proxies_when_its_provider_is_replaced() {
+    let rig = Rig::new(&format!(
+        "{NODES}proxy-providers:\n  p:\n    type: file\n    path: p.yaml\nproxy-groups:\n  - {{name: g, type: select, proxies: [a], use: [p]}}\n"
+    ));
+    let provider = rig.out.provider("p").expect("provider");
+    for node in ["n1", "n2"] {
+        let list = format!("proxies:\n  - {{name: {node}, type: direct}}\n");
+        provider.side_load(list.as_bytes()).await.expect("loads");
+        assert_eq!(members(&rig, "g"), ["a", node]);
+    }
+}
+
+#[tokio::test]
+async fn a_provider_node_replaces_an_excluded_proxy_of_the_group() {
+    let rig = Rig::new(&format!(
+        "{NODES}proxy-providers:\n  p:\n    type: file\n    path: p.yaml\nproxy-groups:\n  - {{name: g, type: select, proxies: [a], use: [p], exclude-filter: '^a$'}}\n"
+    ));
+    let provider = rig.out.provider("p").expect("provider");
+    let list = "proxies:\n  - {name: n1, type: direct}\n";
+    provider.side_load(list.as_bytes()).await.expect("loads");
+    assert_eq!(members(&rig, "g"), ["n1"]);
+}

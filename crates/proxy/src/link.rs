@@ -188,9 +188,9 @@ impl Secure {
     fn place(
         secure: Option<Secure>,
         stack: TransportStack,
-    ) -> (Option<TlsConnector>, TransportStack) {
+    ) -> (Option<Box<TlsConnector>>, TransportStack) {
         match secure {
-            Some(Secure::Tls(tls)) => (Some(*tls), stack),
+            Some(Secure::Tls(tls)) => (Some(tls), stack),
             Some(Secure::ShadowTls(client)) => (None, stack.under(Layer::ShadowTls(client))),
             None => (None, stack),
         }
