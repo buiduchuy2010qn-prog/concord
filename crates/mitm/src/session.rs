@@ -23,6 +23,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
+use tokio_util::future::FutureExt as _;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::body::Body;
@@ -521,7 +522,7 @@ impl Session {
     ) where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        retired.run_until_cancelled(self.carry(io, h2)).await;
+        self.carry(io, h2).with_cancellation_token(retired).await;
         self.finish();
     }
 

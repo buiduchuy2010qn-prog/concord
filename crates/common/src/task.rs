@@ -3,9 +3,14 @@
 //! wait until they are gone.
 
 use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
+use futures_util::future::{self, FutureExt as _};
+use pin_project_lite::pin_project;
 use tokio::runtime::{EnterGuard, Handle};
 use tokio::task::JoinHandle;
+use tokio_util::future::FutureExt as _;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
 use tokio_util::task::TaskTracker;
 use tokio_util::task::task_tracker::TaskTrackerToken;
@@ -95,11 +100,10 @@ impl Tasks {
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
-        let tokens = self.tokens();
-        self.handle.spawn_blocking(move || {
-            let _tokens = tokens;
-            work()
-        })
+        let held = (work, self.tokens());
+        // Handed on whole: taken apart in the closure, the two would drop in no stated order
+        // when it never runs.
+        self.handle.spawn_blocking(move || run_then_release(held))
     }
 
     /// Runs `task` until it ends or the owner stops.
@@ -107,12 +111,8 @@ impl Tasks {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        let tokens = self.tokens();
-        let fut = self.until_stopped(task);
-        self.handle.spawn(async move {
-            let _tokens = tokens;
-            fut.await;
-        })
+        self.handle
+            .spawn(self.tracked(self.until_stopped(task).map(drop)))
     }
 
     /// Like `spawn`, for a caller that awaits the output: `None` when the owner stopped first.
@@ -121,12 +121,7 @@ impl Tasks {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let stop = self.stop.clone();
-        let tokens = self.tokens();
-        self.handle.spawn(async move {
-            let _tokens = tokens;
-            stop.run_until_cancelled_owned(task).await
-        })
+        self.handle.spawn(self.tracked(self.until_stopped(task)))
     }
 
     /// A teardown nothing waits for, started on the owner's runtime even from a `Drop` off it.
@@ -154,11 +149,7 @@ impl Tasks {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let tokens = self.tokens();
-        self.handle.spawn(async move {
-            let _tokens = tokens;
-            task.await
-        })
+        self.handle.spawn(self.tracked(task))
     }
 
     /// Spawns a task on this runtime handle without registering it on `self.tracker`, for
@@ -189,30 +180,68 @@ impl Tasks {
         self.stop.child_token()
     }
 
-    fn until_stopped<F>(&self, task: F) -> impl Future<Output = ()> + Send + 'static
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        let stop = self.stop.clone();
-        async move {
-            let _ = stop.run_until_cancelled_owned(task).await;
-        }
+    /// `work`, then the release of its tracker tokens, which also come after it when the task is
+    /// dropped half way or before its first poll.
+    ///
+    /// Built from combinators, as `until_stopped` is: an async block, ours or
+    /// `run_until_cancelled_owned`'s, holds the future it was given a second time, and the
+    /// layers multiply.
+    fn tracked<F: Future>(&self, work: F) -> impl Future<Output = F::Output> + use<F> {
+        let tokens = self.tokens();
+        work.map(move |output| {
+            drop(tokens);
+            output
+        })
     }
+
+    fn until_stopped<F: Future>(
+        &self,
+        task: F,
+    ) -> impl Future<Output = Option<F::Output>> + use<F> {
+        let stop = self.stop.clone();
+        // `lazy`, so that a stop is looked for at the first poll and not at the spawn.
+        future::lazy(move |_| task.with_cancellation_token_owned(stop)).flatten()
+    }
+}
+
+fn run_then_release<R>((work, tokens): (impl FnOnce() -> R, ScopedTokens)) -> R {
+    let output = work();
+    drop(tokens);
+    output
 }
 
 /// Polls `cancel.cancelled()` strictly before `fut` on every poll (including resumes from
 /// `Pending`), unlike `CancellationToken::run_until_cancelled` which polls `fut` first.
-pub async fn until_cancelled<F: Future>(cancel: &CancellationToken, fut: F) -> Option<F::Output> {
-    let cancelled = cancel.cancelled();
-    tokio::pin!(cancelled);
-    tokio::pin!(fut);
-    std::future::poll_fn(|cx| {
-        if cancelled.as_mut().poll(cx).is_ready() {
-            return std::task::Poll::Ready(None);
+pub fn until_cancelled<F: Future>(
+    cancel: &CancellationToken,
+    fut: F,
+) -> impl Future<Output = Option<F::Output>> + use<'_, F> {
+    UntilCancelled {
+        fut,
+        cancelled: cancel.cancelled(),
+    }
+}
+
+pin_project! {
+    // A struct, because an `async fn` holds a future it was given twice.
+    struct UntilCancelled<'a, F> {
+        #[pin]
+        fut: F,
+        #[pin]
+        cancelled: WaitForCancellationFuture<'a>,
+    }
+}
+
+impl<F: Future> Future for UntilCancelled<'_, F> {
+    type Output = Option<F::Output>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        if this.cancelled.poll(cx).is_ready() {
+            return Poll::Ready(None);
         }
-        fut.as_mut().poll(cx).map(Some)
-    })
-    .await
+        this.fut.poll(cx).map(Some)
+    }
 }
 
 /// Whether this thread is in a runtime, for code that may not wait and must not start one.
@@ -235,16 +264,17 @@ where
     F::Output: Send + 'static,
 {
     fn execute(&self, future: F) {
-        self.spawn(async move {
-            future.await;
-        });
+        self.spawn(future.map(drop));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use futures_util::future::BoxFuture;
+    use tokio::task::AbortHandle;
 
     use super::*;
 
@@ -299,7 +329,6 @@ mod tests {
 
     #[tokio::test]
     async fn until_cancelled_polls_cancel_before_ready_future() {
-        use std::sync::atomic::AtomicUsize;
         let cancel = CancellationToken::new();
         cancel.cancel();
         let polls = Arc::new(AtomicUsize::new(0));
@@ -314,6 +343,161 @@ mod tests {
         .await;
         assert_eq!(out, None);
         assert_eq!(polls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Notes how many tasks the tracker still counts when the task's future is dropped.
+    struct NoteAtDrop(TaskTracker, Arc<AtomicUsize>);
+
+    impl Drop for NoteAtDrop {
+        fn drop(&mut self) {
+            self.1.store(self.0.len(), Ordering::SeqCst);
+        }
+    }
+
+    /// Work that keeps `held` for as long as the future itself lives, past its completion.
+    fn keeping(
+        held: NoteAtDrop,
+        polled: fn() -> std::task::Poll<()>,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        std::future::poll_fn(move |_| {
+            let _ = &held;
+            polled()
+        })
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum End {
+        Completes,
+        Stopped,
+        Aborted,
+        AbortedUnpolled,
+        Panics,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Entry {
+        Spawn,
+        Returning,
+        ToEnd,
+    }
+
+    fn start(
+        tasks: &Tasks,
+        entry: Entry,
+        work: impl Future<Output = ()> + Send + 'static,
+    ) -> (AbortHandle, BoxFuture<'static, ()>) {
+        fn parts<T: Send + 'static>(
+            handle: JoinHandle<T>,
+        ) -> (AbortHandle, BoxFuture<'static, ()>) {
+            (handle.abort_handle(), handle.map(drop).boxed())
+        }
+        match entry {
+            Entry::Spawn => parts(tasks.spawn(work)),
+            Entry::Returning => parts(tasks.spawn_returning(work)),
+            Entry::ToEnd => parts(tasks.spawn_to_end_join(work)),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tasks_future_is_dropped_while_the_tracker_still_counts_it() {
+        for end in [
+            End::Completes,
+            End::Stopped,
+            End::Aborted,
+            End::AbortedUnpolled,
+            End::Panics,
+        ] {
+            for entry in [Entry::Spawn, Entry::Returning, Entry::ToEnd] {
+                if matches!((entry, end), (Entry::ToEnd, End::Stopped)) {
+                    continue;
+                }
+                let (tasks, tracker, stop) = tasks();
+                let seen = Arc::new(AtomicUsize::new(usize::MAX));
+                let polled: fn() -> Poll<()> = match end {
+                    End::Completes => || Poll::Ready(()),
+                    End::Panics => || panic!("the task panics"),
+                    _ => || Poll::Pending,
+                };
+                let work = keeping(NoteAtDrop(tracker.clone(), seen.clone()), polled);
+                let (abort, joined) = start(&tasks, entry, work);
+                if !matches!(end, End::AbortedUnpolled) {
+                    tokio::task::yield_now().await;
+                }
+                match end {
+                    End::Stopped => stop.cancel(),
+                    End::Aborted | End::AbortedUnpolled => abort.abort(),
+                    End::Completes | End::Panics => {}
+                }
+                joined.await;
+                assert_eq!(seen.load(Ordering::SeqCst), 1, "{entry:?}, {end:?}");
+                assert!(tracker.is_empty(), "{entry:?}, {end:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_blocking_tasks_work_is_dropped_while_the_tracker_still_counts_it() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for abort in [false, true] {
+                let (tasks, tracker, _stop) = tasks();
+                let (release, released) = std::sync::mpsc::channel::<()>();
+                let wait = std::time::Duration::from_secs(10);
+                let blocker = tokio::task::spawn_blocking(move || released.recv_timeout(wait));
+                let seen = Arc::new(AtomicUsize::new(usize::MAX));
+                let note = NoteAtDrop(tracker.clone(), seen.clone());
+                let queued = tasks.spawn_blocking(move || drop(note));
+                if abort {
+                    queued.abort();
+                }
+                release.send(()).unwrap();
+                blocker.await.unwrap().unwrap();
+                assert_eq!(queued.await.is_err(), abort);
+                assert_eq!(seen.load(Ordering::SeqCst), 1, "aborted: {abort}");
+                assert!(tracker.is_empty(), "aborted: {abort}");
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn a_task_stopped_before_its_first_poll_never_runs() {
+        let (tasks, tracker, stop) = tasks();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let counted = || {
+            let polls = polls.clone();
+            std::future::poll_fn(move |_| {
+                polls.fetch_add(1, Ordering::SeqCst);
+                std::task::Poll::Ready(())
+            })
+        };
+        let spawned = tasks.spawn(counted());
+        let returning = tasks.spawn_returning(counted());
+        stop.cancel();
+        spawned.await.unwrap();
+        assert_eq!(returning.await.unwrap(), None);
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
+        assert!(tracker.is_empty());
+    }
+
+    #[tokio::test]
+    async fn until_cancelled_looks_at_the_cancel_before_it_resumes_the_future() {
+        let cancel = CancellationToken::new();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let counted = polls.clone();
+        let second_poll_answers =
+            std::future::poll_fn(move |_| match counted.fetch_add(1, Ordering::SeqCst) {
+                0 => Poll::Pending,
+                _ => Poll::Ready(()),
+            });
+        let mut waiting = std::pin::pin!(until_cancelled(&cancel, second_poll_answers));
+        let first = std::future::poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx))).await;
+        assert!(first.is_pending());
+        cancel.cancel();
+        assert_eq!(waiting.await, None);
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

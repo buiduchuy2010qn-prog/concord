@@ -486,6 +486,10 @@ impl EventSink for EventBus {
         self.conn_counters.load(Ordering::Relaxed) > 0
     }
 
+    fn wants_dns(&self) -> bool {
+        self.dns.active()
+    }
+
     fn publish(&self, event: EngineEvent) {
         match event {
             EngineEvent::Log(record) => {
@@ -896,6 +900,18 @@ mod tests {
         assert!(bus.gate.wants(concord_common::LogLevel::Error));
         drop(second);
         assert!(!bus.gate.wants(concord_common::LogLevel::Error));
+    }
+
+    #[test]
+    fn wants_dns_only_while_dns_records_are_watched() {
+        let bus = EventBus::new();
+        let _log = bus.watch_log(LogLevel::Info, false);
+        assert!(bus.enabled());
+        assert!(!bus.wants_dns());
+        let dns = bus.watch_dns();
+        assert!(bus.wants_dns());
+        drop(dns);
+        assert!(!bus.wants_dns());
     }
 
     #[test]

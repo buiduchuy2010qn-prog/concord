@@ -156,6 +156,7 @@ impl PolicyItem {
     }
 }
 
+#[derive(Clone)]
 struct Entry {
     msg: Arc<Message>,
     expire: Instant,
@@ -207,12 +208,12 @@ impl Cache {
         }
     }
 
-    fn get(&mut self, key: &str) -> Option<(Arc<Message>, Instant, Arc<str>)> {
-        let entry = match self {
+    fn get(&mut self, key: &str) -> Option<Entry> {
+        match self {
             Cache::Lru(cache) => cache.get(key),
             Cache::Arc(cache) => cache.get(key),
-        }?;
-        Some((Arc::clone(&entry.msg), entry.expire, entry.upstream.clone()))
+        }
+        .cloned()
     }
 
     fn put(&mut self, key: String, entry: Entry) {
@@ -288,10 +289,7 @@ impl Group {
         state.cache.clear();
     }
 
-    fn cached(
-        &self,
-        query: &hickory_proto::op::Query,
-    ) -> Option<(Arc<Message>, Instant, Arc<str>)> {
+    fn cached(&self, query: &hickory_proto::op::Query) -> Option<Entry> {
         msg::with_cache_key(query, |key| lock(&self.state).cache.get(key))
     }
 
@@ -466,8 +464,21 @@ impl Group {
         asked: &Asked<'_>,
         initiator: Initiator,
     ) -> Option<(Arc<Message>, Age)> {
+        let held = self.cached(asked.query())?;
+        Some(self.answer_from(asked, initiator, held))
+    }
+
+    fn answer_from(
+        self: &Arc<Self>,
+        asked: &Asked<'_>,
+        initiator: Initiator,
+        Entry {
+            msg: cached,
+            expire,
+            upstream,
+        }: Entry,
+    ) -> (Arc<Message>, Age) {
         let query = asked.query();
-        let (cached, expire, upstream) = self.cached(query)?;
         let now = Instant::now();
         let age = if expire < now {
             self.join_flight(asked, initiator, Retry::Never);
@@ -484,7 +495,7 @@ impl Group {
             );
             note_for(initiator, id);
         }
-        Some((cached, age))
+        (cached, age)
     }
 
     /// `ExchangeContext`: the cache first, a stale entry is answered with TTL 1
@@ -539,19 +550,19 @@ impl Group {
         record_type: RecordType,
         initiator: Initiator,
     ) -> io::Result<Vec<IpAddr>> {
-        let query = msg::build_query(host, record_type)
-            .ok_or_else(|| CoreError::IpNotFound(host.to_string()))?;
-        let ips = self
-            .exchange_with(&query, initiator, |resp| {
-                let mut ips = msg::answer_ips(resp);
-                ips.retain(|ip| ip.is_ipv4() == (record_type == RecordType::A));
-                ips
-            })
-            .await?;
-        if ips.is_empty() {
-            return Err(CoreError::IpNotFound(host.to_string()).into());
-        }
-        Ok(ips)
+        let query = question(host, record_type)?;
+        let ips = self.addresses_of(&query, record_type, initiator).await?;
+        found(host, ips)
+    }
+
+    async fn addresses_of(
+        self: &Arc<Self>,
+        query: &Message,
+        record_type: RecordType,
+        initiator: Initiator,
+    ) -> io::Result<Vec<IpAddr>> {
+        self.exchange_with(query, initiator, |resp| addresses(resp, record_type))
+            .await
     }
 
     pub(crate) async fn lookup_v4(
@@ -583,15 +594,22 @@ impl Group {
         host: &str,
         initiator: Initiator,
     ) -> io::Result<LookupIps> {
+        let a = question(host, RecordType::A)?;
+        let aaaa = question(host, RecordType::AAAA)?;
+        if let Some(cached) =
+            self.dual_from_cache(host, &Asked::of(&a)?, &Asked::of(&aaaa)?, initiator)
+        {
+            return cached;
+        }
         let group = Arc::clone(self);
-        let name = host.to_string();
         let v6_task = dialer::spawn(
             &self.parts.tasks,
             query_trail::on_trail(async move {
-                group.lookup_one(&name, RecordType::AAAA, initiator).await
+                group.addresses_of(&aaaa, RecordType::AAAA, initiator).await
             }),
         );
-        let v4 = self.lookup_one(host, RecordType::A, initiator).await;
+        let v4 = self.addresses_of(&a, RecordType::A, initiator).await;
+        let v4 = v4.and_then(|ips| found(host, ips));
         let wait = if self.parts.ipv6_timeout.is_zero() {
             DEFAULT_IPV6_WAIT
         } else {
@@ -601,11 +619,26 @@ impl Group {
             Ok(Ok(Some(Ok(ips)))) => ips,
             _ => Vec::new(),
         };
-        match v4 {
-            Ok(v4) => Ok(LookupIps { v4, v6 }),
-            Err(_) if !v6.is_empty() => Ok(LookupIps { v4: Vec::new(), v6 }),
-            Err(err) => Err(err),
-        }
+        either_family(v4, v6)
+    }
+
+    /// Both families, when both are cached. Both entries are held before either is answered
+    /// from, so neither can turn into an upstream wait that `ipv6-timeout` does not bound.
+    fn dual_from_cache(
+        self: &Arc<Self>,
+        host: &str,
+        a: &Asked<'_>,
+        aaaa: &Asked<'_>,
+        initiator: Initiator,
+    ) -> Option<io::Result<LookupIps>> {
+        let first = self.cached(a.query())?;
+        let second = self.cached(aaaa.query())?;
+        let (v4, _) = self.answer_from(a, initiator, first);
+        let (v6, _) = self.answer_from(aaaa, initiator, second);
+        Some(either_family(
+            found(host, addresses(&v4, RecordType::A)),
+            addresses(&v6, RecordType::AAAA),
+        ))
     }
 
     pub(crate) async fn lookup_ips(
@@ -625,6 +658,32 @@ impl Group {
             self.lookup_v4(host, initiator).await?
         };
         Ok(found.v4.into_iter().chain(found.v6).collect())
+    }
+}
+
+fn question(host: &str, record_type: RecordType) -> io::Result<Message> {
+    msg::build_query(host, record_type)
+        .ok_or_else(|| CoreError::IpNotFound(host.to_string()).into())
+}
+
+fn addresses(resp: &Message, record_type: RecordType) -> Vec<IpAddr> {
+    msg::ips_in(resp)
+        .filter(|ip| ip.is_ipv4() == (record_type == RecordType::A))
+        .collect()
+}
+
+fn found(host: &str, ips: Vec<IpAddr>) -> io::Result<Vec<IpAddr>> {
+    if ips.is_empty() {
+        return Err(CoreError::IpNotFound(host.to_string()).into());
+    }
+    Ok(ips)
+}
+
+fn either_family(v4: io::Result<Vec<IpAddr>>, v6: Vec<IpAddr>) -> io::Result<LookupIps> {
+    match v4 {
+        Ok(v4) => Ok(LookupIps { v4, v6 }),
+        Err(_) if !v6.is_empty() => Ok(LookupIps { v4: Vec::new(), v6 }),
+        Err(err) => Err(err),
     }
 }
 

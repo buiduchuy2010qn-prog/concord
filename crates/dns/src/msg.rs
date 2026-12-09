@@ -161,14 +161,15 @@ pub fn build_query(host: &str, rt: RecordType) -> Option<Message> {
 }
 
 pub fn answer_ips(msg: &Message) -> Vec<IpAddr> {
-    msg.answers
-        .iter()
-        .filter_map(|record| match &record.data {
-            RData::A(A(ip)) => Some(unmap(IpAddr::V4(*ip))),
-            RData::AAAA(AAAA(ip)) => Some(unmap(IpAddr::V6(*ip))),
-            _ => None,
-        })
-        .collect()
+    ips_in(msg).collect()
+}
+
+pub fn ips_in(msg: &Message) -> impl Iterator<Item = IpAddr> {
+    msg.answers.iter().filter_map(|record| match &record.data {
+        RData::A(A(ip)) => Some(unmap(IpAddr::V4(*ip))),
+        RData::AAAA(AAAA(ip)) => Some(unmap(IpAddr::V6(*ip))),
+        _ => None,
+    })
 }
 
 /// The first `ech` parameter among the answer's HTTPS records, in answer order.
@@ -208,7 +209,7 @@ pub fn set_reply(resp: &mut Message, request: &Message, rcode: ResponseCode) {
     resp.metadata.recursion_desired = request.metadata.recursion_desired;
     resp.metadata.checking_disabled = request.metadata.checking_disabled;
     resp.metadata.response_code = rcode;
-    resp.queries = request.queries.clone();
+    resp.queries.clone_from(&request.queries);
 }
 
 pub fn empty_answer(request: &Message) -> Message {

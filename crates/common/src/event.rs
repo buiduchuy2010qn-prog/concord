@@ -249,6 +249,12 @@ pub trait EventSink: Send + Sync {
         self.enabled()
     }
 
+    /// Whether any subscriber wants DNS records, which copy a whole answer to build.
+    /// Sinks that do not separate topics inherit [`enabled`](Self::enabled).
+    fn wants_dns(&self) -> bool {
+        self.enabled()
+    }
+
     /// Whether the event was queued. A report of cumulative totals retries when it
     /// was not, and so must not count itself as delivered.
     fn offer(&self, event: CoreEvent) -> bool {

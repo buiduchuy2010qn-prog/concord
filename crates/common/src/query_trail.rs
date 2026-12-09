@@ -1,6 +1,8 @@
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
+use futures_util::future::FutureExt as _;
+
 use crate::sync::lock;
 
 type Trail = Option<Arc<Mutex<Vec<u64>>>>;
@@ -11,11 +13,12 @@ tokio::task_local! {
 
 /// Runs `task` and returns the ids of the DNS records that answered the lookups it made for
 /// the connection, in the order they were noted and without repeats.
-pub async fn traced<F: Future>(task: F) -> (F::Output, Vec<u64>) {
+// Not an `async fn`, which would hold `task` twice.
+pub fn traced<F: Future>(task: F) -> impl Future<Output = (F::Output, Vec<u64>)> {
     let trail = Arc::new(Mutex::new(Vec::new()));
-    let output = TRAIL.scope(Some(trail.clone()), task).await;
-    let ids = std::mem::take(&mut *lock(&trail));
-    (output, ids)
+    TRAIL
+        .scope(Some(trail.clone()), task)
+        .map(move |output| (output, std::mem::take(&mut *lock(&trail))))
 }
 
 pub fn note_query(id: u64) {

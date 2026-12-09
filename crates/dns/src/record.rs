@@ -35,6 +35,11 @@ impl Trace {
         if !events.enabled() {
             return None;
         }
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        // The id is still the caller's: connections name the queries behind them by it.
+        if !events.wants_dns() {
+            return Some(id);
+        }
         let mut domain = self.query.name.to_ascii();
         if domain.ends_with('.') {
             domain.pop();
@@ -47,7 +52,6 @@ impl Trace {
             ),
             Err(err) => (Vec::new(), String::new(), err.to_string()),
         };
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         events.publish(CoreEvent::Dns(DnsRecord {
             id,
             domain,
