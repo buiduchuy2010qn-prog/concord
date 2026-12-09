@@ -15,7 +15,9 @@ use concord_common::sync::lock;
 use concord_common::{
     Address, BoxStream, FlowHandler, FlowMeta, InboundKind, Tasks, UdpFlow, UdpPayload, UdpReply,
 };
-use concord_inbound::{Cidr, ListenSpec, ListenerKind, Listeners, TproxyDatagram, Transparent};
+use concord_inbound::{
+    Cidr, ListenSpec, ListenerId, ListenerKind, Listeners, TproxyDatagram, Transparent,
+};
 use concord_test_support::port_to_bind_later;
 use socket2::Socket;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -159,7 +161,7 @@ async fn a_bind_conflict_is_reported_and_the_other_ports_stay_up() {
     let fake = Fake::echo();
     let errors = open(&listeners, &spec, fake.clone()).await;
     assert_eq!(errors.len(), 1, "{errors:?}");
-    assert_eq!(errors[0].kind(), Some(ListenerKind::Http));
+    assert_eq!(errors[0].id, ListenerId::Global(ListenerKind::Http));
     assert_eq!(errors[0].source.kind(), io::ErrorKind::AddrInUse);
     assert!(errors[0].to_string().starts_with("Start HTTP server error"));
 
@@ -288,8 +290,11 @@ async fn redir_and_tproxy_without_platform_support_are_reported() {
             Tasks::current(Default::default(), Default::default()),
         )
         .await;
-    let kinds: Vec<_> = errors.iter().filter_map(|error| error.kind()).collect();
-    assert_eq!(kinds, [ListenerKind::Redir, ListenerKind::TProxy]);
+    let failed: Vec<_> = errors.iter().map(|error| error.id.clone()).collect();
+    assert_eq!(
+        failed,
+        [ListenerKind::Redir, ListenerKind::TProxy].map(ListenerId::Global)
+    );
     assert_eq!(errors[0].source.kind(), io::ErrorKind::Unsupported);
     assert_eq!(listeners.bound().await.len(), 1);
 }

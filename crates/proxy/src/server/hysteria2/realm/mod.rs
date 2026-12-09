@@ -58,7 +58,7 @@ impl RealmConfig {
     ) -> Result<Arc<Self>, ServerError> {
         let r = &cfg.realm;
         let target = parse_target(&r.server_url)
-            .map_err(|err| ServerError::Invalid(format!("realm-opts: {err}")))?;
+            .map_err(|_| ServerError::Invalid("realm-opts: invalid server-url".to_owned()))?;
         let tls = build_tls(r, env.home, env.trust)?;
         Ok(Arc::new(RealmConfig {
             target,

@@ -1,4 +1,5 @@
 use super::*;
+use concord_engine::Service;
 
 async fn closed(port: u16) -> bool {
     TcpStream::connect((Ipv4Addr::LOCALHOST, port))
@@ -34,6 +35,104 @@ async fn profile_listeners_and_tunnels_open_and_close_with_the_listeners() {
         closed(side).await && closed(tunnel).await,
         "stop left a profile inbound open"
     );
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_profile_listener_that_does_not_start_is_a_fault_until_it_does_or_is_removed() {
+    let echo = tcp_echo().await;
+    let held = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let held_by_tunnel = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let busy = held.local_addr().unwrap();
+    let tunnel = held_by_tunnel.local_addr().unwrap();
+    let (side, bare) = (port_to_bind_later(), port_to_bind_later());
+    let kept = format!(
+        "  - {{name: busy, type: socks, listen: 127.0.0.1, port: {}}}\n  - {{name: side, type: mixed, listen: 127.0.0.1, port: {side}}}\n",
+        busy.port()
+    );
+    let failing = format!(
+        "listeners:\n{kept}  - {{name: bare, type: trojan, listen: 127.0.0.1, port: {bare}, users: [{{username: u, password: p}}], certificate: ./absent.crt, private-key: ./absent.key}}\ntunnels:\n  - tcp,{tunnel},{echo}\nrules:\n  - MATCH,DIRECT\n"
+    );
+    let rig = Rig::new();
+    let faults = || -> Vec<(Service, String, std::io::ErrorKind)> {
+        rig.engine
+            .faults()
+            .into_iter()
+            .map(|fault| (fault.service, fault.address, fault.kind))
+            .collect()
+    };
+    let named = |name: &str| Service::Listener(name.into());
+    let busy_fault = (
+        named("busy"),
+        busy.to_string(),
+        std::io::ErrorKind::AddrInUse,
+    );
+    let tunnel_fault = (named(""), tunnel.to_string(), std::io::ErrorKind::AddrInUse);
+    let bare_fault = (
+        named("bare"),
+        format!("127.0.0.1:{bare}"),
+        std::io::ErrorKind::Other,
+    );
+    let all = [busy_fault, tunnel_fault.clone(), bare_fault.clone()];
+
+    rig.apply(&failing).await.unwrap();
+    assert_eq!(faults(), []);
+    rig.engine.start_listeners().await;
+    assert_eq!(faults(), all);
+    let mut through_side = socks_connect(side, echo).await.unwrap();
+    round_trip(&mut through_side).await;
+
+    rig.apply(&failing).await.unwrap();
+    assert_eq!(faults(), all, "a reload tries each again");
+
+    drop(held);
+    rig.apply(&failing).await.unwrap();
+    assert_eq!(faults(), [tunnel_fault, bare_fault]);
+    let mut through_busy = socks_connect(busy.port(), echo).await.unwrap();
+    round_trip(&mut through_busy).await;
+
+    rig.apply(&format!("listeners:\n{kept}rules:\n  - MATCH,DIRECT\n"))
+        .await
+        .unwrap();
+    assert_eq!(faults(), []);
+
+    rig.apply(&failing).await.unwrap();
+    assert_eq!(faults().len(), 2);
+    rig.engine.stop_listeners().await;
+    assert_eq!(faults(), []);
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_default_listener_that_does_not_start_is_named_by_its_top_level_key() {
+    let hold = || std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let (held_ss, held_vmess) = (hold(), hold());
+    let ss = held_ss.local_addr().unwrap();
+    let vmess = held_vmess.local_addr().unwrap();
+    let tuic = port_to_bind_later();
+    let rig = Rig::new();
+    rig.apply(&format!(
+        "ss-config: ss://aes-128-gcm:pw@{ss}\nvmess-config: vmess://u:b831381d-6324-4d53-ad4f-8cda48b30811@{vmess}\ntuic-server: {{enable: true, listen: '127.0.0.1:{tuic}', token: [t], certificate: ./absent.crt, private-key: ./absent.key}}\nrules:\n  - MATCH,DIRECT\n"
+    ))
+    .await
+    .unwrap();
+    rig.engine.start_listeners().await;
+
+    let faults: Vec<_> = rig
+        .engine
+        .faults()
+        .into_iter()
+        .map(|fault| (fault.service, fault.address))
+        .collect();
+    assert_eq!(faults.len(), 3, "{faults:?}");
+    for (key, address) in [
+        ("ss-config", ss.to_string()),
+        ("vmess-config", vmess.to_string()),
+        ("tuic-server", format!("127.0.0.1:{tuic}")),
+    ] {
+        let expected = (Service::Listener(key.into()), address);
+        assert!(faults.contains(&expected), "{expected:?} not in {faults:?}");
+    }
     rig.engine.shutdown().await;
 }
 
@@ -420,6 +519,10 @@ async fn serves_a_concord_client(
 #[cfg(feature = "server")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_quic_listener_whose_obfuscation_changes_serves_the_new_key_after_a_reload() {
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::ERROR)
+        .with_test_writer()
+        .try_init();
     let tcp = tcp_echo().await;
     let port = port_to_bind_later();
     let rig = Rig::new();
@@ -431,17 +534,52 @@ async fn a_quic_listener_whose_obfuscation_changes_serves_the_new_key_after_a_re
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         rig.apply(&profile("first")).await.unwrap();
         rig.engine.start_listeners().await;
-        let mut open = socks_connect(rig.mixed, tcp).await.unwrap();
-        round_trip(&mut open).await;
+        let open = echoed(&rig, tcp)
+            .await
+            .unwrap_or_else(|err| panic!("before the reload: {err}\n{}", flows(&rig)));
 
         rig.apply(&profile("second")).await.unwrap();
-        let mut stream = socks_connect(rig.mixed, tcp).await.unwrap();
-        round_trip(&mut stream).await;
+        echoed(&rig, tcp)
+            .await
+            .unwrap_or_else(|err| panic!("after the reload: {err}\n{}", flows(&rig)));
         drop(open);
     })
     .await
     .expect("the reloaded listener serves the new key");
     rig.engine.shutdown().await;
+}
+
+#[cfg(feature = "server")]
+async fn echoed(rig: &Rig, target: SocketAddr) -> std::io::Result<TcpStream> {
+    let mut stream = socks_connect(rig.mixed, target).await?;
+    stream.write_all(b"ping").await?;
+    let mut buf = [0u8; 4];
+    timeout(PATIENCE, stream.read_exact(&mut buf))
+        .await
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+    if &buf != b"ping" {
+        return Err(std::io::Error::other(format!("echoed {buf:?}")));
+    }
+    Ok(stream)
+}
+
+/// Every flow the rig has listed, a failed dial among them, and how each ended.
+#[cfg(feature = "server")]
+fn flows(rig: &Rig) -> String {
+    lock(&rig.events.seen)
+        .iter()
+        .filter_map(|event| match event {
+            CoreEvent::Request(record) => Some(format!(
+                "{} -> {:?}: dial {:?}, end {:?}",
+                record.meta.inbound.name,
+                record.chains,
+                record.failure.get(),
+                record.end(),
+            )),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// A TLS 1.3 echo server, so that a Vision flow to it hands both directions to the socket,

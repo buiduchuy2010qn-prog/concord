@@ -336,10 +336,12 @@ impl ListenerRuntime {
                     running.entry(want.id.clone()).or_default().push(port);
                 }
                 Err(err) => {
-                    let error =
-                        ListenError::new(want.id.clone(), &want.label, describe(&key.bind), err);
-                    tracing::error!("{error}");
-                    errors.push(error);
+                    errors.push(ListenError::new(
+                        want.id.clone(),
+                        &want.label,
+                        describe(&key.bind),
+                        err,
+                    ));
                 }
             }
         }

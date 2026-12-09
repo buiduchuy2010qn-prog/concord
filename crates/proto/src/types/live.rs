@@ -373,6 +373,10 @@ dto! {
 
     pub struct ServiceFault {
         pub service: FaultService,
+        /// The name of a `listener` fault's listener, or the top-level key that opens it;
+        /// absent for a tunnel.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pub name: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         pub address: String,
         pub reason: FaultReason,
@@ -443,6 +447,7 @@ pub enum FaultService {
     Tun,
     Dns,
     Mesh,
+    Listener,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

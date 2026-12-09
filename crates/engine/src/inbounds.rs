@@ -1,6 +1,7 @@
 //! A profile's `listeners`, `tunnels`, `ss-config` and `vmess-config`, built into the
 //! listeners `concord-inbound` runs.
 
+use std::io;
 use std::sync::Arc;
 
 use concord_common::{Address, Special};
@@ -10,6 +11,8 @@ use concord_config::listener::{
     InboundDefs, ListenerDef, ListenerKind as Def, ProxyServer, ProxyUsers, TunnelDef,
 };
 use concord_inbound::{ListenerId, NamedListener, ProxyAuth, Service};
+
+use crate::faults::ServiceFault;
 
 #[cfg(feature = "server")]
 pub(crate) type Carried = concord_proxy::server::Carried;
@@ -25,13 +28,17 @@ pub(crate) struct BuildEnv<'a> {
     pub trust: &'a Arc<concord_tls::TrustStore>,
 }
 
-/// A listener that cannot be built is left closed and logged, as mihomo logs one that
-/// fails to start.
+#[derive(Default)]
+pub(crate) struct Inbounds {
+    pub listeners: Vec<NamedListener>,
+    pub unbuilt: Vec<ServiceFault>,
+}
+
 pub(crate) fn build(
     defs: &InboundDefs,
     #[cfg(feature = "server")] env: &mut BuildEnv<'_>,
-) -> Vec<NamedListener> {
-    let mut built = Vec::new();
+) -> Inbounds {
+    let mut built = Inbounds::default();
     #[cfg(feature = "server")]
     for skipped in &defs.skipped {
         let id = match skipped {
@@ -52,7 +59,7 @@ pub(crate) fn build(
         #[cfg(not(feature = "server"))]
         let service = service(def);
         match service {
-            Ok(service) => built.push(NamedListener {
+            Ok(service) => built.listeners.push(NamedListener {
                 id,
                 name: Arc::from(def.name.as_str()),
                 label: format!("{} {}", def.kind.type_name(), def.name),
@@ -61,12 +68,22 @@ pub(crate) fn build(
                 special: special(def.proxy.as_deref(), def.rule.as_deref()),
                 service,
             }),
-            Err(reason) => tracing::warn!("listener {} is not started: {reason}", def.name),
+            Err(reason) => {
+                let message = format!("listener {} is not started: {reason}", def.name);
+                tracing::warn!("{message}");
+                let address = def.binds.addrs().first().map(ToString::to_string);
+                built.unbuilt.push(ServiceFault::listener(
+                    &id,
+                    address.unwrap_or_default(),
+                    io::ErrorKind::Other,
+                    message,
+                ));
+            }
         }
     }
     for tunnel in &defs.tunnels {
         let key = tunnel_key(tunnel);
-        built.push(NamedListener {
+        built.listeners.push(NamedListener {
             id: ListenerId::Tunnel(Arc::from(key.as_str())),
             name: Arc::from(""),
             label: format!("Tunnel {key}"),

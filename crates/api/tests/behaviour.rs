@@ -760,6 +760,35 @@ async fn a_port_that_cannot_be_bound_is_a_fault_in_the_engine_state_until_it_bin
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_engine_state_names_the_profile_listener_that_cannot_be_bound() {
+    let rig = Rig::new().await;
+    let taken = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = taken.local_addr().unwrap().port();
+    rig.write_config(&format!(
+        "listeners:\n  - {{name: busy, type: socks, listen: 127.0.0.1, port: {port}}}\nrules:\n  - MATCH,DIRECT\n"
+    ));
+    rig.apply().await.unwrap();
+    rig.control.engine_start(Empty::default()).await.unwrap();
+    let watch = rig
+        .control
+        .engine_state(EngineStateParams::default())
+        .await
+        .unwrap();
+    let status = watch.snapshot.unwrap();
+    assert_eq!(status.state, EngineState::Running);
+    let [fault] = status.faults.as_slice() else {
+        panic!("{:?}", status.faults);
+    };
+    let wire = serde_json::to_value(fault).unwrap();
+    assert_eq!(wire["service"], "listener");
+    assert_eq!(wire["name"], "busy");
+    assert_eq!(wire["address"], format!("127.0.0.1:{port}"));
+    assert_eq!(wire["reason"], "address_in_use");
+    rig.control.engine_stop(Empty::default()).await.unwrap();
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_engine_state_stream_reports_each_step_the_core_takes() {
     let (control, _engine, _bus) = parts();
     let dir = tempfile::tempdir().unwrap();

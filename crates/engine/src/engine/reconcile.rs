@@ -102,7 +102,7 @@ impl Engine {
             .listeners
             .reconcile_with(
                 &spec,
-                applied.inbounds.clone(),
+                applied.inbounds.listeners.clone(),
                 handler,
                 applied.inbound_tls.clone(),
                 self.shared.proxy_tasks.tasks(),
@@ -111,8 +111,19 @@ impl Engine {
         for error in &errors {
             tracing::error!("{error}");
         }
-        self.faults
-            .set_listeners(errors.iter().filter_map(ServiceFault::listener).collect());
+        let failed = errors.iter().map(|error| {
+            ServiceFault::listener(
+                &error.id,
+                error.addr.clone(),
+                error.source.kind(),
+                error.to_string(),
+            )
+        });
+        self.faults.set_listeners(
+            failed
+                .chain(applied.inbounds.unbuilt.iter().cloned())
+                .collect(),
+        );
         if !self.shared.android {
             self.reconcile_tun(applied).await;
         }

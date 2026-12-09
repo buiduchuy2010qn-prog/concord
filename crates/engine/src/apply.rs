@@ -255,7 +255,7 @@ pub(crate) struct Applied {
     pub store_fake_ip: bool,
     pub sniffing: bool,
     pub fell_back: bool,
-    pub inbounds: Vec<concord_inbound::NamedListener>,
+    pub inbounds: crate::inbounds::Inbounds,
     pub inbound_tls: Option<Arc<dyn concord_inbound::TlsDialer>>,
     pub mesh: Option<concord_mesh::TailscaleSpec>,
     pub stop: CancellationToken,
@@ -566,10 +566,7 @@ fn build_inbounds(
     trust: &Arc<TrustStore>,
     dns: Arc<Resolver>,
     inbounds: &concord_config::listener::InboundDefs,
-) -> (
-    Vec<concord_inbound::NamedListener>,
-    crate::inbounds::Carried,
-) {
+) -> (crate::inbounds::Inbounds, crate::inbounds::Carried) {
     let resolver: Arc<dyn concord_common::HostResolver> = dns;
     let proxy_tasks = shared.proxy_tasks.tasks();
     let none = crate::inbounds::Carried::default();

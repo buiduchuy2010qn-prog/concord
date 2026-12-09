@@ -111,17 +111,24 @@ pub fn log_level(level: EngineLevel) -> LogLevel {
 }
 
 pub fn fault(fault: concord_engine::ServiceFault) -> ServiceFault {
+    let mut name = String::new();
+    let service = match fault.service {
+        Service::Mixed => FaultService::Mixed,
+        Service::Http => FaultService::Http,
+        Service::Socks => FaultService::Socks,
+        Service::Redir => FaultService::Redir,
+        Service::TProxy => FaultService::Tproxy,
+        Service::Tun => FaultService::Tun,
+        Service::Dns => FaultService::Dns,
+        Service::Mesh => FaultService::Mesh,
+        Service::Listener(listener) => {
+            name = listener.to_string();
+            FaultService::Listener
+        }
+    };
     ServiceFault {
-        service: match fault.service {
-            Service::Mixed => FaultService::Mixed,
-            Service::Http => FaultService::Http,
-            Service::Socks => FaultService::Socks,
-            Service::Redir => FaultService::Redir,
-            Service::TProxy => FaultService::Tproxy,
-            Service::Tun => FaultService::Tun,
-            Service::Dns => FaultService::Dns,
-            Service::Mesh => FaultService::Mesh,
-        },
+        service,
+        name,
         address: fault.address,
         reason: match fault.kind {
             io::ErrorKind::AddrInUse => FaultReason::AddressInUse,

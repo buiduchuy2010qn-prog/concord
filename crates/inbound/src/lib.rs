@@ -101,12 +101,4 @@ impl ListenError {
             source,
         }
     }
-
-    /// The global port that failed, when it was one.
-    pub fn kind(&self) -> Option<ListenerKind> {
-        match self.id {
-            ListenerId::Global(kind) => Some(kind),
-            _ => None,
-        }
-    }
 }

@@ -1,10 +1,10 @@
 use std::io;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use concord_common::sync::lock;
-use concord_inbound::{ListenError, ListenerKind};
+use concord_inbound::{ListenerId, ListenerKind};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Service {
     Mixed,
     Http,
@@ -14,6 +14,9 @@ pub enum Service {
     Tun,
     Dns,
     Mesh,
+    /// A profile's listener, by its name or the top-level key that opens it; a tunnel has
+    /// neither, and the name is empty.
+    Listener(Arc<str>),
 }
 
 /// A service the engine was asked to run and could not start.
@@ -26,26 +29,32 @@ pub struct ServiceFault {
 }
 
 impl ServiceFault {
-    /// Only the global ports are faults the host is told of; a profile listener that does
-    /// not start is logged, as mihomo logs it.
-    pub(crate) fn listener(error: &ListenError) -> Option<Self> {
-        let service = match error.kind()? {
-            ListenerKind::Mixed => Service::Mixed,
-            ListenerKind::Http => Service::Http,
-            ListenerKind::Socks => Service::Socks,
-            ListenerKind::Redir => Service::Redir,
-            ListenerKind::TProxy => Service::TProxy,
+    /// mihomo only logs a profile listener that does not start (`listener/listener.go:640`
+    /// at `3c0d10a5`); the host is told of it too, since its user sees faults and not the log.
+    pub(crate) fn listener(
+        id: &ListenerId,
+        address: String,
+        kind: io::ErrorKind,
+        message: String,
+    ) -> Self {
+        let service = match id {
+            ListenerId::Global(ListenerKind::Mixed) => Service::Mixed,
+            ListenerId::Global(ListenerKind::Http) => Service::Http,
+            ListenerId::Global(ListenerKind::Socks) => Service::Socks,
+            ListenerId::Global(ListenerKind::Redir) => Service::Redir,
+            ListenerId::Global(ListenerKind::TProxy) => Service::TProxy,
+            ListenerId::Named(name) => Service::Listener(name.clone()),
+            ListenerId::Default(key) => Service::Listener(Arc::from(*key)),
+            ListenerId::Tunnel(_) => Service::Listener(Arc::from("")),
         };
-        Some(ServiceFault {
+        ServiceFault {
             service,
-            address: error.addr.clone(),
-            kind: error.source.kind(),
-            message: error.to_string(),
-        })
+            address,
+            kind,
+            message,
+        }
     }
-}
 
-impl ServiceFault {
     pub(crate) fn mesh(reason: String) -> Self {
         ServiceFault {
             service: Service::Mesh,

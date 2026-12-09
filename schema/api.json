@@ -1236,6 +1236,10 @@
         "service": {
           "$ref": "#/$defs/FaultService"
         },
+        "name": {
+          "type": "string",
+          "description": "The name of a `listener` fault's listener, or the top-level key that opens it;\nabsent for a tunnel."
+        },
         "address": {
           "type": "string"
         },
@@ -1262,7 +1266,8 @@
         "tproxy",
         "tun",
         "dns",
-        "mesh"
+        "mesh",
+        "listener"
       ]
     },
     "FaultReason": {
