@@ -116,6 +116,20 @@ impl NodeState {
         f / (s + 1.0) * t_fail_ms
     }
 
+    /// `(a, b)` with `penalty_ms` at `half_life * log2(u)` past `now` equal to `a / (b + u)`.
+    pub fn curve(&self, now: Stamp, half_life: Duration) -> (f64, f64) {
+        let Some(t_fail_ms) = self.t_fail_ms.filter(|&t| t != 0.0 && self.failures != 0.0) else {
+            return (0.0, 0.0);
+        };
+        let k = decay_factor(now.since(&self.counted_at), half_life);
+        (self.failures * k * t_fail_ms, self.successes * k)
+    }
+
+    /// Whether a success would move the penalty: without failures it is 0 whatever the successes.
+    pub fn penalized(&self) -> bool {
+        self.failures != 0.0
+    }
+
     pub fn ejection(&self, now: Stamp) -> (bool, Duration) {
         let Some((at, span)) = self.eject else {
             return (false, Duration::ZERO);

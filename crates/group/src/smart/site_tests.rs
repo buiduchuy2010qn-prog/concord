@@ -3,7 +3,7 @@ use std::time::Duration;
 use tokio::time::advance;
 
 use super::tests::{
-    A, B, C, at, base, cands, eject, names, pair, penalty, pick, settings, state, timeout,
+    A, B, C, at, base, booked, cands, eject, names, pair, penalty, pick, settings, state, timeout,
 };
 use super::*;
 
@@ -140,7 +140,7 @@ fn a_refused_connect_is_booked_once_without_a_test() {
         Duration::from_millis(3),
         false,
     );
-    assert_eq!(actions, Actions::default());
+    assert_eq!(actions, booked());
     assert!(penalty(&state, "a", t0) > 0.0);
 }
 
@@ -299,7 +299,7 @@ fn failures_on_two_distinct_sites_without_a_success_count_against_the_node() {
         "the same site twice is one site"
     );
 
-    assert_eq!(target_refused(&state, t0, "a", "y"), Actions::default());
+    assert_eq!(target_refused(&state, t0, "a", "y"), booked());
     assert!(
         penalty(&state, "a", t0) > 0.0,
         "the second site books one failure"

@@ -50,6 +50,9 @@ impl Outbounds {
                         .group(name)
                         .is_some_and(|group| group.is_selectable() && group.restore_pick(proxy))
             }));
+        if self.groups().iter().any(|group| group.is_smart()) {
+            self.shared.request_refresh();
+        }
         self.refresh_picks();
     }
 
@@ -98,6 +101,11 @@ impl Outbounds {
                 probing = Some(store.probing(target.name()));
             }
             store.set(group, proxy);
+        }
+        // A pin moves when a smart group next changes by itself. Woken here, the background refresher still
+        // looks again when the caller drops the request before `settle_selection`.
+        if target.is_smart() {
+            self.shared.request_refresh();
         }
         Ok(Staged {
             target,

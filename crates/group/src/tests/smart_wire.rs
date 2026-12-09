@@ -456,3 +456,17 @@ proxy-groups:
     rig.out.provider("b").unwrap().health_check(&rig.out).await;
     assert_eq!(state.held().0, 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_test_of_a_member_moves_the_group_off_it() {
+    let rig = Rig::new(&config());
+    delays(&rig, &[("a", 100), ("b", 200), ("c", 300)]).await;
+    let group = rig.out.group("s").unwrap();
+    let flow = Rig::flow("example.com");
+    assert_eq!(group.now(&flow), "a");
+    rig.book.get("a").fail.store(true, Ordering::SeqCst);
+    rig.test("a").await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(group.now(&flow), "b");
+    assert_eq!(rig.leaf_at("s", "new.org"), "b");
+}

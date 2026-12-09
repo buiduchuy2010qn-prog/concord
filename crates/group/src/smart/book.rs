@@ -371,6 +371,7 @@ impl Book {
         settings: &Settings,
         actions: &mut Actions,
     ) {
+        actions.refresh = true;
         if self.node_mut(node, now).failure(now, elapsed, settings) {
             actions.add_probe(node);
         }
@@ -393,13 +394,24 @@ impl Book {
         self.sites.register(flow.site, flow.node, flow.id, now, now);
     }
 
-    pub fn flow_answered(&mut self, flow: &FlowRef<'_>, now: Stamp, settings: &Settings) {
-        self.node_mut(flow.node, now)
-            .success(now, settings.half_life, true);
+    /// Asks for a refresh when the node has failures for the success to weigh against.
+    pub fn flow_answered(
+        &mut self,
+        flow: &FlowRef<'_>,
+        now: Stamp,
+        settings: &Settings,
+    ) -> Actions {
+        let node = self.node_mut(flow.node, now);
+        let refresh = node.penalized();
+        node.success(now, settings.half_life, true);
         self.sites.unregister(flow.site, flow.id, now);
         if let Some(upload) = flow.upload_at {
             self.sites
                 .observe(flow.site, flow.node, now.since(&upload), now);
+        }
+        Actions {
+            refresh,
+            ..Actions::default()
         }
     }
 
@@ -415,8 +427,7 @@ impl Book {
             return Actions::default();
         }
         if end.download > 0 {
-            self.flow_answered(flow, now, settings);
-            return Actions::default();
+            return self.flow_answered(flow, now, settings);
         }
         let judged = self.sites.unregister(flow.site, flow.id, now);
         let (true, Some(false), Some(upload)) = (flow.tls, judged, flow.upload_at) else {

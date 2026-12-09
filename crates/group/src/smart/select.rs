@@ -269,3 +269,118 @@ pub(super) fn site_choice(
         .or(current)
         .unwrap_or(global)
 }
+
+/// A live member's score from now on: `base + a / (b + u)`, with `u = 2^(dt / half_life)` (1 now). A penalty
+/// `F / (S + 1) * T` whose counts both decay by `2^(-dt / half_life)` has this form.
+#[derive(Clone, Copy)]
+struct Curve {
+    index: usize,
+    base: f64,
+    a: f64,
+    b: f64,
+}
+
+impl Curve {
+    fn now(&self) -> f64 {
+        self.base + self.a / (self.b + 1.0)
+    }
+}
+
+/// The least `u >= 1` at which `x - y` reaches `gap`. Multiplying out the two denominators, both positive,
+/// leaves a quadratic in `u`.
+fn meets(x: &Curve, y: &Curve, gap: f64) -> Option<f64> {
+    let d = x.base - y.base - gap;
+    let (qa, qb, qc) = (
+        d,
+        d * (x.b + y.b) + x.a - y.a,
+        d * x.b * y.b + x.a * y.b - y.a * x.b,
+    );
+    let roots = if qa == 0.0 {
+        [(qb != 0.0).then(|| -qc / qb), None]
+    } else {
+        let disc = qb * qb - 4.0 * qa * qc;
+        if disc < 0.0 {
+            return None;
+        }
+        let q = -0.5 * (qb + qb.signum() * disc.sqrt());
+        [Some(q / qa), (q != 0.0).then(|| qc / q)]
+    };
+    roots
+        .into_iter()
+        .flatten()
+        .filter(|u| *u >= 1.0)
+        .min_by(f64::total_cmp)
+}
+
+/// The `u` at which the choice among `live` first changes: with `previous` kept, when another member gets more
+/// than `tolerance` below it; otherwise when another gets below the best, or `previous` comes back within
+/// `tolerance` of it. Before then the order these depend on cannot change.
+fn crossing(live: &[Curve], previous: Option<&Curve>, tolerance: f64) -> Option<f64> {
+    let best = live.iter().fold(None::<&Curve>, |best, curve| match best {
+        Some(best) if best.now() <= curve.now() => Some(best),
+        _ => Some(curve),
+    })?;
+    match previous {
+        Some(kept) if kept.now() <= best.now() + tolerance => live
+            .iter()
+            .filter(|other| other.index != kept.index)
+            .filter_map(|other| meets(kept, other, tolerance))
+            .min_by(f64::total_cmp),
+        _ => live
+            .iter()
+            .filter(|other| other.index != best.index)
+            .filter_map(|other| meets(other, best, 0.0))
+            .chain(previous.and_then(|previous| meets(previous, best, tolerance)))
+            .min_by(f64::total_cmp),
+    }
+}
+
+/// How long until `summarize` (with `previous` and no site) or a live pin can give another member with nothing
+/// but time passing. See `SmartState::next_change`.
+pub(super) fn next_change(
+    nodes: &IndexMap<Arc<str>, NodeState>,
+    now: Stamp,
+    candidates: &CandidateView<'_>,
+    half_life: Duration,
+    previous: Option<&str>,
+    tolerance: f64,
+    pin: Option<usize>,
+) -> Option<Duration> {
+    let mut soonest: Option<Duration> = None;
+    let mut live = Vec::new();
+    let mut kept = None;
+    let mut previous_seen = false;
+    for index in 0..candidates.len() {
+        let Some((name, base)) = candidates.get(index) else {
+            continue;
+        };
+        let state = state_of(nodes, index, name).0;
+        let (ejected, left) = state.map_or((false, Duration::ZERO), |s| s.ejection(now));
+        if ejected {
+            soonest = Some(soonest.map_or(left, |least| least.min(left)));
+            continue;
+        }
+        if pin == Some(index) {
+            return None;
+        }
+        let first_previous = !previous_seen && previous == Some(&**name);
+        previous_seen |= first_previous;
+        let Some(base) = base else {
+            continue;
+        };
+        let (a, b) = state.map_or((0.0, 0.0), |s| s.curve(now, half_life));
+        let curve = Curve { index, base, a, b };
+        if first_previous {
+            kept = Some(curve);
+        }
+        live.push(curve);
+    }
+    let decayed = (!half_life.is_zero())
+        .then(|| crossing(&live, kept.as_ref(), tolerance))
+        .flatten()
+        .and_then(|u| Duration::try_from_secs_f64(half_life.as_secs_f64() * u.log2()).ok());
+    match (soonest, decayed) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}

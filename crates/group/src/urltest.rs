@@ -97,6 +97,7 @@ impl DelayTest {
                 }
             }
         }
+        let epochs = outbounds.smart_epochs();
         let outcome = outbounds
             .url_test_node(
                 &node,
@@ -106,6 +107,8 @@ impl DelayTest {
                 history,
             )
             .await;
+        let answer = answered(&node, &self.url, outcome);
+        outbounds.feed_smart(&self.url, &[(&node, answer)], &epochs);
         outbounds.shared.request_refresh();
         result.value = outcome.value();
         result

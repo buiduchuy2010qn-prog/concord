@@ -16,6 +16,8 @@ mod site_tests;
 mod stamp;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod timeline_tests;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -321,8 +323,9 @@ impl SmartState {
         for (name, ok) in results {
             if *ok {
                 book.answered_test(name);
-                book.node_mut(name, now)
-                    .probe_success(now, settings.half_life);
+                let node = book.node_mut(name, now);
+                actions.refresh |= node.penalized();
+                node.probe_success(now, settings.half_life);
             } else {
                 book.node_failure(now, name, settings.probe_timeout, settings, &mut actions);
             }
@@ -363,8 +366,30 @@ impl SmartState {
         book.reset();
         Actions {
             probe_all: true,
+            refresh: true,
             ..Actions::default()
         }
+    }
+
+    /// How long until the choice a read-only pick without a site makes can change with time alone: the soonest
+    /// end of an ejection, or the first time decaying penalties carry another member past the chosen one. `None`
+    /// when only evidence, a test or a member change can change it.
+    pub fn next_change(
+        &self,
+        now: Stamp,
+        candidates: &CandidateView<'_>,
+        pin: Option<&str>,
+    ) -> Option<Duration> {
+        let book = lock(&self.book);
+        select::next_change(
+            &book.nodes,
+            now,
+            candidates,
+            self.settings.half_life,
+            book.default.as_deref(),
+            f64::from(self.settings.tolerance_ms),
+            pin.and_then(|pin| candidates.index_of(pin)),
+        )
     }
 
     /// The time one connect attempt through `node` is given: its connect time's RFC 6298 retransmission timeout,
@@ -450,8 +475,10 @@ impl SmartState {
         lock(&self.book).flow_uploaded(flow, now);
     }
 
-    pub(super) fn flow_answered(&self, flow: &flow::FlowRef<'_>, now: Stamp) {
-        lock(&self.book).flow_answered(flow, now, &self.settings);
+    pub(super) fn flow_answered(&self, flow: &flow::FlowRef<'_>, now: Stamp) -> Actions {
+        let mut book = lock(&self.book);
+        let actions = book.flow_answered(flow, now, &self.settings);
+        book.finish(actions)
     }
 
     pub(super) fn flow_ended(

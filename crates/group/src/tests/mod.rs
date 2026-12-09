@@ -1,3 +1,4 @@
+mod allocations;
 mod build;
 mod delays;
 mod dialing;
@@ -6,6 +7,7 @@ mod providers;
 mod public_suffix;
 mod selection_alg;
 mod smart;
+mod smart_clock;
 mod smart_wire;
 mod views;
 

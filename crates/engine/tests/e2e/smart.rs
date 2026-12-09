@@ -278,3 +278,155 @@ async fn a_smart_group_redials_up_to_five_members() {
     assert_eq!(carried(&seen, echo), 1, "the sixth member is not tried");
     rig.engine.shutdown().await;
 }
+
+/// A SOCKS5 node on a fixed port that can be closed, refusing every connect, and opened again. A named target
+/// goes to `echo` at once; an address, which is what the group's tests reach, is answered after `test_delay`.
+struct Switched {
+    port: u16,
+    echo: SocketAddr,
+    test_delay: Duration,
+    serving: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Switched {
+    async fn new(echo: SocketAddr, test_delay: Duration) -> Arc<Switched> {
+        let node = Arc::new(Switched {
+            port: closed_port(),
+            echo,
+            test_delay,
+            serving: Mutex::new(None),
+        });
+        node.open().await;
+        node
+    }
+
+    async fn open(&self) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, self.port))
+            .await
+            .unwrap();
+        let (echo, test_delay) = (self.echo, self.test_delay);
+        let task = tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut greeting = [0u8; 2];
+                    client.read_exact(&mut greeting).await.ok()?;
+                    let mut methods = vec![0u8; usize::from(greeting[1])];
+                    client.read_exact(&mut methods).await.ok()?;
+                    client.write_all(&[5, 0]).await.ok()?;
+                    let target = read_socks_target(&mut client).await?;
+                    let to = match target.parse::<SocketAddr>() {
+                        Ok(addr) => {
+                            tokio::time::sleep(test_delay).await;
+                            addr
+                        }
+                        Err(_) => echo,
+                    };
+                    let mut remote = TcpStream::connect(to).await.ok()?;
+                    client
+                        .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                        .await
+                        .ok()?;
+                    tokio::io::copy_bidirectional(&mut client, &mut remote)
+                        .await
+                        .ok()
+                });
+            }
+        });
+        *lock(&self.serving) = Some(task);
+    }
+
+    async fn close(&self) {
+        let task = lock(&self.serving).take();
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+async fn socks_connect_name(port: u16, host: &str) -> std::io::Result<TcpStream> {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+    stream.write_all(&[5, 1, 0]).await?;
+    let mut method = [0u8; 2];
+    stream.read_exact(&mut method).await?;
+    let mut request = vec![5, 1, 0, 3, u8::try_from(host.len()).unwrap()];
+    request.extend_from_slice(host.as_bytes());
+    request.extend_from_slice(&7u16.to_be_bytes());
+    stream.write_all(&request).await?;
+    let mut reply = [0u8; 10];
+    stream.read_exact(&mut reply).await?;
+    if reply[1] != 0 {
+        return Err(std::io::Error::other(format!("socks reply {}", reply[1])));
+    }
+    Ok(stream)
+}
+
+/// The member a flow to `host` left through, with the group's `now` read while the flow is open.
+async fn exit_and_now(rig: &Rig, host: &str) -> (String, String) {
+    let mut stream = socks_connect_name(rig.mixed, host).await.unwrap();
+    round_trip(&mut stream).await;
+    let record = rig
+        .engine
+        .connections()
+        .into_iter()
+        .find(|record| format!("{:?}", record.meta.host).contains(host))
+        .expect("the flow is in the table");
+    let exit = record.chains[0].to_string();
+    (exit, rig.selected("g").unwrap_or_default())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn now_is_the_member_a_new_site_dials_first_while_a_redial_takes_another() {
+    let echo = tcp_echo().await;
+    let (server, _) = http_server(HashMap::from([("/ok", "ok".to_string())])).await;
+    let first = Switched::new(echo, Duration::ZERO).await;
+    // The test round a refusal starts waits on this member, so it books nothing before the five refusals.
+    let second = Switched::new(echo, Duration::from_secs(2)).await;
+    let rig = Rig::new();
+    let url = format!("http://{server}/ok");
+    let config = format!(
+        "proxies:\n{}{}proxy-groups:\n  - {{name: g, type: smart, proxies: [c1, c2], url: '{url}', interval: 0}}\nrules:\n  - MATCH,g\n",
+        socks("c1", first.port),
+        socks("c2", second.port),
+    );
+    rig.apply(&config).await.unwrap();
+    rig.engine.start_listeners().await;
+    for name in ["c1", "c2"] {
+        assert!(rig.engine.test_delay(name, &url, 5000).await.value > 0);
+    }
+    assert_eq!(
+        exit_and_now(&rig, "warm.com").await,
+        ("c1".into(), "c1".into())
+    );
+    first.close().await;
+    for site in ["s0.com", "s1.com", "s2.com", "s3.com"] {
+        assert_eq!(
+            exit_and_now(&rig, site).await,
+            ("c2".into(), "c1".into()),
+            "{site}: the first choice refused and the redial took the other member"
+        );
+    }
+    assert_eq!(
+        exit_and_now(&rig, "s4.com").await,
+        ("c2".into(), "c2".into()),
+        "the fifth refusal in a row ejects the first member"
+    );
+    first.open().await;
+    assert_eq!(
+        exit_and_now(&rig, "s5.com").await,
+        ("c2".into(), "c2".into())
+    );
+    let back = async {
+        while rig.selected("g").as_deref() != Some("c1") {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    timeout(Duration::from_secs(40), back)
+        .await
+        .expect("the ejection ends");
+    assert_eq!(
+        exit_and_now(&rig, "s6.com").await,
+        ("c1".into(), "c1".into())
+    );
+    rig.engine.shutdown().await;
+}

@@ -84,6 +84,14 @@ pub(super) fn timeout(state: &SmartState, now: Stamp, node: &str, corroborated: 
     )
 }
 
+/// What booking a node-level failure that ejects nothing asks for: the picks looked at again.
+pub(super) fn booked() -> Actions {
+    Actions {
+        refresh: true,
+        ..Actions::default()
+    }
+}
+
 pub(super) fn eject(state: &SmartState, now: Stamp, node: &str) -> Actions {
     let mut last = Actions::default();
     for _ in 0..5 {
@@ -136,7 +144,7 @@ fn consecutive_failures_eject_and_the_multiplier_grows_then_decays() {
     pick(&state, t0, None, &cands);
 
     for _ in 0..4 {
-        assert_eq!(timeout(&state, t0, "a", true), Actions::default());
+        assert_eq!(timeout(&state, t0, "a", true), booked());
     }
     let ejected = timeout(&state, t0, "a", true);
     assert_eq!(ejected.probe, vec![names[A].clone()]);
@@ -244,7 +252,7 @@ fn a_failure_is_held_until_arbitration_unless_corroborated() {
     pick(&state, t0, None, &cands);
 
     let direct = timeout(&state, t0, "a", true);
-    assert_eq!(direct, Actions::default());
+    assert_eq!(direct, booked());
     assert!(penalty(&state, "a", t0) > 0.0);
 
     let held = timeout(&state, t0, "b", false);
@@ -492,6 +500,6 @@ fn a_completed_dial_only_feeds_the_connect_time() {
     assert!(srtt.is_some_and(|ms| (ms - 90.0).abs() < 1e-6));
     assert_eq!(penalty(&state, "a", t0), 0.0);
     let failed = state.dial_failed(t0, "a", None, FailKind::Other, Duration::from_secs(1), true);
-    assert_eq!(failed, Actions::default());
+    assert_eq!(failed, booked());
     assert!(penalty(&state, "a", t0) > 0.0);
 }

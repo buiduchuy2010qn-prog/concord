@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -17,6 +18,7 @@ use concord_common::{
 };
 use futures_util::future::join_all;
 use serde_json::{Map, Value};
+use smallvec::SmallVec;
 use tokio_util::sync::CancellationToken;
 
 use crate::check::{self, Check};
@@ -55,6 +57,28 @@ pub enum Resolved {
     Unknown,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Chains {
+    Build,
+    Skip,
+}
+
+type Hops = SmallVec<[Arc<str>; 4]>;
+type Chain = Box<[Arc<str>]>;
+
+/// Both run from the node that dials out to the outermost group; only the node has a provider.
+fn route_chains(leaf: &Leaf, groups: Hops) -> (Chain, Chain) {
+    static NO_PROVIDER: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from(""));
+    let hops = groups.len() + 1;
+    let mut chain = Vec::with_capacity(hops);
+    chain.push(leaf.name().clone());
+    chain.extend(groups.into_iter().rev());
+    let mut provider_chain = Vec::with_capacity(hops);
+    provider_chain.push(leaf.provider().unwrap_or(&NO_PROVIDER).clone());
+    provider_chain.resize(hops, NO_PROVIDER.clone());
+    (chain.into(), provider_chain.into())
+}
+
 pub fn load_balancer_exit(group: &str) -> String {
     format!("{group:?} LoadBalance ")
 }
@@ -67,6 +91,10 @@ pub fn node_exit(info: &concord_common::OutboundInfo) -> String {
         info.addr
     )
 }
+
+/// The granularity of tokio's timer (`tokio::time::sleep`: "operates at millisecond granularity"): a smart
+/// group's next change is waited for at least this long, so a change due now is looked at once it has happened.
+const TIMER_TICK: Duration = Duration::from_millis(1);
 
 #[cfg(test)]
 std::thread_local! {
@@ -163,7 +191,7 @@ impl Outbounds {
     /// Provider nodes shadow the profile's own on a name clash.
     pub(crate) fn lookup(&self, name: &str) -> Option<Found> {
         for provider in &self.providers {
-            let snapshot = provider.nodes();
+            let snapshot = provider.current_nodes();
             if let Some(leaf) = snapshot.get(name) {
                 return Some(Found::Node(Node::Leaf(leaf.clone())));
             }
@@ -199,8 +227,25 @@ impl Outbounds {
         host: Option<&str>,
         touch: Touch,
     ) -> Resolved {
+        self.resolve_with(name, flow, host, touch, Chains::Build)
+    }
+
+    /// `resolve` that touches no health check and leaves a route's chains empty, for a caller
+    /// that only asks what a name leads to.
+    pub fn preview(&self, name: &str, flow: &FlowMeta, host: Option<&str>) -> Resolved {
+        self.resolve_with(name, flow, host, Touch::No, Chains::Skip)
+    }
+
+    fn resolve_with(
+        &self,
+        name: &str,
+        flow: &FlowMeta,
+        host: Option<&str>,
+        touch: Touch,
+        chains: Chains,
+    ) -> Resolved {
         match self.lookup(name) {
-            Some(Found::Node(node)) => self.walk(node, flow, host, touch),
+            Some(Found::Node(node)) => self.walk_with(node, flow, host, touch, chains),
             Some(Found::Ghost(ghost)) => Resolved::Rejected(Arc::from(format!(
                 "proxy {} is not supported by this core: {}",
                 ghost.name, ghost.reason
@@ -216,7 +261,18 @@ impl Outbounds {
         host: Option<&str>,
         touch: Touch,
     ) -> Resolved {
-        let mut path: Vec<Arc<str>> = Vec::new();
+        self.walk_with(start, flow, host, touch, Chains::Build)
+    }
+
+    fn walk_with(
+        &self,
+        start: Node,
+        flow: &FlowMeta,
+        host: Option<&str>,
+        touch: Touch,
+        chains: Chains,
+    ) -> Resolved {
+        let mut path = Hops::new();
         let mut exit_group = None;
         let (mut udp, mut decided) = (true, false);
         let mut node = start;
@@ -233,23 +289,22 @@ impl Outbounds {
                     if !decided {
                         udp = leaf.info().udp;
                     }
-                    let mut chain = vec![leaf.name().clone()];
-                    let mut provider_chain =
-                        vec![leaf.provider().cloned().unwrap_or_else(|| Arc::from(""))];
-                    for group in path.iter().rev() {
-                        chain.push(group.clone());
-                        provider_chain.push(Arc::from(""));
-                    }
+                    let (chain, provider_chain) = match chains {
+                        Chains::Build => route_chains(&leaf, path),
+                        Chains::Skip => Default::default(),
+                    };
                     return Resolved::Route {
                         leaf: leaf.outbound().clone(),
-                        chain: chain.into(),
-                        provider_chain: provider_chain.into(),
+                        chain,
+                        provider_chain,
                         exit_group,
                         udp,
                     };
                 }
                 Node::Group(group) => {
-                    path.push(group.name().clone());
+                    if chains == Chains::Build {
+                        path.push(group.name().clone());
+                    }
                     if !decided {
                         if group.blocks_udp() {
                             udp = false;
@@ -331,6 +386,13 @@ impl Outbounds {
         if changed {
             self.shared.route.moved();
         }
+    }
+
+    pub(crate) fn smart_due(&self) -> Option<Duration> {
+        self.groups
+            .iter()
+            .filter_map(|group| group.smart()?.next_change(group))
+            .min()
     }
 
     fn refresh_picks_into(&self, cache: &mut PickCache, force_full: bool) -> bool {
@@ -423,6 +485,7 @@ impl Outbounds {
         let weak = Arc::downgrade(self);
         let refresher_stop = stop.child_token();
         let refresher_owner = weak.clone();
+        let mut due = self.smart_due();
         self.shared.tasks.spawn(async move {
             loop {
                 let Some(outbounds) = refresher_owner.upgrade() else {
@@ -430,14 +493,24 @@ impl Outbounds {
                 };
                 let notified = outbounds.shared.clone();
                 drop(outbounds);
+                let wait = async move {
+                    match due {
+                        Some(due) => tokio::time::sleep(due.max(TIMER_TICK)).await,
+                        None => std::future::pending().await,
+                    }
+                };
                 tokio::select! {
                     _ = refresher_stop.cancelled() => return,
                     _ = notified.refresh.notified() => {}
+                    () = wait => {}
                 }
-                match refresher_owner.upgrade() {
-                    Some(outbounds) => outbounds.refresh_dirty_picks(),
-                    None => return,
-                }
+                let Some(outbounds) = refresher_owner.upgrade() else {
+                    return;
+                };
+                // Before the refresh: a change landing between the two then shows in the refresh and leaves `due`
+                // at or before now, one wake too many rather than none.
+                due = outbounds.smart_due();
+                outbounds.refresh_dirty_picks();
             }
         });
         for provider in &self.providers {

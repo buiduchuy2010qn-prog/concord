@@ -61,11 +61,12 @@ impl FlowTap {
         self.first_upload();
     }
 
-    pub fn on_download(&self) {
+    /// What the first call of a flow asks the group to do; `None` after it.
+    pub fn on_download(&self) -> Option<Actions> {
         if self.answered.load(Ordering::Relaxed) {
-            return;
+            return None;
         }
-        self.first_download();
+        self.first_download()
     }
 
     #[cold]
@@ -81,11 +82,11 @@ impl FlowTap {
     }
 
     #[cold]
-    fn first_download(&self) {
+    fn first_download(&self) -> Option<Actions> {
         if self.answered.swap(true, Ordering::Relaxed) {
-            return;
+            return None;
         }
-        self.state.flow_answered(&self.flow(), Stamp::now());
+        Some(self.state.flow_answered(&self.flow(), Stamp::now()))
     }
 
     pub fn finish(mut self, end: FlowEnd) -> Actions {
