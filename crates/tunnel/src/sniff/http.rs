@@ -1,5 +1,7 @@
 use std::net::IpAddr;
 
+use concord_common::domain::lowercase;
+
 use super::dispatcher::DataSniffer;
 use super::error::SniffError;
 use super::hpack::Decoder;
@@ -331,7 +333,7 @@ pub(super) fn parse_host(h: &[u8]) -> Result<String, SniffError> {
         host = inner;
     }
 
-    let host = host.trim_end_matches('.').to_lowercase();
+    let host = lowercase(host.trim_end_matches('.')).into_owned();
     if host.is_empty() {
         return Err(SniffError::NoClue);
     }

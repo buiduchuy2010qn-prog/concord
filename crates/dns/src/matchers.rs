@@ -1,9 +1,9 @@
-use std::borrow::Cow;
 use std::net::IpAddr;
 use std::sync::Arc;
 
 use concord_common::addr::is_lan;
 use concord_common::cidr::IpCidrSet;
+use concord_common::domain::lowercase;
 use concord_config::domain::wildcard_match;
 use concord_config::filter::{Matcher, compile_pattern};
 use concord_config::net::IpCidr;
@@ -110,14 +110,14 @@ pub struct FilterRule {
 impl FilterRule {
     pub fn compile(def: &RuleDef, env: &dyn RuleEnv) -> Result<Self, DnsError> {
         let cond = match &def.cond {
-            Cond::Domain(domain) => DomainCond::Exact(domain.to_lowercase()),
-            Cond::DomainSuffix(suffix) => DomainCond::Suffix(suffix.to_lowercase()),
-            Cond::DomainKeyword(word) => DomainCond::Keyword(word.to_lowercase()),
+            Cond::Domain(domain) => DomainCond::Exact(domain.clone()),
+            Cond::DomainSuffix(suffix) => DomainCond::Suffix(suffix.clone()),
+            Cond::DomainKeyword(word) => DomainCond::Keyword(word.clone()),
             Cond::DomainRegex(pattern) => DomainCond::Regex(
                 compile_pattern(pattern, true)
                     .map_err(|err| DnsError::config(format!("{}: {err}", def.text)))?,
             ),
-            Cond::DomainWildcard(pattern) => DomainCond::Wildcard(pattern.to_lowercase()),
+            Cond::DomainWildcard(pattern) => DomainCond::Wildcard(pattern.clone()),
             Cond::GeoSite(name) => DomainCond::Set(
                 env.geosite(name)
                     .map_err(|err| DnsError::rule(format!("{}: {err}", def.text), err))?,
@@ -250,22 +250,11 @@ pub enum Skipper {
     },
 }
 
-fn normalize_host(domain: &str) -> Cow<'_, str> {
-    if domain
-        .bytes()
-        .any(|b| b.is_ascii_uppercase() || !b.is_ascii())
-    {
-        Cow::Owned(domain.to_lowercase())
-    } else {
-        Cow::Borrowed(domain)
-    }
-}
-
 impl Skipper {
     pub fn should_skip(&self, domain: &str) -> bool {
         match self {
             Skipper::Rules(rules) if !rules.is_empty() => {
-                let host = normalize_host(domain);
+                let host = lowercase(domain);
                 rules
                     .iter()
                     .find(|rule| rule.cond.matches(&host))
@@ -345,6 +334,22 @@ mod tests {
         assert!(!GeoFallback::new(Arc::new(Codes), "cn").matches(mapped));
         let lan = ip_matchers(Vec::new(), &["lan".into()], &[], &Env).unwrap();
         assert!(lan.iter().any(|m| m.matches(mapped)));
+    }
+
+    #[test]
+    fn a_filter_rule_lowers_a_final_capital_sigma_like_any_other() {
+        for kind in [
+            "DOMAIN",
+            "DOMAIN-SUFFIX",
+            "DOMAIN-KEYWORD",
+            "DOMAIN-WILDCARD",
+        ] {
+            let def = concord_config::parse_rule(&format!("{kind},ΟΔΟΣ,real-ip")).unwrap();
+            let skipper = Skipper::Rules(vec![FilterRule::compile(&def, &Env).unwrap()]);
+            assert!(skipper.should_skip("οδοσ"), "{kind}");
+            assert!(!skipper.should_skip("οδος"), "{kind}");
+            assert!(skipper.should_skip("ΟΔΟΣ"), "{kind}");
+        }
     }
 
     #[test]

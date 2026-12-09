@@ -47,13 +47,12 @@ fn part(cond: &Cond) -> String {
 /// nodes and the children of a logic rule all read this one value.
 pub(crate) fn cond_payload(cond: &Cond) -> String {
     match cond {
+        Cond::GeoIp(p) | Cond::SrcGeoIp(p) => p.to_lowercase(),
         Cond::Domain(p)
         | Cond::DomainSuffix(p)
         | Cond::DomainKeyword(p)
         | Cond::DomainWildcard(p)
-        | Cond::GeoIp(p)
-        | Cond::SrcGeoIp(p) => p.to_lowercase(),
-        Cond::DomainRegex(p)
+        | Cond::DomainRegex(p)
         | Cond::GeoSite(p)
         | Cond::IpAsn(p)
         | Cond::SrcIpAsn(p)

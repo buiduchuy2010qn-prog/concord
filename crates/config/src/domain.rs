@@ -3,6 +3,8 @@
 
 use std::fmt;
 
+use concord_common::domain::lowercase;
+
 /// Why a domain pattern is refused, in mihomo's words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
@@ -95,11 +97,7 @@ pub fn valid_and_split(domain: &str) -> Result<Vec<String>, InvalidDomain> {
         domain: domain.to_string(),
         reason,
     })?;
-    Ok(domain
-        .to_lowercase()
-        .split('.')
-        .map(str::to_string)
-        .collect())
+    Ok(lowercase(domain).split('.').map(str::to_string).collect())
 }
 
 /// `*` matches any run of bytes, `?` exactly one byte. With `fold` the text is
@@ -192,6 +190,11 @@ mod tests {
             ["+", "example", "com"]
         );
         assert_eq!(valid_and_split(".a.com").unwrap(), ["", "a", "com"]);
+    }
+
+    #[test]
+    fn a_pattern_is_lowered_a_rune_at_a_time() {
+        assert_eq!(valid_and_split("+.ΟΔΟΣ").unwrap(), ["+", "οδοσ"]);
     }
 
     fn m(pattern: &str, text: &str) -> bool {

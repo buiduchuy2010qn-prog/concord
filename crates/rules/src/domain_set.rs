@@ -2,7 +2,8 @@
 
 use smallvec::SmallVec;
 
-use concord_config::domain::{InvalidDomain, valid_and_split};
+use concord_common::domain::lowercase;
+use concord_config::domain::{InvalidDomain, check};
 
 use crate::error::FormatError;
 
@@ -10,8 +11,10 @@ const COMPLEX_WILDCARD: u8 = b'+';
 const WILDCARD: u8 = b'*';
 const STEP: u8 = b'.';
 
+/// One byte of room is left over, for the `+` that stores a leading dot.
 fn reverse_runes(text: &str) -> Vec<u8> {
-    let reversed: String = text.chars().rev().collect();
+    let mut reversed = String::with_capacity(text.len() + 1);
+    reversed.extend(text.chars().rev());
     reversed.into_bytes()
 }
 
@@ -29,10 +32,9 @@ impl<'a> RevKey<'a> {
                 owned: None,
             }
         } else {
-            let lower: String = host.to_lowercase();
             RevKey {
                 bytes: host.as_bytes(),
-                owned: Some(reverse_runes(&lower)),
+                owned: Some(reverse_runes(&lowercase(host))),
             }
         }
     }
@@ -405,23 +407,24 @@ impl DomainSetBuilder {
     }
 
     pub fn insert(&mut self, domain: &str) -> Result<(), InvalidDomain> {
-        let mut parts = valid_and_split(domain)?;
-        if parts.first().is_some_and(|p| p == "+") {
-            self.push(parts.get(1..).unwrap_or_default().to_vec());
-            self.push(parts);
-        } else {
-            self.push(std::mem::take(&mut parts));
+        check(domain).map_err(|reason| InvalidDomain {
+            domain: domain.to_string(),
+            reason,
+        })?;
+        let pattern = lowercase(domain);
+        if let Some(apex) = pattern.strip_prefix("+.") {
+            self.push(apex);
         }
+        self.push(&pattern);
         Ok(())
     }
 
-    fn push(&mut self, mut parts: Vec<String>) {
-        if let Some(first) = parts.first_mut()
-            && first.is_empty()
-        {
-            *first = "+".to_string();
+    fn push(&mut self, pattern: &str) {
+        let mut key = reverse_runes(pattern);
+        if pattern.starts_with('.') {
+            key.push(b'+');
         }
-        self.keys.push(reverse_runes(&parts.join(".")));
+        self.keys.push(key);
     }
 
     pub fn build(self) -> Option<DomainSet> {
@@ -588,6 +591,22 @@ mod tests {
         let prefix = "label.".repeat(60);
         assert!(set.has(&format!("{prefix}example.com")));
         assert!(!set.has(&format!("{prefix}example.net")));
+    }
+
+    #[test]
+    fn a_capital_outside_ascii_is_lowered() {
+        // The only capital is not ASCII, so nothing else makes the pattern be lowered.
+        assert!(build(&["+.Äpfel.test"]).has("äpfel.test"));
+    }
+
+    #[test]
+    fn a_final_capital_sigma_is_lowered_like_any_other() {
+        for tail in ["", "-1.test", ".test"] {
+            let set = build(&[&format!("+.ΟΔΟΣ{tail}")]);
+            assert!(set.has(&format!("οδοσ{tail}")), "{tail}");
+            assert!(!set.has(&format!("οδος{tail}")), "{tail}");
+            assert!(set.has(&format!("ΟΔΟΣ{tail}")), "{tail}");
+        }
     }
 
     #[test]

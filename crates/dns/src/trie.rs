@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+use concord_common::domain::lowercase;
 use concord_config::domain::{InvalidDomain, check, valid_and_split};
 
 use crate::DomainMatch;
@@ -75,7 +76,7 @@ impl<T: Clone> DomainTrie<T> {
             copy.make_ascii_lowercase();
             return self.search_lowered(std::str::from_utf8(copy).ok()?);
         }
-        self.search_lowered(&domain.to_lowercase())
+        self.search_lowered(&lowercase(domain))
     }
 
     fn search_lowered(&self, lowered: &str) -> Option<&T> {
@@ -174,6 +175,16 @@ mod tests {
         assert_eq!(t.search("x.y.qq.com"), Some(&3));
         assert_eq!(t.search("test.zz.example.org"), Some(&4));
         assert_eq!(t.search("WWW.Example.COM"), Some(&0));
+    }
+
+    #[test]
+    fn a_final_capital_sigma_is_lowered_like_any_other() {
+        for tail in ["", "-1.test", ".test"] {
+            let trie = trie(&[&format!("+.ΟΔΟΣ{tail}")]);
+            assert!(trie.search(&format!("οδοσ{tail}")).is_some(), "{tail}");
+            assert!(trie.search(&format!("οδος{tail}")).is_none(), "{tail}");
+            assert!(trie.search(&format!("ΟΔΟΣ{tail}")).is_some(), "{tail}");
+        }
     }
 
     #[test]

@@ -98,6 +98,14 @@ fn http1_host_is_trimmed_of_unicode_white_space() {
 }
 
 #[test]
+fn a_sniffed_host_is_lowered_a_rune_at_a_time() {
+    assert_eq!(
+        parse_host("İSTANBUL.test:80".as_bytes()).unwrap(),
+        "istanbul.test"
+    );
+}
+
+#[test]
 fn http1_rejects_non_http_prefix() {
     assert_eq!(
         sniff(&[0x16, 0x03, 0x01, 0x00, 0x20]),

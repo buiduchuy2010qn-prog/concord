@@ -1,8 +1,11 @@
+use std::borrow::Cow;
 use std::fmt;
 
 mod composition;
 
 pub use composition::{SubRuleError, resolve_sub_target, sub_rule_section, verify_sub_rules};
+
+use concord_common::domain::lowercase;
 
 use crate::error::{ConfigError, Result};
 use crate::filter;
@@ -318,82 +321,100 @@ pub fn rule_type_names() -> impl Iterator<Item = &'static str> {
     T0_RULE_TYPES.iter().chain(T1_RULE_TYPES).copied()
 }
 
-struct Parts {
-    kind: String,
+struct Parts<'a> {
+    kind: Cow<'a, str>,
     implicit_src_ip: Option<fn(&str) -> Result<Cond>>,
-    payload: String,
-    target: String,
-    params: Vec<String>,
+    payload: Cow<'a, str>,
+    target: &'a str,
+    params: Vec<&'a str>,
 }
 
-impl Parts {
-    fn read_tail(&mut self, tail: &[&str], need_target: bool) {
-        let mut params = tail;
-        if need_target && let Some((target, rest)) = tail.split_first() {
-            self.target = (*target).to_string();
-            params = rest;
+impl<'a> Parts<'a> {
+    fn read_tail(&mut self, mut tail: impl Iterator<Item = &'a str>, need_target: bool) {
+        if need_target {
+            self.target = tail.next().unwrap_or_default();
         }
-        self.params = params.iter().map(|p| (*p).to_string()).collect();
+        self.params = tail.collect();
+    }
+}
+
+fn field(item: &str) -> &str {
+    item.trim_matches(' ')
+}
+
+fn fields(list: &str) -> impl Iterator<Item = &str> {
+    list.split(',').map(field)
+}
+
+fn uppercase(text: &str) -> Cow<'_, str> {
+    if text
+        .bytes()
+        .all(|byte| byte.is_ascii() && !byte.is_ascii_lowercase())
+    {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.to_uppercase())
     }
 }
 
 /// Types whose payload Surge lets a line double-quote to hold commas.
 const QUOTED_PAYLOAD: &[&str] = &["URL-REGEX", "USER-AGENT"];
 
-/// The quoted payload of a [QUOTED_PAYLOAD] line and the items after it. The closing quote
-/// is the first one followed by a comma or the end of the line.
-fn split_quoted(line: &str) -> Option<(String, Vec<&str>)> {
-    let (_, rest) = line.split_once(',')?;
+/// The quoted payload of a [QUOTED_PAYLOAD] line and the items after it, from what follows the
+/// type. The closing quote is the first one followed by a comma or the end of the line.
+fn split_quoted(rest: &str) -> Option<(&str, Option<&str>)> {
     let body = rest.trim_start_matches(' ').strip_prefix('"')?;
-    let close = body.match_indices('"').find_map(|(at, _)| {
+    let (at, after) = body.match_indices('"').find_map(|(at, _)| {
         let after = body.get(at + 1..)?.trim_start_matches(' ');
         (after.is_empty() || after.starts_with(',')).then_some((at, after))
     })?;
-    let (at, after) = close;
-    let payload = body.get(..at)?.to_string();
-    let items = after
-        .strip_prefix(',')
-        .map(|tail| tail.split(',').map(|part| part.trim_matches(' ')).collect())
-        .unwrap_or_default();
-    Some((payload, items))
+    Some((body.get(..at)?, after.strip_prefix(',')))
 }
 
-fn split_rule(line: &str, need_target: bool) -> Parts {
-    let items: Vec<&str> = line.split(',').map(|part| part.trim_matches(' ')).collect();
-    let kind = items.first().copied().unwrap_or_default().to_uppercase();
+fn split_rule(line: &str, need_target: bool) -> Parts<'_> {
+    let (head, rest) = match line.split_once(',') {
+        Some((head, rest)) => (head, Some(rest)),
+        None => (line, None),
+    };
+    let kind = uppercase(field(head));
     let mut parts = Parts {
         implicit_src_ip: implicit_src_ip(&kind),
         kind,
-        payload: String::new(),
-        target: String::new(),
+        payload: Cow::Borrowed(""),
+        target: "",
         params: Vec::new(),
     };
-    if QUOTED_PAYLOAD.contains(&parts.kind.as_str())
-        && let Some((payload, rest)) = split_quoted(line)
+    let Some(rest) = rest else {
+        return parts;
+    };
+    if QUOTED_PAYLOAD.contains(&parts.kind.as_ref())
+        && let Some((payload, tail)) = split_quoted(rest)
     {
-        parts.payload = payload;
-        parts.read_tail(&rest, need_target);
+        parts.payload = Cow::Borrowed(payload);
+        parts.read_tail(tail.into_iter().flat_map(fields), need_target);
         return parts;
     }
-    if items.len() < 2 {
-        return parts;
-    }
-    match parts.kind.as_str() {
-        "MATCH" => {
-            parts.target = items.get(1).copied().unwrap_or_default().to_string();
-        }
+    match parts.kind.as_ref() {
+        "MATCH" => parts.target = fields(rest).next().unwrap_or_default(),
         "NOT" | "OR" | "AND" | "SUB-RULE" | "DOMAIN-REGEX" | "PROCESS-NAME-REGEX"
         | "PROCESS-PATH-REGEX" => {
-            let mut body = items.get(1..).unwrap_or_default();
-            if need_target && let Some((last, rest)) = items.split_last() {
-                parts.target = (*last).to_string();
-                body = rest.get(1..).unwrap_or_default();
+            let mut body = Some(rest);
+            if need_target {
+                let (before, last) = match rest.rsplit_once(',') {
+                    Some((before, last)) => (Some(before), last),
+                    None => (None, rest),
+                };
+                parts.target = field(last);
+                body = before;
             }
-            parts.payload = body.join(",");
+            if let Some(body) = body {
+                parts.payload = Cow::Owned(fields(body).collect::<Vec<_>>().join(","));
+            }
         }
         _ => {
-            parts.payload = items.get(1).copied().unwrap_or_default().to_string();
-            parts.read_tail(items.get(2..).unwrap_or_default(), need_target);
+            let mut items = fields(rest);
+            parts.payload = Cow::Borrowed(items.next().unwrap_or_default());
+            parts.read_tail(items, need_target);
         }
     }
     parts
@@ -412,7 +433,7 @@ pub fn parse_rule(line: &str) -> Result<RuleDef> {
 pub fn parse_entry(entry: &str) -> Result<RuleDef> {
     let mut parts = split_rule(entry, false);
     if matches!(
-        parts.kind.as_str(),
+        parts.kind.as_ref(),
         "MATCH" | "RULE-SET" | "SUB-RULE" | "SCRIPT"
     ) {
         return Err(ConfigError::new(format!(
@@ -420,18 +441,18 @@ pub fn parse_entry(entry: &str) -> Result<RuleDef> {
             parts.kind
         )));
     }
-    parts.target = "DIRECT".to_string();
+    parts.target = "DIRECT";
     rule_of(parts, entry)
 }
 
-fn rule_of(parts: Parts, line: &str) -> Result<RuleDef> {
+fn rule_of(parts: Parts<'_>, line: &str) -> Result<RuleDef> {
     let cond = build_cond(&parts, MAX_RULE_NESTING)?;
-    let (src, no_resolve) = match parts.kind.as_str() {
+    let (src, no_resolve) = match parts.kind.as_ref() {
         "MATCH" => (false, false),
         _ if parts.implicit_src_ip.is_some() => (true, true),
         _ => flags(&parts.params),
     };
-    let extended = parts.params.iter().any(|p| p == EXTENDED_MATCHING)
+    let extended = parts.params.contains(&EXTENDED_MATCHING)
         && matches!(
             cond,
             Cond::Domain(_)
@@ -441,7 +462,7 @@ fn rule_of(parts: Parts, line: &str) -> Result<RuleDef> {
         );
     Ok(RuleDef {
         cond,
-        target: parts.target,
+        target: parts.target.to_string(),
         no_resolve,
         src,
         extended,
@@ -471,9 +492,9 @@ fn implicit_src_ip(kind: &str) -> Option<fn(&str) -> Result<Cond>> {
     })
 }
 
-fn flags(params: &[String]) -> (bool, bool) {
-    let src = params.iter().any(|p| p == "src");
-    let no_resolve = src || params.iter().any(|p| p == "no-resolve");
+fn flags(params: &[&str]) -> (bool, bool) {
+    let src = params.contains(&"src");
+    let no_resolve = src || params.contains(&"no-resolve");
     (src, no_resolve)
 }
 
@@ -536,9 +557,9 @@ const IN_TYPES: &[&str] = &[
     "SOCKS",
 ];
 
-fn build_cond(parts: &Parts, remaining: usize) -> Result<Cond> {
+fn build_cond(parts: &Parts<'_>, remaining: usize) -> Result<Cond> {
     let remaining = descend(remaining)?;
-    let (kind, payload) = (parts.kind.as_str(), parts.payload.as_str());
+    let (kind, payload) = (parts.kind.as_ref(), parts.payload.as_ref());
     if kind != "MATCH" && payload.is_empty() {
         return Err(ConfigError::new(format!(
             "missing subsequent parameters: {kind}"
@@ -548,15 +569,16 @@ fn build_cond(parts: &Parts, remaining: usize) -> Result<Cond> {
         return build(payload);
     }
     let owned = || payload.to_string();
+    let lowered = || lowercase(payload).into_owned();
     Ok(match kind {
-        "DOMAIN" => Cond::Domain(owned()),
-        "DOMAIN-SUFFIX" => Cond::DomainSuffix(owned()),
-        "DOMAIN-KEYWORD" => Cond::DomainKeyword(owned()),
+        "DOMAIN" => Cond::Domain(lowered()),
+        "DOMAIN-SUFFIX" => Cond::DomainSuffix(lowered()),
+        "DOMAIN-KEYWORD" => Cond::DomainKeyword(lowered()),
         "DOMAIN-REGEX" => {
             filter::compile_pattern(payload, true)?;
             Cond::DomainRegex(owned())
         }
-        "DOMAIN-WILDCARD" => Cond::DomainWildcard(payload.to_lowercase()),
+        "DOMAIN-WILDCARD" => Cond::DomainWildcard(lowered()),
         "GEOSITE" => Cond::GeoSite(owned()),
         "GEOIP" => Cond::GeoIp(owned()),
         "IP-ASN" => Cond::IpAsn(owned()),
@@ -634,7 +656,7 @@ fn build_cond(parts: &Parts, remaining: usize) -> Result<Cond> {
         "USER-AGENT" => Cond::UserAgent(owned()),
         "SCRIPT" => Cond::Script {
             name: owned(),
-            requires_resolve: parts.params.iter().any(|p| p == REQUIRES_RESOLVE),
+            requires_resolve: parts.params.contains(&REQUIRES_RESOLVE),
         },
         "AND" => Cond::And(parse_logic(payload, remaining)?),
         "OR" => Cond::Or(parse_logic(payload, remaining)?),
@@ -707,7 +729,7 @@ fn paren_ranges(payload: &str) -> Result<Vec<(usize, usize)>> {
 
 fn sub_rule(text: &str, remaining: usize) -> Result<Cond> {
     let parts = split_rule(text, false);
-    match parts.kind.as_str() {
+    match parts.kind.as_ref() {
         "MATCH" | "SUB-RULE" => Err(ConfigError::new(format!(
             "unsupported rule type [{}] on logic rule",
             parts.kind
@@ -994,6 +1016,14 @@ mod tests {
         let rule = ok("DOMAIN , example.com , PROXY");
         assert_eq!(rule.cond, Cond::Domain("example.com".into()));
         assert_eq!(rule.target, "PROXY");
+    }
+
+    #[test]
+    fn a_rule_type_is_read_in_any_case() {
+        let lower = ok("domain-suffix,a.com,DIRECT");
+        let upper = ok("DOMAIN-SUFFIX,a.com,DIRECT");
+        assert_eq!((lower.cond, lower.target), (upper.cond, upper.target));
+        assert_eq!(ok("Match,DIRECT").cond, ok("MATCH,DIRECT").cond);
     }
 
     #[test]

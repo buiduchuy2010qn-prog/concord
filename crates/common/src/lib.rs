@@ -6,6 +6,7 @@ pub mod backoff;
 pub mod budget;
 pub mod cidr;
 pub mod clock;
+pub mod domain;
 pub mod exchange_query;
 pub mod meta;
 pub mod options;

@@ -2,6 +2,7 @@ use std::borrow::{Borrow, Cow};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use concord_common::domain::lowercase;
 use concord_common::{InboundKind, Network};
 use concord_config::filter::{Matcher, compile_pattern};
 use concord_config::mitm::{delegatable_within_nfa_limit, regex_source};
@@ -18,7 +19,6 @@ use crate::payload::cond_payload;
 use crate::program::{CompileEnv, CompileError, Demands, RouteProgram};
 use crate::ruleset::RuleSetHandle;
 use crate::runs::{CompiledUrl, UrlNode, UrlSlots};
-use crate::text::go_lower;
 
 mod classical;
 mod list;
@@ -346,7 +346,7 @@ fn ip_view(cx: &mut Cx<'_>, src: bool, resolves: bool) {
 }
 
 fn wildcard(pattern: &str) -> ProcessMode {
-    ProcessMode::Wildcard(go_lower(pattern).into_bytes().into())
+    ProcessMode::Wildcard(lowercase(pattern).as_bytes().into())
 }
 
 /// A rule set holds no `SCRIPT`; each script gets one index however many rules name it.
