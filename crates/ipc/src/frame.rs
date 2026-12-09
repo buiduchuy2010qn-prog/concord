@@ -108,8 +108,8 @@ async fn dial_local(address: String) -> io::Result<Socket> {
 /// Messages are `u32` little-endian length, then that many bytes of JSON.
 pub struct FramedChannel<T> {
     io: T,
-    max_message: u64,
-    max_reply: u64,
+    max_read: u64,
+    max_write: u64,
 }
 
 impl<T: Connection> FramedChannel<T> {
@@ -117,17 +117,25 @@ impl<T: Connection> FramedChannel<T> {
     pub fn new(io: T) -> Self {
         FramedChannel {
             io,
-            max_message: MAX_MESSAGE,
-            max_reply: MAX_REPLY,
+            max_read: MAX_MESSAGE,
+            max_write: MAX_REPLY,
         }
     }
 
-    /// One limit for both directions.
+    /// The host's end: it writes requests and reads replies.
+    pub fn host(io: T) -> Self {
+        FramedChannel {
+            io,
+            max_read: MAX_REPLY,
+            max_write: MAX_MESSAGE,
+        }
+    }
+
     pub fn with_limit(io: T, max: u64) -> Self {
         FramedChannel {
             io,
-            max_message: max,
-            max_reply: max,
+            max_read: max,
+            max_write: max,
         }
     }
 }
@@ -151,11 +159,11 @@ impl<T: Connection> MessageChannel for FramedChannel<T> {
         (
             FramedReader {
                 read,
-                max: self.max_message,
+                max: self.max_read,
             },
             FramedWriter {
                 write,
-                max: self.max_reply,
+                max: self.max_write,
             },
         )
     }

@@ -16,7 +16,7 @@ const ACCEPT_TIMEOUT: Duration = Duration::from_secs(20);
 const LABEL: &[u8] = b"concord-ipc/1";
 const NONCE_LEN: usize = 16;
 const PROOF_LEN: usize = 32;
-const MAX_MESSAGE: usize = 64 << 20;
+const MAX_REPLY: usize = 1 << 30;
 
 pub trait Stream: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> Stream for T {}
@@ -52,7 +52,7 @@ async fn recv_frame<S: AsyncRead + Unpin>(io: &mut S) -> std::io::Result<Option<
         Err(e) => return Err(e),
     }
     let len = u32::from_le_bytes(header) as usize;
-    if len > MAX_MESSAGE {
+    if len > MAX_REPLY {
         return Err(std::io::Error::other(format!("frame of {len} bytes")));
     }
     let mut body = vec![0u8; len];

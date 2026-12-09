@@ -362,14 +362,14 @@ mod tests {
         std::fs::write(&path, text).unwrap();
         let path = path.to_string_lossy().into_owned();
 
-        let refused = validate_config(
+        let issue = validate_config(
             CallerScope::Standalone,
             path.clone(),
             LoadContext::default(),
         )
         .await
         .unwrap();
-        assert_eq!(refused, None);
+        assert_eq!(issue, None);
         let rule_set = dump_rule_set(CallerScope::Standalone, path)
             .await
             .unwrap_err()

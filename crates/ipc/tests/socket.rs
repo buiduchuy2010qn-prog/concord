@@ -137,7 +137,7 @@ async fn connect(limit: Option<u64>) -> Core {
     });
     let (mut stream, _) = listener.accept().await.unwrap();
     respond(&mut stream, &token(TOKEN)).await.unwrap();
-    let (reader, writer) = FramedChannel::new(stream).split();
+    let (reader, writer) = FramedChannel::host(stream).split();
     let mut peer = Peer {
         reader,
         writer,

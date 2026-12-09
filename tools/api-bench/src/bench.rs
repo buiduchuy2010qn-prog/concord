@@ -160,7 +160,7 @@ impl Peer {
         let (stream, _) = listener.accept().await.unwrap();
         let mut stream = concord_ipc::Socket::Unix(stream);
         respond(&mut stream, &bench_token()).await.unwrap();
-        let (mut reader, writer) = FramedChannel::new(stream).split();
+        let (mut reader, writer) = FramedChannel::host(stream).split();
         let bytes = Arc::new(AtomicU64::new(0));
         let (feed, responses) = mpsc::unbounded_channel();
         let counted = bytes.clone();

@@ -102,6 +102,32 @@ async fn the_core_end_writes_past_what_it_reads() {
 }
 
 #[tokio::test]
+async fn the_host_end_reads_what_the_core_end_writes() {
+    let (near, far) = duplex(64 * 1024);
+    let (core_read, mut core_write) = FramedChannel::new(near).split();
+    let (mut host_read, mut host_write) = FramedChannel::host(far).split();
+    let long = vec![7u8; usize::try_from(MAX_MESSAGE).unwrap() + 1];
+
+    let sent = tokio::spawn(async move { core_write.send(long).await });
+    let received = host_read.recv().await.unwrap();
+    assert!(
+        matches!(&received, Some(Incoming::Message(message)) if message.len() as u64 == MAX_MESSAGE + 1)
+    );
+    sent.await.unwrap().unwrap();
+
+    // With the core end gone, a write the limit lets through fails as a broken pipe
+    // instead of waiting. That is `Dropped` too, so the kind tells the two apart.
+    drop(core_read);
+    let refused = host_write
+        .send(vec![0u8; usize::try_from(MAX_MESSAGE).unwrap() + 1])
+        .await;
+    assert!(matches!(
+        refused,
+        Err(SendError::Dropped(error)) if error.kind() == io::ErrorKind::InvalidData
+    ));
+}
+
+#[tokio::test]
 async fn an_oversized_message_is_dropped_without_touching_the_wire() {
     let (near, mut far) = duplex(4096);
     let (_, mut write) = halves(near);
