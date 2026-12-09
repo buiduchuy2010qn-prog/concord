@@ -14,12 +14,16 @@ pub(crate) struct Classical {
     pub(crate) geo_faults: Vec<GeoFault>,
 }
 
-pub(crate) fn compile_classical(entries: &[String], env: &CompileEnv) -> Classical {
+pub(crate) fn compile_classical(
+    entries: impl IntoIterator<Item = impl AsRef<str>>,
+    env: &CompileEnv,
+) -> Classical {
     let mut cx = Cx::new(env, CompileMode::Classical);
     let mut warnings = Vec::new();
     let mut geo_faults = Vec::new();
     let mut list = ListCompiler::new(&cx);
     for entry in entries {
+        let entry = entry.as_ref();
         let rejected = match parse_entry(entry) {
             Ok(def) => match list.push(&mut cx, def) {
                 Ok(()) => continue,

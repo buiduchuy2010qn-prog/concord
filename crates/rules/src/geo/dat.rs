@@ -5,7 +5,6 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use aho_corasick::AhoCorasick;
 use concord_common::budget::{BudgetExceeded, check_slice_len};
 use prost::Message as _;
-use regex::Regex;
 
 use super::regexes::SiteRegexes;
 use crate::domain_set::{DomainSet, DomainSetBuilder};
@@ -210,7 +209,7 @@ struct SiteAccumulator<'a> {
     polarity: MatchPolarity,
     builder: DomainSetBuilder,
     plain: Vec<Box<str>>,
-    regexes: Vec<Regex>,
+    regexes: SiteRegexes,
     count: usize,
 }
 
@@ -221,7 +220,7 @@ impl<'a> SiteAccumulator<'a> {
             polarity,
             builder: DomainSetBuilder::new(),
             plain: Vec::new(),
-            regexes: Vec::new(),
+            regexes: SiteRegexes::default(),
             count: 0,
         }
     }
@@ -244,7 +243,7 @@ impl<'a> SiteAccumulator<'a> {
         };
         match domain.kind {
             KIND_PLAIN => self.plain.push(domain.value.into_boxed_str()),
-            KIND_REGEX => self.regexes.push(Regex::new(&domain.value).map_err(|err| {
+            KIND_REGEX => self.regexes.push(&domain.value).map_err(|err| {
                 let reason = match err {
                     regex::Error::CompiledTooBig(limit) => {
                         format!("compiles to more than {limit} bytes")
@@ -252,10 +251,10 @@ impl<'a> SiteAccumulator<'a> {
                     _ => "syntax error".to_owned(),
                 };
                 invalid("Regex", reason)
-            })?),
+            })?,
             KIND_DOMAIN => self
                 .builder
-                .insert(&format!("+.{}", domain.value))
+                .insert(&["+.", &domain.value].concat())
                 .map_err(|err| invalid("Domain", err.reason.to_string()))?,
             KIND_FULL => self
                 .builder
@@ -274,7 +273,7 @@ impl<'a> SiteAccumulator<'a> {
             set: self.builder.build(),
             plain: self.plain,
             plain_index,
-            regexes: SiteRegexes::new(self.regexes),
+            regexes: self.regexes,
             count: self.count,
             polarity: self.polarity,
         }

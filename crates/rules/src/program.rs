@@ -364,6 +364,14 @@ impl RouteProgram {
         }
     }
 
+    /// `rule_at`'s `type_name`, without a copy for each caller.
+    pub fn shared_type_name(&self, rule: RuleRef) -> Arc<str> {
+        self.progs
+            .get(rule.1 as usize)
+            .and_then(|p| p.table.kind(rule.0))
+            .map_or_else(|| Arc::from("Unknown"), RuleKind::shared_name)
+    }
+
     /// The main list in match order, each rule with its target.
     pub fn rules(&self) -> impl Iterator<Item = (RuleInfo<'_>, &str)> {
         let main = self.progs.first();

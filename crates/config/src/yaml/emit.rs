@@ -26,10 +26,9 @@ fn plain_safe(text: &str) -> bool {
         return false;
     }
     plain_resolves_to_string(text)
-        && !matches!(
-            text.to_ascii_lowercase().as_str(),
-            "y" | "n" | "yes" | "no" | "on" | "off" | "<<"
-        )
+        && !["y", "n", "yes", "no", "on", "off", "<<"]
+            .iter()
+            .any(|word| text.eq_ignore_ascii_case(word))
 }
 
 fn write_quoted(out: &mut String, text: &str) {

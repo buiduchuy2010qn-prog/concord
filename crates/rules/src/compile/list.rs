@@ -345,7 +345,7 @@ fn domain_item(
                 index,
                 line: &def.text,
             };
-            DomainItem::Regex(regex(pattern, &loc)?)
+            DomainItem::Regex(Box::new(regex(pattern, &loc)?))
         }
         _ => return Ok(None),
     }))

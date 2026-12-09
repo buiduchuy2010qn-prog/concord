@@ -143,6 +143,10 @@ pub fn merge_document(
         )),
         None => root.shift_remove("rules"),
     };
+    let added = match added {
+        Some(value @ Value::Array(_)) => Some(Value::from(expect_strings(value, "rules")?)),
+        other => other,
+    };
     if !no_rules(added.as_ref()) {
         merged.lines.rules.clear();
     }
@@ -332,6 +336,22 @@ rules:
     fn a_profile_that_is_not_a_mapping_is_rejected() {
         assert!(merged(b"- a\n- b\n", "{}").is_err());
         assert!(merged(BASE.as_bytes(), "- a").is_err());
+    }
+
+    #[test]
+    fn added_rules_are_read_alike_whatever_shape_the_profile_rules_take() {
+        for profile in [
+            "rules:\n  - \"MATCH,DIRECT\"\n",
+            "rules: [\"MATCH,DIRECT\"]\n",
+            "mode: rule\n",
+        ] {
+            let text = merge_profile(profile.as_bytes(), r#"{"rules": [1]}"#, None).unwrap();
+            assert!(text.contains("- \"1\""), "{profile}: {text}");
+            for overlay in [r#"{"rules": [null]}"#, r#"{"rules": [{"a": "b"}]}"#] {
+                let refused = merge_profile(profile.as_bytes(), overlay, None);
+                assert!(refused.is_err(), "{profile}: {overlay}");
+            }
+        }
     }
 
     #[test]

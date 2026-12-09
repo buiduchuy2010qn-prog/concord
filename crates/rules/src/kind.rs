@@ -1,3 +1,5 @@
+use std::sync::{Arc, OnceLock};
+
 use concord_config::rule::Cond;
 
 /// The rule type as a connection record shows it (`RuleType.String()` in mihomo).
@@ -46,6 +48,15 @@ pub enum RuleKind {
 }
 
 impl RuleKind {
+    pub(crate) fn shared_name(self) -> Arc<str> {
+        static NAMES: [OnceLock<Arc<str>>; RuleKind::Not as usize + 1] =
+            [const { OnceLock::new() }; RuleKind::Not as usize + 1];
+        NAMES.get(self as usize).map_or_else(
+            || self.name().into(),
+            |name| name.get_or_init(|| self.name().into()).clone(),
+        )
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             RuleKind::Domain => "Domain",

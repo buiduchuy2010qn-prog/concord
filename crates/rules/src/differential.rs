@@ -309,7 +309,7 @@ fn install_sets(kit: &Kit) -> HashMap<&'static str, SetModel> {
     let strings = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     kit.sets
         .declare("dom", Behavior::Domain)
-        .store(RuleSet::from_entries(Behavior::Domain, &strings(&domains), &env).set);
+        .store(RuleSet::from_entries(Behavior::Domain, strings(&domains), &env).set);
     out.insert(
         "dom",
         SetModel {
@@ -325,7 +325,7 @@ fn install_sets(kit: &Kit) -> HashMap<&'static str, SetModel> {
 
     kit.sets
         .declare("ips", Behavior::IpCidr)
-        .store(RuleSet::from_entries(Behavior::IpCidr, &strings(&cidrs), &env).set);
+        .store(RuleSet::from_entries(Behavior::IpCidr, strings(&cidrs), &env).set);
     out.insert(
         "ips",
         SetModel {
@@ -441,16 +441,13 @@ impl Model<'_> {
     fn eval(&mut self, cond: &Cond, src: bool, resolves: bool, view: View) -> bool {
         match cond {
             Cond::Match => true,
-            Cond::Domain(p) => self.host() == p.to_lowercase(),
+            Cond::Domain(p) => self.host() == p.as_str(),
             Cond::DomainSuffix(p) => {
-                let p = p.to_lowercase();
                 let host = self.host();
-                host == p || host.ends_with(&format!(".{p}"))
+                host == p.as_str() || host.ends_with(&format!(".{p}"))
             }
-            Cond::DomainKeyword(p) => self.host().contains(&p.to_lowercase()),
-            Cond::DomainWildcard(p) => {
-                wildcard_match(p.to_lowercase().as_bytes(), self.host().as_bytes(), false)
-            }
+            Cond::DomainKeyword(p) => self.host().contains(p.as_str()),
+            Cond::DomainWildcard(p) => wildcard_match(p.as_bytes(), self.host().as_bytes(), false),
             Cond::DomainRegex(p) => regex::Regex::new(p).unwrap().is_match(self.host()),
             Cond::IpCidr(net) | Cond::IpCidr6(net) | Cond::SrcIpCidr(net) => {
                 let src = src || matches!(cond, Cond::SrcIpCidr(_));

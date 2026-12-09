@@ -21,7 +21,7 @@ fn strings(items: &[&str]) -> Vec<String> {
 }
 
 fn domain_set(domains: &[&str]) -> RuleSet {
-    RuleSet::from_entries(Behavior::Domain, &strings(domains), &env()).set
+    RuleSet::from_entries(Behavior::Domain, strings(domains), &env()).set
 }
 
 fn host_matches(set: &RuleSet, host: &str) -> bool {

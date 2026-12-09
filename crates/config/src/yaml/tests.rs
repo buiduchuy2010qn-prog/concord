@@ -234,24 +234,24 @@ fn short_ids_stay_text_in_every_position() {
 
 #[test]
 fn compact_rules_match_the_plain_parse() {
-    let text = "mixed-port: 7890\nrules:\n  - DOMAIN,a.com,DIRECT # note\n  # comment\n\n  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve\n  - MATCH,PROXY\nmode: rule\n";
+    let text = "mixed-port: 7890\nrules:\n  - DOMAIN,a.com,DIRECT # note\n  # comment\n\n  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve\n  - MATCH,PROXY\n  - \"DOMAIN,b.com,DIRECT\"\n  - 'null'\n  - \"\"\nmode: rule\n";
     let compact = parse_document(text).unwrap();
     let plain = parse_document_plain(text).unwrap();
     assert!(!compact.root.contains_key("rules"));
     let compact_rules: Vec<&str> = compact.rules.as_ref().unwrap().iter().collect();
     assert_eq!(serde_json::json!(compact_rules), plain.root["rules"]);
     assert_eq!(compact.root["mode"], plain.root["mode"]);
-    assert_eq!(compact.lines.rules, vec![3, 6, 7]);
+    assert_eq!(compact.lines.rules, vec![3, 6, 7, 8, 9, 10]);
 }
 
 #[test]
-fn compact_rules_fall_back_on_quotes_and_flow() {
+fn compact_rules_fall_back_on_flow_anchors_and_non_strings() {
     for text in [
-        "rules:\n  - \"DOMAIN,a.com,DIRECT\"\n  - MATCH,P\n",
+        "rules:\n  - \"DOMAIN,a.com,DIRECT\"\n  - 1\n",
         "rules: [MATCH,P]\n",
         "rules:\n  - &x MATCH,P\n",
         "rules:\n  - a: b\n",
-        "rules:\n  - AND,((DOMAIN,a),(NETWORK,UDP)),X\n  - 'MATCH,P'\n",
+        "rules:\n  - !!str MATCH,P\n",
     ] {
         let parsed = parse_document(text).unwrap();
         assert!(parsed.rules.is_none(), "{text}");

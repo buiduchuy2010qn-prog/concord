@@ -20,8 +20,11 @@ pub(crate) enum DomainItem {
     Suffix,
     Keyword,
     Wildcard,
-    Regex(Matcher),
+    Regex(Box<Matcher>),
 }
+
+// A run holds one item per rule.
+const _: () = assert!(size_of::<DomainItem>() <= 16);
 
 enum Keywords {
     None,
@@ -76,7 +79,7 @@ impl DomainRun {
                     Some(literal) => subdomain.push((hash_key(literal), idx)),
                     None => wildcards.push((idx, payload.as_bytes().into())),
                 },
-                DomainItem::Regex(matcher) => regexes.push((idx, matcher)),
+                DomainItem::Regex(matcher) => regexes.push((idx, *matcher)),
             }
         }
         let keywords = if keywords.is_empty() {

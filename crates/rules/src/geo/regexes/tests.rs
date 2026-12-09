@@ -29,6 +29,14 @@ fn compile(patterns: &[impl AsRef<str>]) -> Vec<Regex> {
         .collect()
 }
 
+fn list(patterns: &[impl AsRef<str>]) -> SiteRegexes {
+    let mut list = SiteRegexes::default();
+    for pattern in patterns {
+        list.push(pattern.as_ref()).unwrap();
+    }
+    list
+}
+
 fn sample(hir: &Hir, rng: &mut StdRng, out: &mut String) {
     match hir.kind() {
         HirKind::Empty | HirKind::Look(_) => {}
@@ -93,10 +101,10 @@ fn names(pattern: &str, rng: &mut StdRng) -> Vec<String> {
 fn assert_as_one_by_one(label: &str, patterns: &[impl AsRef<str>]) {
     let mut rng = StdRng::seed_from_u64(11);
     let plain = compile(patterns);
-    let checked = SiteRegexes::new(compile(patterns));
+    let checked = list(patterns);
     for (pattern, regex) in patterns.iter().zip(&plain) {
         let pattern = pattern.as_ref();
-        let alone = SiteRegexes::new(compile(&[pattern]));
+        let alone = list(&[pattern]);
         let mut matched = 0;
         for name in names(pattern, &mut rng) {
             let expected = regex.is_match(&name);
@@ -115,7 +123,7 @@ fn assert_as_one_by_one(label: &str, patterns: &[impl AsRef<str>]) {
 #[test]
 fn only_what_every_match_holds_is_asked_of_a_name() {
     let of = |pattern| {
-        let site = SiteRegex::new(Regex::new(pattern).unwrap());
+        let site = SiteRegex::new(pattern).unwrap();
         (String::from_utf8(site.suffix.into()).unwrap(), site.pairs)
     };
     let both = |a: &str, b: &str| pairs(a.as_bytes()) | pairs(b.as_bytes());
@@ -151,9 +159,9 @@ fn every_geosite_category_matches_as_its_regexes_do_one_by_one() {
     for (code, patterns) in &categories {
         assert_as_one_by_one(code, patterns);
         regexes += patterns.len();
-        checked += compile(patterns)
-            .into_iter()
-            .filter(|regex| SiteRegex::new(regex.clone()).pairs != 0)
+        checked += patterns
+            .iter()
+            .filter(|pattern| SiteRegex::new(pattern).unwrap().pairs != 0)
             .count();
     }
     println!(

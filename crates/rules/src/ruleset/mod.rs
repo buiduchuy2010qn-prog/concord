@@ -169,7 +169,11 @@ impl RuleSet {
         }
     }
 
-    pub fn from_entries(behavior: Behavior, entries: &[String], env: &CompileEnv) -> ParsedRuleSet {
+    pub fn from_entries(
+        behavior: Behavior,
+        entries: impl IntoIterator<Item = impl AsRef<str>>,
+        env: &CompileEnv,
+    ) -> ParsedRuleSet {
         let mut warnings = Vec::new();
         let mut geo_faults = Vec::new();
         let mut count = 0usize;
@@ -177,6 +181,7 @@ impl RuleSet {
             Behavior::Domain => {
                 let mut builder = DomainSetBuilder::new();
                 for entry in entries {
+                    let entry = entry.as_ref();
                     if entry.contains('/') {
                         warnings.push(format!(
                             "skip invalid domain from rule provider: invalid domain {entry:?}: slash is not allowed"
@@ -192,6 +197,7 @@ impl RuleSet {
             Behavior::IpCidr => {
                 let mut set = IpCidrSet::new();
                 for entry in entries {
+                    let entry = entry.as_ref();
                     if set.add_str(entry) {
                         count += 1;
                     } else {
@@ -250,15 +256,15 @@ impl RuleSet {
                     geo_faults: Vec::new(),
                 })
             }
-            Format::Yaml => Ok(Self::from_entries(
+            Format::Yaml => Ok(Self::from_entries(behavior, lines::yaml_items(bytes)?, env)),
+            Format::Text => Ok(Self::from_entries(
                 behavior,
-                &lines::yaml_items(bytes)?,
+                lines::text_items(&String::from_utf8_lossy(bytes)),
                 env,
             )),
-            Format::Text => Ok(Self::from_entries(behavior, &lines::text_items(bytes), env)),
             Format::DomainSet => Ok(Self::from_entries(
                 behavior,
-                &lines::domain_set_items(bytes),
+                lines::domain_set_items(&String::from_utf8_lossy(bytes)),
                 env,
             )),
         }

@@ -36,7 +36,7 @@ pub struct SourceLines {
 pub struct ParsedDocument {
     pub root: Map,
     pub lines: SourceLines,
-    /// The first document's top-level plain rule strings; `root` then has none.
+    /// The first document's top-level rule strings; `root` then has none.
     pub rules: Option<RuleLines>,
     /// Keys whose value defines an anchor or carries one an alias or merge copied in, by their
     /// path segments; a list item's segment is its index.
@@ -470,14 +470,13 @@ impl Builder {
         let is_key = self.expects_key();
         if !is_key {
             self.record_line(line);
-            if style == ScalarStyle::Plain
-                && anchor == 0
+            if anchor == 0
                 && tag.is_none()
                 && let Some(Frame::Seq {
                     items: Sequence::Rules(rules),
                     ..
                 }) = self.frames.last_mut()
-                && resolve_plain_non_string(text, false).is_none()
+                && (style != ScalarStyle::Plain || resolve_plain_non_string(text, false).is_none())
             {
                 rules.push(text);
                 return Ok(());

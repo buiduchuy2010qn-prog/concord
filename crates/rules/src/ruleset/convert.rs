@@ -96,7 +96,11 @@ fn rule_set_entries(buf: &[u8]) -> (Format, Vec<String>) {
             return (Format::Yaml, entries);
         }
     }
-    (Format::Text, lines::text_items(buf))
+    let text = String::from_utf8_lossy(buf);
+    (
+        Format::Text,
+        lines::text_items(&text).map(str::to_string).collect(),
+    )
 }
 
 fn parse_cidr(entry: &str) -> Option<String> {
@@ -161,7 +165,8 @@ pub(super) fn classify(entries: &[String]) -> Result<(Behavior, Vec<String>), Co
 }
 
 fn encode_keys(behavior: Behavior, keys: &[String]) -> Result<Vec<u8>, CompileSetError> {
-    let lines = lines::text_items(keys.join("\n").as_bytes());
+    let joined = keys.join("\n");
+    let lines: Vec<&str> = lines::text_items(&joined).collect();
     match behavior {
         Behavior::Domain => {
             let mut builder = DomainSetBuilder::new();

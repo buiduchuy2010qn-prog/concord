@@ -14,12 +14,14 @@ struct Counting;
 
 thread_local! {
     static ALLOCATED: Cell<usize> = const { Cell::new(0) };
+    static CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
 // SAFETY: allocation and deallocation are delegated to System with unchanged arguments.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let _ = ALLOCATED.try_with(|total| total.set(total.get() + layout.size()));
+        let _ = CALLS.try_with(|calls| calls.set(calls.get() + 1));
         // SAFETY: the caller satisfies GlobalAlloc's contract for this layout.
         unsafe { System.alloc(layout) }
     }
@@ -82,4 +84,61 @@ fn asking_a_domain_or_ipcidr_set_does_not_allocate() {
     let allocated = ALLOCATED.get();
     assert_eq!(answers, [true, false, true, false]);
     assert_eq!(allocated, 0);
+}
+
+#[test]
+fn reading_a_rule_set_allocates_what_the_set_keeps() {
+    const ENTRIES: usize = 1000;
+    let env = CompileEnv::new(Arc::new(GeoStore::new(".")), Arc::new(RuleSetStore::new()));
+    let lines = |line: fn(usize) -> String| (0..ENTRIES).map(line).collect::<String>();
+    let cidr = |i: usize| format!("10.{}.{}.0/24", i / 256, i % 256);
+    let cidrs: String = (0..ENTRIES).map(|i| format!("{}\n", cidr(i))).collect();
+    let items: String = (0..ENTRIES)
+        .map(|i| match i % 3 {
+            0 => format!("  - {}\n", cidr(i)),
+            1 => format!("  - '{}'\n", cidr(i)),
+            _ => format!("  - \"{}\"\n", cidr(i)),
+        })
+        .collect();
+    let cases = [
+        (
+            Behavior::Domain,
+            Format::Text,
+            lines(|i| format!("+.h{i}.example.test\n")),
+            2,
+        ),
+        (
+            Behavior::Domain,
+            Format::Yaml,
+            format!(
+                "payload:\n{}",
+                lines(|i| format!("  - '+.h{i}.example.test'\n"))
+            ),
+            2,
+        ),
+        (
+            Behavior::Domain,
+            Format::DomainSet,
+            lines(|i| format!(".h{i}.example.test\n")),
+            3,
+        ),
+        (Behavior::IpCidr, Format::Text, cidrs, 0),
+        (
+            Behavior::IpCidr,
+            Format::Yaml,
+            format!("payload:\n{items}"),
+            0,
+        ),
+    ];
+    for (behavior, format, source, per_entry) in cases {
+        CALLS.set(0);
+        let parsed =
+            RuleSet::parse_bounded(behavior, format, source.as_bytes(), &env, 1 << 20).unwrap();
+        let calls = CALLS.get();
+        assert_eq!(parsed.set.count(), ENTRIES);
+        assert!(
+            calls < per_entry * ENTRIES + 200,
+            "{behavior:?} {format:?}: {calls} allocations"
+        );
+    }
 }

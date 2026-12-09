@@ -3,7 +3,7 @@
 use regex::Regex;
 use regex_syntax::hir::{Hir, HirKind, Look};
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct SiteRegexes(Vec<SiteRegex>);
 
 /// A pattern with what a name must hold for it to match, each cheaper to test than a search.
@@ -15,8 +15,9 @@ struct SiteRegex {
 }
 
 impl SiteRegexes {
-    pub(crate) fn new(regexes: Vec<Regex>) -> SiteRegexes {
-        SiteRegexes(regexes.into_iter().map(SiteRegex::new).collect())
+    pub(crate) fn push(&mut self, pattern: &str) -> Result<(), regex::Error> {
+        self.0.push(SiteRegex::new(pattern)?);
+        Ok(())
     }
 
     pub(crate) fn is_match(&self, host: &str) -> bool {
@@ -31,8 +32,11 @@ impl SiteRegexes {
 }
 
 impl SiteRegex {
-    fn new(regex: Regex) -> SiteRegex {
-        let hir = regex_syntax::parse(regex.as_str()).ok();
+    /// Takes the pattern, not a built `Regex`: what a name must hold is read with the default
+    /// syntax options, so the search has to be built with them too.
+    fn new(pattern: &str) -> Result<SiteRegex, regex::Error> {
+        let regex = Regex::new(pattern)?;
+        let hir = regex_syntax::parse(pattern).ok();
         let parts = hir.as_ref().map_or(&[][..], |hir| match hir.kind() {
             HirKind::Concat(parts) => parts.as_slice(),
             _ => std::slice::from_ref(hir),
@@ -41,7 +45,7 @@ impl SiteRegex {
             [.., last, end] if matches!(end.kind(), HirKind::Look(Look::End)) => literal(last),
             _ => None,
         };
-        SiteRegex {
+        Ok(SiteRegex {
             suffix: suffix.unwrap_or_default().into(),
             // Every match runs through each part of a concatenation, so it holds each literal.
             pairs: parts
@@ -49,7 +53,7 @@ impl SiteRegex {
                 .filter_map(literal)
                 .fold(0, |mask, literal| mask | pairs(literal)),
             regex,
-        }
+        })
     }
 }
 
