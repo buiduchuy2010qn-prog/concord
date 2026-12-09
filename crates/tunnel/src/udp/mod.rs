@@ -467,7 +467,7 @@ impl Session {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicUsize;
     use std::task::Poll;
@@ -490,7 +490,7 @@ mod tests {
 
     mod alloc;
     mod assoc;
-    mod lifecycle;
+    pub(crate) mod lifecycle;
 
     #[tokio::test]
     async fn a_flow_named_by_its_connection_follows_the_client_and_no_other_connection() {
@@ -544,10 +544,12 @@ mod tests {
         accepts: Mutex<VecDeque<usize>>,
         batched: Mutex<Vec<Vec<Vec<u8>>>>,
         recv_batches: bool,
+        recv_error: Option<io::ErrorKind>,
         arriving: Mutex<VecDeque<(Vec<u8>, SocketAddr)>>,
         /// Sends take part in Tokio's cooperative budget, as a Tokio socket's do.
         budgeted: bool,
         watched: AtomicUsize,
+        probes: AtomicUsize,
     }
 
     impl Wire {
@@ -633,6 +635,9 @@ mod tests {
             _cx: &mut Context<'_>,
             batch: &mut RecvBatch,
         ) -> Poll<io::Result<()>> {
+            if let Some(kind) = self.recv_error {
+                return Poll::Ready(Err(kind.into()));
+            }
             let mut arriving = lock(&self.arriving);
             if arriving.is_empty() {
                 return Poll::Pending;
@@ -648,6 +653,13 @@ mod tests {
                 (taken[index].0.len(), Some(taken[index].1))
             });
             Poll::Ready(Ok(()))
+        }
+
+        fn next_recv_len(&self) -> io::Result<usize> {
+            self.probes.fetch_add(1, Ordering::Relaxed);
+            Ok(lock(&self.arriving)
+                .front()
+                .map_or(0, |(payload, _)| payload.len()))
         }
     }
 
@@ -714,7 +726,10 @@ mod tests {
     }
 
     struct Collect {
+        /// Datagrams of any size it still takes.
         room: usize,
+        /// The bytes of one more datagram it takes once `room` is spent.
+        spare: Option<usize>,
         got: Vec<(Vec<u8>, Address)>,
     }
 
@@ -722,17 +737,26 @@ mod tests {
         fn new(room: usize) -> Self {
             Collect {
                 room,
+                spare: None,
                 got: Vec::new(),
             }
         }
     }
 
     impl ReplyOut for Collect {
-        fn room(&self) -> usize {
-            self.room - self.got.len()
+        fn room(&mut self) -> usize {
+            self.room
+        }
+
+        fn fits(&mut self, len: usize) -> bool {
+            self.room > 0 || self.spare.is_some_and(|spare| len <= spare)
         }
 
         fn put(&mut self, payload: &[u8], from: &Address) -> io::Result<()> {
+            match self.room.checked_sub(1) {
+                Some(room) => self.room = room,
+                None => self.spare = None,
+            }
             self.got.push((payload.to_vec(), from.clone()));
             Ok(())
         }
@@ -1589,6 +1613,58 @@ mod tests {
         let bytes: usize = payloads.iter().map(Vec::len).sum();
         let record = &session.registration.tracked().record;
         assert_eq!(record.download.load(Ordering::Relaxed), bytes as u64);
+    }
+
+    #[tokio::test]
+    async fn past_its_room_an_adopted_session_reads_only_a_datagram_that_fits() {
+        let (_tunnel, inner) = inner();
+        let wire = Arc::new(Wire {
+            recv_batches: true,
+            ..Wire::default()
+        });
+        let from = SocketAddr::from(([1, 1, 1, 1], 53));
+        let payloads = [vec![1; 10], vec![2; 10], vec![3; 500], vec![4; 10]];
+        lock(&wire.arriving).extend(payloads.iter().map(|payload| (payload.clone(), from)));
+        let session = session(&inner, Arc::clone(&wire), Arc::default());
+        let reply = Arc::new(Adopting::default());
+        assert!(adopt(
+            &inner,
+            &session,
+            &(reply.clone() as Arc<dyn UdpReply>)
+        ));
+        let source = lock(&reply.source).take().unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut poll = |out: &mut Collect| source.poll_replies(&mut cx, out);
+
+        let mut first = Collect::new(2);
+        assert_eq!(poll(&mut first), Poll::Ready(Replies::Received));
+        assert_eq!(
+            wire.probes.load(Ordering::Relaxed),
+            0,
+            "no room at all asks nothing of the socket"
+        );
+        let mut short = Collect {
+            spare: Some(100),
+            ..Collect::new(0)
+        };
+        assert_eq!(poll(&mut short), Poll::Ready(Replies::Received));
+        assert!(short.got.is_empty(), "the next datagram does not fit");
+        assert_eq!(lock(&wire.arriving).len(), 2, "and stays in the socket");
+        let mut enough = Collect {
+            spare: Some(500),
+            ..Collect::new(0)
+        };
+        assert_eq!(poll(&mut enough), Poll::Ready(Replies::Received));
+        let mut rest = Collect::new(32);
+        assert_eq!(poll(&mut rest), Poll::Ready(Replies::Drained));
+
+        let got: Vec<_> = [first, enough, rest]
+            .into_iter()
+            .flat_map(|out| out.got)
+            .map(|(payload, _)| payload)
+            .collect();
+        assert_eq!(got, payloads);
+        assert_eq!(wire.probes.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]

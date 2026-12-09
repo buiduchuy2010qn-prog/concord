@@ -124,6 +124,10 @@ impl TxPool {
         self.driver.register(waker);
     }
 
+    pub fn capacity(&self) -> usize {
+        self.slots
+    }
+
     pub fn free_count(&self) -> usize {
         self.lock().free.len()
     }

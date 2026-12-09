@@ -422,6 +422,17 @@ pub fn fragment_count(packet: &[u8], mtu: usize) -> Option<usize> {
     Some(l4.div_ceil(step))
 }
 
+/// [`fragment_count`] for a packet of either family carrying `l4` bytes after its fixed header.
+pub fn fragments_for(v4: bool, l4: usize, mtu: usize) -> Option<usize> {
+    let header = if v4 {
+        IPV4_HEADER
+    } else {
+        IPV6_HEADER + IPV6_FRAG_HEADER
+    };
+    let step = mtu.checked_sub(header)? & !7;
+    (step != 0).then(|| l4.div_ceil(step))
+}
+
 /// Writes fragment `index` of a whole IP packet to `out`, as sing-tun cuts a reply datagram that
 /// exceeds the TUN MTU (`stack_go_udp.go:429-454`, `flow_mtu.go:76-128`): payload blocks of a
 /// multiple of 8 bytes, no DF on IPv4, and a fragment header after the fixed header on IPv6.

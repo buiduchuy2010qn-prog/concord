@@ -589,8 +589,12 @@ impl UdpReply for ClosingReply {
 struct Puts<'a>(&'a ClosingReply);
 
 impl ReplyOut for Puts<'_> {
-    fn room(&self) -> usize {
+    fn room(&mut self) -> usize {
         2
+    }
+
+    fn fits(&mut self, _len: usize) -> bool {
+        false
     }
 
     fn put(&mut self, payload: &[u8], _from: &Address) -> io::Result<()> {

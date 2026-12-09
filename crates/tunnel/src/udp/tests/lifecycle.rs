@@ -80,7 +80,7 @@ fn waiting_quic_flow(deadline: Instant) -> Arc<Flow> {
     Flow::new(0, SniffState::Waiting { sniffer, deadline })
 }
 
-pub(super) struct GateOutbound {
+pub(crate) struct GateOutbound {
     info: OutboundInfo,
     pub(super) dials: AtomicUsize,
     entered: Notify,
@@ -93,7 +93,7 @@ pub(super) struct GateOutbound {
 }
 
 impl GateOutbound {
-    pub(super) fn arc(
+    pub(crate) fn arc(
         paused: bool,
         wires: impl IntoIterator<Item = Arc<dyn PacketSession>>,
     ) -> Arc<Self> {
@@ -228,7 +228,7 @@ impl NodeFactory for StaticFactory {
     }
 }
 
-pub(super) fn test_runtime(
+pub(crate) fn test_runtime(
     tunnel: &Tunnel,
     inner: &Arc<Inner>,
     outbound: Arc<dyn Outbound>,
@@ -2649,6 +2649,33 @@ async fn routing_counts_the_sub_rule_it_accepts_a_candidate_from() {
 }
 
 #[tokio::test]
+async fn a_rules_route_carries_its_chain_whether_or_not_it_counts() {
+    let (tunnel, inner) = inner();
+    let yaml = "proxy-groups: [{name: G, type: select, proxies: [DIRECT]}]\nrules: ['MATCH,G']";
+    let runtime = test_runtime_with_profile(
+        &tunnel,
+        &inner,
+        GateOutbound::node("DIRECT", true),
+        Dispatcher::new(DispatcherConfig::default()),
+        profile_of(yaml),
+    );
+    let live = LiveOptions {
+        mode: TunnelMode::Rule,
+        ..Default::default()
+    };
+    for touch in [Touch::Yes, Touch::No] {
+        let mut flow = udp_state(target());
+        let decision = crate::route::route(&mut flow, &runtime, &live, touch)
+            .await
+            .unwrap();
+        let chain: Vec<&str> = decision.chain.iter().map(|name| &**name).collect();
+        assert_eq!(chain, ["DIRECT", "G"]);
+        assert_eq!(decision.provider_chain.len(), 2);
+        assert_eq!(&*decision.rule.as_ref().unwrap().type_name, "Match");
+    }
+}
+
+#[tokio::test]
 async fn sessions_through_two_live_outbounds_have_different_keys() {
     let (_tunnel, inner) = inner();
     let (first, reply, dst, state, closes) = plain_spec_parts(&inner);
@@ -2824,8 +2851,12 @@ async fn a_writer_error_after_management_close_keeps_the_core_reason() {
 async fn a_fatal_adopted_write_closes_before_counter_interest_can_unwind() {
     struct BrokenOut;
     impl ReplyOut for BrokenOut {
-        fn room(&self) -> usize {
+        fn room(&mut self) -> usize {
             1
+        }
+
+        fn fits(&mut self, _len: usize) -> bool {
+            false
         }
 
         fn put(&mut self, _: &[u8], _: &Address) -> io::Result<()> {
@@ -2858,6 +2889,47 @@ async fn a_fatal_adopted_write_closes_before_counter_interest_can_unwind() {
         Some(&"counter interest unwound")
     );
     assert!(session.registration.tracked().record.cancel.is_cancelled());
+}
+
+#[tokio::test]
+async fn a_failed_adopted_receive_records_why_the_session_ended() {
+    struct Unused;
+    impl ReplyOut for Unused {
+        fn room(&mut self) -> usize {
+            1
+        }
+
+        fn fits(&mut self, _len: usize) -> bool {
+            false
+        }
+
+        fn put(&mut self, _: &[u8], _: &Address) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let table = ConnTable::new(
+        Arc::new(UnwindOnCounterInterest::default()),
+        crate::test_tasks(),
+    );
+    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
+    let inner = tunnel.inner().clone();
+    let wire = Arc::new(Wire {
+        recv_batches: true,
+        recv_error: Some(io::ErrorKind::TimedOut),
+        ..Wire::default()
+    });
+    let reply = Arc::new(Adopting::default());
+    let session = session_with(&inner, wire, reply.clone());
+    let writer: Arc<dyn UdpReply> = reply.clone();
+    assert!(adopt(&inner, &session, &writer));
+    let source = lock(&reply.source).take().unwrap();
+
+    let polled = source.poll_replies(&mut Context::from_waker(Waker::noop()), &mut Unused);
+
+    assert_eq!(polled, Poll::Ready(Replies::Ended));
+    let record = &session.registration.tracked().record;
+    assert_eq!(record.settle_end().reason, EndReason::Timeout);
 }
 
 /// A flow bound to `session` with one datagram waiting for its flush.

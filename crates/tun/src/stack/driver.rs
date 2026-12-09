@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use concord_common::Tasks;
 use concord_netstack::frag::Reassembler;
-use concord_netstack::wire::{IPV6_FRAG_HEADER, IPV6_HEADER, L4Checksum};
+use concord_netstack::wire::L4Checksum;
 use concord_netstack::{
     MIN_FLOW_CAPACITY, POOL_LIMIT, POOL_LIMIT_MIN, StackConfig, TcpConfig, TcpStack,
 };
@@ -28,6 +28,7 @@ use super::own_wake::OwnWake;
 use super::pool::{Slot, TxPool};
 use super::queues::Queues;
 use super::replies::ReplySources;
+use super::reply_packet::most_reply_slots;
 use super::stats::report;
 use super::udp::{TABLE_LIMIT, UdpTable};
 use super::{DnsConfig, FlowSink, StackOptions};
@@ -44,13 +45,7 @@ const RX_BUFFER: usize = 65_536 + 10;
 const MAX_FRAME: usize = 65_535;
 
 fn tx_pool_slots(mtu: usize) -> usize {
-    let step = mtu.saturating_sub(IPV6_HEADER + IPV6_FRAG_HEADER) & !7;
-    let max_fragments = if step == 0 {
-        0
-    } else {
-        MAX_FRAME.div_ceil(step)
-    };
-    MAX_BATCH.max(max_fragments)
+    MAX_BATCH.max(most_reply_slots(mtu))
 }
 
 fn udp_table_limit(queue: &QueueRole) -> usize {
@@ -368,7 +363,8 @@ impl<D: Device> Driver<D> {
             self.tcp.len(),
         );
         self.retire_rx();
-        busy |= replies_left;
+        // Nothing else wakes a source `drain` found no room for once the writes above free it.
+        busy |= replies_left || self.replies.servable();
         self.drained = !busy;
         if busy {
             cx.waker().wake_by_ref();
@@ -432,6 +428,77 @@ mod owner_tests {
     impl FlowSink for Idle {
         fn tcp(&self, _: concord_common::FlowKey, _: concord_common::BoxStream) {}
         fn udp(&self, _: concord_common::FlowKey, _: &[u8], _: &Arc<dyn concord_common::UdpReply>) {
+        }
+    }
+
+    #[tokio::test]
+    async fn a_source_left_without_slots_is_polled_once_the_writes_free_them() {
+        struct Writes(bool);
+        impl Device for Writes {
+            fn poll_recv(&self, _: &mut Context<'_>, _: &mut [u8]) -> Poll<io::Result<usize>> {
+                Poll::Pending
+            }
+            fn poll_send(&self, _: &mut Context<'_>, packet: &[u8]) -> Poll<io::Result<usize>> {
+                if self.0 {
+                    Poll::Ready(Ok(packet.len()))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+        #[derive(Default)]
+        struct Count(std::sync::atomic::AtomicUsize);
+        impl concord_common::ReplySource for Count {
+            fn poll_replies(
+                &self,
+                _: &mut Context<'_>,
+                _: &mut dyn concord_common::ReplyOut,
+            ) -> Poll<concord_common::Replies> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Poll::Pending
+            }
+        }
+        impl std::task::Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        for writable in [true, false] {
+            let mut driver = Driver::new(
+                StackOptions::new(concord_common::Tasks::current(
+                    Default::default(),
+                    Default::default(),
+                )),
+                Writes(writable),
+                Arc::new(Idle),
+                QueueRole::Single,
+            );
+            let mut queued = Vec::new();
+            driver.pool.take_up_to(&mut queued, usize::MAX);
+            for mut slot in queued {
+                slot.len = 1;
+                driver.pool.push_filled(slot);
+            }
+            let source = Arc::new(Count::default());
+            let queue = driver.replies.queue().upgrade().unwrap();
+            queue.adopt("10.0.0.2:5000".parse().unwrap(), source.clone());
+            let woken = Arc::new(Count::default());
+            let waker = std::task::Waker::from(woken.clone());
+            let mut cx = Context::from_waker(&waker);
+
+            assert!(driver.poll_run(&mut cx).is_pending());
+
+            assert_eq!(source.0.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                woken.0.load(Ordering::Relaxed) > 0,
+                writable,
+                "the driver runs again only once a slot is free"
+            );
+            if writable {
+                assert!(driver.poll_run(&mut cx).is_pending());
+                assert_eq!(source.0.load(Ordering::Relaxed), 1);
+            }
         }
     }
 

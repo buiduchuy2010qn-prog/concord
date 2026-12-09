@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 
 use concord_common::Address;
 use concord_netstack::wire::{
-    L4Checksum, UDP_HEADER, build_udp, fragment_count, ip_header_len, write_fragment,
+    L4Checksum, UDP_HEADER, build_udp, fragment_count, fragments_for, ip_header_len, write_fragment,
 };
 
 use super::pool::Slot;
@@ -49,6 +49,22 @@ impl<'a> ReplyPacket<'a> {
         whole.truncate(len);
         Ok(fragment_count(&whole, mtu).map(|count| Fragments { whole, mtu, count }))
     }
+}
+
+/// The slots a reply of `payload` bytes to `local` takes at `mtu`, or `None` when it cannot be
+/// cut to fit.
+pub(super) fn reply_slots(payload: usize, local: SocketAddr, mtu: usize) -> Option<usize> {
+    let l4 = UDP_HEADER + payload;
+    if ip_header_len(local.ip()) + l4 <= mtu {
+        return Some(1);
+    }
+    fragments_for(local.is_ipv4(), l4, mtu)
+}
+
+/// The most slots one reply can take at `mtu`: an IPv6 one whose UDP datagram is as long as
+/// its length field allows.
+pub(super) fn most_reply_slots(mtu: usize) -> usize {
+    fragments_for(false, usize::from(u16::MAX), mtu).unwrap_or(1)
 }
 
 pub(super) struct Fragments {

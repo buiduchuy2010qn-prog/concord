@@ -420,6 +420,14 @@ impl PacketSession for DirectPacketSession {
         }
     }
 
+    fn next_recv_len(&self) -> io::Result<usize> {
+        match &*self.io() {
+            Io::Tokio(socket) => UdpBatch::next_len(socket),
+            Io::Watched { socket, .. } => UdpBatch::next_len(&**socket),
+            Io::Closed => Err(gone()),
+        }
+    }
+
     /// Moves the socket from Tokio's reactor to `watcher`. The write lock is held across the
     /// move, so no send or receive sees the socket while nothing watches it; a socket that can
     /// be neither watched nor handed back closes the session.

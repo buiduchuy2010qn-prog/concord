@@ -184,8 +184,12 @@ struct Tray {
 }
 
 impl ReplyOut for Tray {
-    fn room(&self) -> usize {
+    fn room(&mut self) -> usize {
         self.room - self.taken
+    }
+
+    fn fits(&mut self, _len: usize) -> bool {
+        false
     }
 
     fn put(&mut self, _payload: &[u8], _from: &Address) -> io::Result<()> {

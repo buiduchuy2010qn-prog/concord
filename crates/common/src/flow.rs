@@ -114,8 +114,15 @@ pub enum Replies {
     Ended,
 }
 
+/// Where a [`ReplySource`] puts what it receives. Past its [`room`](Self::room), a source reads
+/// a datagram only once [`fits`](Self::fits) says its length does, so one that does not stays
+/// queued in its socket.
 pub trait ReplyOut {
-    fn room(&self) -> usize;
+    /// How many datagrams it takes without asking their lengths.
+    fn room(&mut self) -> usize;
+
+    /// Whether it holds room for one more datagram of `len` bytes.
+    fn fits(&mut self, len: usize) -> bool;
 
     /// `from` is the address the application sent to. An error of kind `BrokenPipe` means
     /// the client is gone; any other loses this datagram only.

@@ -280,15 +280,22 @@ impl ReplySource for Adopted {
             // To the first empty read: only that read leaves the waker with the socket, and a
             // writer told to poll again would come back through the scheduler to make it.
             loop {
-                let room = out.room();
+                let mut room = out.room();
                 if room == 0 {
-                    return Poll::Ready(Replies::Received);
+                    // Short of room for a datagram of any size: one is read only once its
+                    // length shows it fits, and the rest wait in the socket.
+                    let next = || session.inner.next_recv_len().ok();
+                    if !out.fits(0) || !next().is_some_and(|len| out.fits(len)) {
+                        return Poll::Ready(Replies::Received);
+                    }
+                    room = 1;
                 }
                 batch.limit(room);
                 match session.inner.poll_recv_batch(cx, batch) {
                     Poll::Pending if received => return Poll::Ready(Replies::Drained),
                     Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(_)) => {
+                    Poll::Ready(Err(err)) => {
+                        session.end(ConnEnd::of_error(&err));
                         session.close();
                         return Poll::Ready(Replies::Ended);
                     }
