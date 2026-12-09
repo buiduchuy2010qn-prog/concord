@@ -19,7 +19,7 @@ use self::wire::{
 #[cfg(test)]
 use self::wire::{TYPE_CLIENT, TYPE_SERVER};
 use super::window::SlidingWindow;
-use crate::addr_codec::MAX_ADDR_LEN;
+use crate::addr_codec::{MAX_ADDR_LEN, SOCKS};
 use crate::ctx::Clock;
 use crate::dgram::{Encoder, Opener};
 use crate::util::{invalid_data, unix_secs};
@@ -212,6 +212,10 @@ impl Encoder for SsUdp {
             Mode::Session(session) => self.seal_2022(pkt, dst, session),
         }
     }
+
+    fn prefix(&self, dst: &Address, head: &mut [u8]) -> Option<io::Result<usize>> {
+        matches!(self.mode, Mode::Legacy(Legacy::Plain)).then(|| SOCKS.write_into(dst, head))
+    }
 }
 
 impl Opener for SsUdp {
@@ -387,6 +391,27 @@ mod tests {
             CipherKind::NONE,
         ] {
             round_trip_v1(kind);
+        }
+    }
+
+    #[test]
+    fn only_an_unsealed_payload_is_framed_beside_itself() {
+        let dst = Address::new("203.0.113.9", 53);
+        let codec = |kind| SsUdp::new(kind, &key_for(kind), &[], clock()).unwrap();
+        let mut head = [0xff; 64];
+
+        let none = codec(CipherKind::NONE);
+        let len = none.prefix(&dst, &mut head).unwrap().unwrap();
+        let mut whole = PacketBuf::from_slice(b"payload");
+        none.encode(&mut whole, &dst).unwrap();
+        assert_eq!([&head[..len], b"payload"].concat(), whole.as_slice());
+
+        for kind in [
+            CipherKind::AES_128_GCM,
+            CipherKind::AES_256_CTR,
+            CipherKind::AEAD2022_BLAKE3_AES_128_GCM,
+        ] {
+            assert!(codec(kind).prefix(&dst, &mut head).is_none(), "{kind}");
         }
     }
 

@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 
-use concord_common::{Address, DialCx, PacketBuf, PacketSession};
+use concord_common::{Address, Datagram, DialCx, PacketBuf, PacketSession};
+use concord_platform::{SplitDatagram, UDP_BATCH, UdpBatch};
 use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
@@ -30,7 +31,7 @@ impl Drop for Watch {
 }
 
 enum Carrier {
-    Socket(UdpSocket),
+    Socket(UdpSocket, UdpBatch),
     /// The UDP of a `dialer-proxy`, as mihomo's `ListenPacket` through a proxy dialer.
     Session(Arc<dyn PacketSession>),
 }
@@ -60,6 +61,7 @@ impl<C: Encoder + Opener> UdpRelay<C> {
                 cx.env
                     .sockets
                     .bind_udp(relay.ip(), &egress.sock_opts(cx.env))?,
+                UdpBatch::default(),
             ),
         };
         Ok(Self::with_carrier(carrier, relay, codec, watch))
@@ -77,6 +79,70 @@ impl<C: Encoder + Opener> UdpRelay<C> {
             _watch: watch,
         }
     }
+
+    /// `payload` as it goes on the wire, with `below` bytes of front room for a carrier that
+    /// frames it again.
+    fn frame(&self, payload: &[u8], dst: &Address, below: usize) -> io::Result<PacketBuf> {
+        // More front room than the default would leave less than a whole datagram's.
+        let front = (self.codec.headroom() + below).min(PacketBuf::DEFAULT_HEADROOM);
+        let mut wire = PacketBuf::with_headroom(front);
+        wire.extend_from_slice(payload);
+        self.codec.encode(&mut wire, dst)?;
+        Ok(wire)
+    }
+
+    /// Frames `batch` and sends it with one call. A payload the codec leaves unchanged is sent
+    /// from where the caller holds it.
+    fn poll_send_framed(
+        &self,
+        cx: &mut Context<'_>,
+        socket: &UdpSocket,
+        gso: &UdpBatch,
+        batch: &[Datagram<'_>],
+    ) -> Poll<io::Result<usize>> {
+        ready!(socket.poll_send_ready(cx))?;
+        let mut heads = PacketBuf::with_headroom(0);
+        let mut ends = [0usize; UDP_BATCH];
+        let mut sealed = [const { None::<PacketBuf> }; UDP_BATCH];
+        let mut count = 0;
+        for ((datagram, end), whole) in batch.iter().zip(&mut ends).zip(&mut sealed) {
+            let dst = Address::Socket(datagram.dst);
+            let framed = match self.codec.prefix(&dst, heads.spare_mut()) {
+                Some(written) => written.map(|len| heads.advance(len)),
+                None => self
+                    .frame(datagram.payload, &dst, 0)
+                    .map(|wire| *whole = Some(wire)),
+            };
+            match framed {
+                Ok(()) => *end = heads.len(),
+                Err(err) if count == 0 => return Poll::Ready(Err(err)),
+                // Its error is returned once it is the first.
+                Err(_) => break,
+            }
+            count += 1;
+        }
+        let unfilled = SplitDatagram {
+            head: &[],
+            body: &[],
+            dst: self.relay,
+        };
+        let mut wire = [unfilled; UDP_BATCH];
+        let mut start = 0;
+        for (((slot, datagram), &end), whole) in wire.iter_mut().zip(batch).zip(&ends).zip(&sealed)
+        {
+            slot.head = heads.as_slice().get(start..end).unwrap_or_default();
+            slot.body = whole.as_ref().map_or(datagram.payload, PacketBuf::as_slice);
+            start = end;
+        }
+        let wire = wire.get(..count).unwrap_or_default();
+        loop {
+            match gso.send_split(socket, wire) {
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                sent => return Poll::Ready(sent),
+            }
+            ready!(socket.poll_send_ready(cx))?;
+        }
+    }
 }
 
 impl<C: Encoder + Opener> PacketSession for UdpRelay<C> {
@@ -90,16 +156,12 @@ impl<C: Encoder + Opener> PacketSession for UdpRelay<C> {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         let below = match &self.carrier {
-            Carrier::Socket(_) => 0,
+            Carrier::Socket(..) => 0,
             Carrier::Session(session) => session.headroom(),
         };
-        // More front room than the default would leave less than a whole datagram's.
-        let front = (self.codec.headroom() + below).min(PacketBuf::DEFAULT_HEADROOM);
-        let mut wire = PacketBuf::with_headroom(front);
-        wire.extend_from_slice(pkt.as_slice());
-        self.codec.encode(&mut wire, dst)?;
+        let mut wire = self.frame(pkt.as_slice(), dst, below)?;
         match &self.carrier {
-            Carrier::Socket(socket) => socket
+            Carrier::Socket(socket, _) => socket
                 .poll_send_to(cx, wire.as_slice(), self.relay)
                 .map_ok(drop),
             Carrier::Session(session) => session.poll_send(cx, &mut wire, &self.relay_addr),
@@ -112,7 +174,7 @@ impl<C: Encoder + Opener> PacketSession for UdpRelay<C> {
                 return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
             }
             match &self.carrier {
-                Carrier::Socket(socket) => {
+                Carrier::Socket(socket, _) => {
                     let mut read = ReadBuf::new(buf.spare_mut());
                     ready!(socket.poll_recv_from(cx, &mut read))?;
                     let n = read.filled().len();
@@ -137,6 +199,30 @@ impl<C: Encoder + Opener> PacketSession for UdpRelay<C> {
         if let Carrier::Session(session) = &self.carrier {
             session.close();
         }
+    }
+
+    fn batches(&self) -> bool {
+        UdpBatch::SENDS && matches!(self.carrier, Carrier::Socket(..))
+    }
+
+    fn poll_send_batch(
+        &self,
+        cx: &mut Context<'_>,
+        batch: &[Datagram<'_>],
+    ) -> Poll<io::Result<usize>> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        let Carrier::Socket(socket, gso) = &self.carrier else {
+            return Poll::Ready(Err(io::ErrorKind::Unsupported.into()));
+        };
+        if let [one] = batch {
+            let wire = self.frame(one.payload, &Address::Socket(one.dst), 0)?;
+            return socket
+                .poll_send_to(cx, wire.as_slice(), self.relay)
+                .map_ok(|_| 1);
+        }
+        self.poll_send_framed(cx, socket, gso, batch)
     }
 }
 
@@ -220,6 +306,149 @@ mod tests {
         assert!(relay.poll_send(cx, &mut second, &dst).is_ready());
         assert!(relay.poll_send(cx, &mut first, &dst).is_ready());
         assert_eq!(*lock(&gate.sent), [b"+bbbbb".to_vec(), b"+aaaa".to_vec()]);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "a loopback socket")]
+    async fn only_a_socket_of_its_own_batches() {
+        let at = SocketAddr::from(([127, 0, 0, 1], 1));
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let owned = UdpRelay::with_carrier(
+            Carrier::Socket(socket, UdpBatch::default()),
+            at,
+            Marked(1),
+            None,
+        );
+        let carried = UdpRelay::with_carrier(
+            Carrier::Session(Arc::new(Gate::default())),
+            at,
+            Marked(1),
+            None,
+        );
+
+        assert_eq!(owned.batches(), UdpBatch::SENDS);
+        assert!(!carried.batches());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    async fn arrival(peer: &UdpSocket) -> Vec<u8> {
+        let mut got = [0u8; 16];
+        let received =
+            tokio::time::timeout(std::time::Duration::from_secs(10), peer.recv(&mut got));
+        let n = received.await.expect("nothing arrived").unwrap();
+        got[..n].to_vec()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "a loopback socket pair")]
+    async fn a_datagram_that_cannot_be_framed_fails_only_once_it_is_first() {
+        /// Refuses to frame for port 9.
+        struct Refusing;
+
+        impl Encoder for Refusing {
+            fn headroom(&self) -> usize {
+                1
+            }
+
+            fn encode(&self, pkt: &mut PacketBuf, dst: &Address) -> io::Result<()> {
+                if dst.port() == 9 {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                pkt.prepend(1).copy_from_slice(b"+");
+                Ok(())
+            }
+        }
+
+        impl Opener for Refusing {
+            fn open(&self, _pkt: &mut PacketBuf) -> io::Result<Address> {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+        }
+
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay = UdpRelay::with_carrier(
+            Carrier::Socket(
+                UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+                UdpBatch::default(),
+            ),
+            peer.local_addr().unwrap(),
+            Refusing,
+            None,
+        );
+        let to = |port| SocketAddr::from(([10, 0, 0, 1], port));
+        let batch = [(b"a", 1), (b"b", 9), (b"c", 1)].map(|(payload, port)| Datagram {
+            payload,
+            dst: to(port),
+        });
+        let send = |from: usize| {
+            let rest = &batch[from..];
+            let relay = &relay;
+            std::future::poll_fn(move |cx| relay.poll_send_batch(cx, rest))
+        };
+
+        assert_eq!(send(0).await.unwrap(), 1);
+        assert_eq!(
+            send(1).await.unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(arrival(&peer).await, b"+a");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "a loopback socket pair")]
+    async fn only_a_round_of_several_is_framed_beside_its_payloads() {
+        /// Marks which of the two framings a datagram took.
+        struct Tagged;
+
+        impl Encoder for Tagged {
+            fn headroom(&self) -> usize {
+                1
+            }
+
+            fn encode(&self, pkt: &mut PacketBuf, _dst: &Address) -> io::Result<()> {
+                pkt.prepend(1).copy_from_slice(b"e");
+                Ok(())
+            }
+
+            fn prefix(&self, _dst: &Address, head: &mut [u8]) -> Option<io::Result<usize>> {
+                head[0] = b'p';
+                Some(Ok(1))
+            }
+        }
+
+        impl Opener for Tagged {
+            fn open(&self, _pkt: &mut PacketBuf) -> io::Result<Address> {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+        }
+
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay = UdpRelay::with_carrier(
+            Carrier::Socket(socket, UdpBatch::default()),
+            peer.local_addr().unwrap(),
+            Tagged,
+            None,
+        );
+        let dst = SocketAddr::from(([10, 0, 0, 1], 1));
+        let batch = [b"x", b"y", b"z"].map(|payload| Datagram { payload, dst });
+        let send = |round| {
+            let relay = &relay;
+            std::future::poll_fn(move |cx| relay.poll_send_batch(cx, round))
+        };
+
+        assert_eq!(send(&batch[..2]).await.unwrap(), 2);
+        assert_eq!(send(&batch[2..]).await.unwrap(), 1);
+        for expected in [b"px", b"py", b"ez"] {
+            assert_eq!(arrival(&peer).await, expected);
+        }
+        relay.close();
+        assert_eq!(
+            send(&batch[..]).await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
     }
 
     #[test]

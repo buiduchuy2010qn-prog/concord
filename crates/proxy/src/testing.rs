@@ -21,8 +21,10 @@ use concord_platform::NativePlatform;
 use futures_util::task::AtomicWaker;
 
 mod link;
+mod relay;
 
 pub(crate) use link::link;
+pub(crate) use relay::{outbound, send_round};
 
 pub(crate) struct IpOnly;
 

@@ -26,7 +26,7 @@ use super::cipher::SsrCipher;
 use super::obfs::ObfsFactory;
 use super::protocol::{ProtocolFactory, adler32};
 use crate::ctx::{BuildCtx, BuildError};
-use crate::testing::{LoopbackHop, test_env, test_env_with};
+use crate::testing::{LoopbackHop, send_round, test_env, test_env_with};
 
 fn pattern(len: usize) -> Vec<u8> {
     (0..len)
@@ -231,6 +231,48 @@ async fn every_obfs_and_protocol_round_trips() {
             };
             round_trip(&combo, ("", ""), true).await;
         }
+    }
+}
+
+#[tokio::test]
+async fn a_round_of_datagrams_is_echoed_under_every_packet_protocol() {
+    for protocol in PROTOCOLS {
+        let combo = Combo {
+            cipher: "aes-256-cfb",
+            obfs: "plain",
+            protocol,
+        };
+        let (listener, socket) = same_port_listeners().await;
+        let port = listener.local_addr().unwrap().port();
+        let datagrams = tokio::spawn(serve_udp(socket, fixture(port, &combo, ("", ""))));
+        let outbound = client(&proxy(port, &combo, ("", ""))).unwrap();
+        let env = test_env();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let cx = DialCx::new(&env, Initiator::Direct, None);
+            let dst: std::net::SocketAddr = "203.0.113.9:5353".parse().unwrap();
+            let session = outbound
+                .associate(&cx, &Address::Socket(dst))
+                .await
+                .unwrap();
+            let payloads: Vec<Vec<u8>> = (0..8).map(|i| pattern(100 + i)).collect();
+
+            let sends = send_round(&*session, &payloads, dst).await;
+
+            let batched = concord_platform::UdpBatch::SENDS;
+            assert_eq!(
+                sends,
+                if batched { 1 } else { payloads.len() },
+                "{protocol}"
+            );
+            for payload in &payloads {
+                let (got, from) = recv_packet(&*session).await.unwrap();
+                assert_eq!(got.as_slice(), payload, "{protocol}");
+                assert_eq!(from, Address::Socket(dst));
+            }
+        })
+        .await
+        .expect("timed out");
+        datagrams.abort();
     }
 }
 

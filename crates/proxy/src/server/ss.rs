@@ -721,6 +721,56 @@ mod tests {
         "127.0.0.1:5353".parse().unwrap()
     }
 
+    /// One round from the outbound, every datagram opened by this server.
+    #[allow(clippy::disallowed_methods, reason = "a loopback server socket")]
+    async fn round_is_opened(cipher: &str, password: &str) {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let outbound = crate::testing::outbound(&serde_json::json!({
+            "name": "s", "type": "ss", "server": "127.0.0.1",
+            "port": socket.local_addr().unwrap().port(),
+            "cipher": cipher, "password": password, "udp": true,
+        }));
+        let env = crate::testing::test_env();
+        let cx = concord_common::DialCx::new(&env, concord_common::Initiator::Direct, None);
+        let dst: SocketAddr = "203.0.113.9:53".parse().unwrap();
+        let session = outbound
+            .associate(&cx, &Address::Socket(dst))
+            .await
+            .unwrap();
+        let payloads: Vec<Vec<u8>> = (0..8u8).map(|i| vec![i; 100]).collect();
+
+        let sends = crate::testing::send_round(&*session, &payloads, dst).await;
+
+        let batched = concord_platform::UdpBatch::SENDS;
+        assert_eq!(sends, if batched { 1 } else { payloads.len() }, "{cipher}");
+        let server = server_of(cipher, password, &[], &Arc::default());
+        let mut got = [0u8; 2048];
+        for payload in &payloads {
+            let n = socket.recv(&mut got).await.unwrap();
+            let mut packet = PacketBuf::from_slice(&got[..n]);
+            let opened = server.open(&mut packet, client()).expect(cipher);
+            assert_eq!(opened.dst, Address::Socket(dst), "{cipher}");
+            assert_eq!(packet.as_slice(), payload, "{cipher}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_round_of_datagrams_is_opened_by_the_server_under_every_framing() {
+        let framings = [
+            ("none", "password"),
+            ("aes-128-gcm", "password"),
+            ("aes-128-cfb", "password"),
+            (CIPHER, IPSK),
+            ("2022-blake3-chacha20-poly1305", WIDE),
+        ];
+        for (cipher, password) in framings {
+            let round = round_is_opened(cipher, password);
+            tokio::time::timeout(std::time::Duration::from_secs(10), round)
+                .await
+                .expect(cipher);
+        }
+    }
+
     #[test]
     fn an_aead_2022_packet_id_passes_once_and_still_after_a_reload() {
         let kept = Arc::default();

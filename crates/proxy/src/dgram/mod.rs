@@ -25,6 +25,12 @@ pub(crate) trait Encoder: Send + 'static {
     fn headroom(&self) -> usize;
     fn encode(&self, pkt: &mut PacketBuf, dst: &Address) -> io::Result<()>;
 
+    /// Writes into `head` what goes in front of a payload that leaves unchanged, and returns
+    /// its length. `None` when framing rewrites the payload.
+    fn prefix(&self, _dst: &Address, _head: &mut [u8]) -> Option<io::Result<usize>> {
+        None
+    }
+
     /// Appends the framed datagram to `out`; a protocol that splits one overrides this.
     fn encode_into(&self, pkt: &mut PacketBuf, dst: &Address, out: &mut Vec<u8>) -> io::Result<()> {
         self.encode(pkt, dst)?;
