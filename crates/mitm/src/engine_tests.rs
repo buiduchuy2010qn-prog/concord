@@ -608,6 +608,120 @@ async fn a_pinned_ca_decrypts_only_while_the_host_finds_it_trusted() {
     );
 }
 
+/// How a TLS connection to `example.test` was set up, `None` when it is left to be relayed.
+async fn handshake_kind(
+    rig: &Rig,
+    client: &Arc<rustls::ClientConfig>,
+) -> Option<rustls::HandshakeKind> {
+    use tokio::io::AsyncReadExt;
+    let (near, mut offer) = offer_on(rig.mitm.interceptor(), flow("example.test", 443));
+    let name = rustls::pki_types::ServerName::try_from("example.test").unwrap();
+    let connect = tokio_rustls::TlsConnector::from(client.clone()).connect(name, near);
+    let exchange = async {
+        let mut tls = tokio::select! {
+            tls = connect => tls.unwrap(),
+            _ = &mut offer => return None,
+        };
+        let request = b"GET / HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n";
+        tls.write_all(request).await.unwrap();
+        let mut answer = Vec::new();
+        let _ = tls.read_to_end(&mut answer).await;
+        assert!(answer.starts_with(b"HTTP/1.1 200 "));
+        tls.get_ref().1.handshake_kind()
+    };
+    tokio::time::timeout(Duration::from_secs(10), exchange)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_resumed_session_is_authorized_again() {
+    use rustls::HandshakeKind::{Full, Resumed};
+    let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
+    let pin = rig.mitm.authority().current().unwrap();
+    rig.config(decrypting(json!({"ca-fingerprint": pin.fingerprint()})))
+        .await;
+    let client = unverifying_client(&["http/1.1"]);
+    assert_eq!(handshake_kind(&rig, &client).await, Some(Full));
+    assert_eq!(handshake_kind(&rig, &client).await, Some(Resumed));
+
+    rig.mitm.set_trusted_ca(Some(String::new()));
+    assert_eq!(handshake_kind(&rig, &client).await, None);
+    rig.mitm.set_trusted_ca(None);
+    assert_eq!(handshake_kind(&rig, &client).await, Some(Resumed));
+}
+
+/// A client that has just resumed its session through the rig.
+async fn resuming_rig() -> (crate::testing::TestServer, Rig, Arc<rustls::ClientConfig>) {
+    use rustls::HandshakeKind::{Full, Resumed};
+    let (server, rig) = decrypting_rig().await;
+    let client = unverifying_client(&["http/1.1"]);
+    assert_eq!(handshake_kind(&rig, &client).await, Some(Full));
+    assert_eq!(handshake_kind(&rig, &client).await, Some(Resumed));
+    (server, rig, client)
+}
+
+/// How `client` is answered by the CA itself, whether or not the section decrypts.
+async fn handshake_with_the_ca(
+    rig: &Rig,
+    client: &Arc<rustls::ClientConfig>,
+) -> Option<rustls::HandshakeKind> {
+    let ca = rig.mitm.authority().current().unwrap();
+    let tasks = concord_common::Tasks::current(Default::default(), Default::default());
+    let config = ca
+        .server_config_async("example.test", &["http/1.1"], &tasks)
+        .await
+        .unwrap();
+    let (near, far) = tokio::io::duplex(64 << 10);
+    let name = rustls::pki_types::ServerName::try_from("example.test").unwrap();
+    let (near, far) = tokio::join!(
+        tokio_rustls::TlsConnector::from(client.clone()).connect(name, near),
+        tokio_rustls::TlsAcceptor::from(config).accept(far),
+    );
+    far.unwrap();
+    near.unwrap().get_ref().1.handshake_kind()
+}
+
+#[tokio::test]
+async fn applying_the_same_section_again_forgets_the_sessions() {
+    use rustls::HandshakeKind::{Full, Resumed};
+    let (_server, rig, client) = resuming_rig().await;
+    rig.config(decrypting(json!({}))).await;
+    assert_eq!(handshake_kind(&rig, &client).await, Some(Full));
+    assert_eq!(handshake_kind(&rig, &client).await, Some(Resumed));
+}
+
+#[tokio::test]
+async fn a_changed_hostname_list_forgets_the_sessions() {
+    let (_server, rig, client) = resuming_rig().await;
+    rig.config(decrypting(
+        json!({"hostname": ["example.test", "other.test"]}),
+    ))
+    .await;
+    assert_eq!(
+        handshake_kind(&rig, &client).await,
+        Some(rustls::HandshakeKind::Full)
+    );
+}
+
+#[tokio::test]
+async fn turning_mitm_off_forgets_the_sessions() {
+    use rustls::HandshakeKind::{Full, Resumed};
+    let (_server, rig, client) = resuming_rig().await;
+    assert_eq!(handshake_with_the_ca(&rig, &client).await, Some(Resumed));
+    rig.config(json!({"enable": false})).await;
+    assert_eq!(handshake_with_the_ca(&rig, &client).await, Some(Full));
+}
+
+#[tokio::test]
+async fn a_replaced_ca_forgets_the_sessions() {
+    use rustls::HandshakeKind::{Full, Resumed};
+    let (_server, rig, client) = resuming_rig().await;
+    rig.mitm.authority().renew().unwrap();
+    assert_eq!(handshake_kind(&rig, &client).await, Some(Full));
+    assert_eq!(handshake_kind(&rig, &client).await, Some(Resumed));
+}
+
 #[tokio::test]
 async fn decrypts_only_for_the_clients_listed() {
     let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
@@ -796,7 +910,7 @@ async fn declined(
     }
 }
 
-pub(crate) fn hello(name: &str, alpn: &[&str]) -> Vec<u8> {
+fn unverifying_client(alpn: &[&str]) -> Arc<rustls::ClientConfig> {
     let provider = rustls::crypto::aws_lc_rs::default_provider();
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
@@ -805,8 +919,12 @@ pub(crate) fn hello(name: &str, alpn: &[&str]) -> Vec<u8> {
         .with_custom_certificate_verifier(Arc::new(NoVerify))
         .with_no_client_auth();
     config.alpn_protocols = alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
+    Arc::new(config)
+}
+
+pub(crate) fn hello(name: &str, alpn: &[&str]) -> Vec<u8> {
     let mut conn = rustls::ClientConnection::new(
-        Arc::new(config),
+        unverifying_client(alpn),
         rustls::pki_types::ServerName::try_from(name.to_string()).unwrap(),
     )
     .unwrap();
@@ -3002,5 +3120,26 @@ async fn trust_withdrawn_while_the_hello_arrives_leaves_the_connection_undecrypt
     assert!(
         matches!(outcome, Offer::Declined { .. }),
         "decrypted under a CA the host no longer trusts"
+    );
+}
+
+#[tokio::test]
+async fn a_retirable_connection_holds_what_it_serves_once() {
+    let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
+    rig.config(json!({"enable": true, "hostname": ["example.test"]}))
+        .await;
+    let session = crate::session::Session::new(
+        rig.mitm.engine().unwrap().core.clone(),
+        crate::session::Scheme::Http,
+        "example.test".into(),
+        flow("example.test", 80),
+    );
+    let retired = tokio_util::sync::CancellationToken::new();
+    let plain = size_of_val(&session.serve(tokio::io::duplex(64).0, false));
+    let retirable =
+        size_of_val(&session.serve_until_retired(tokio::io::duplex(64).0, false, &retired));
+    assert!(
+        retirable < plain + 512,
+        "{retirable} bytes against {plain} without the retirement"
     );
 }

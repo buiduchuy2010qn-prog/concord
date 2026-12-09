@@ -397,6 +397,7 @@ impl Mitm {
                 if let Some(trusted) = trusted {
                     self.shared.authority.set_host(trusted);
                 }
+                self.shared.authority.forget_sessions();
                 if let Some(previous) = self.current.load_full()
                     && state.running
                 {
