@@ -18,7 +18,7 @@ use crate::ntp::NtpConfig;
 use crate::provider::{
     ProxyProviderDef, ProxySource, RuleProviderDef, parse_proxy_provider, parse_rule_providers,
 };
-use crate::proxy::{Capabilities, ProxyDef, ProxyParse, Quarantined, parse_proxy, proxy_warnings};
+use crate::proxy::{Capabilities, ProxyDef, ProxyParse, Quarantined, parse_proxy, proxy_notes};
 use crate::raw::{RawConfig, parse_raw_with_key};
 use crate::report::LoadReport;
 use crate::rule::{RuleDef, RuleLines};
@@ -217,13 +217,11 @@ fn parse_provider_proxies(
                 .map_err(|err| err.prefixed(&prefix))?
             {
                 ProxyParse::Ok(def) => {
-                    for message in proxy_warnings(&def) {
-                        report.warn(
-                            "proxy_option",
-                            format!("proxy-providers.{}[{index}]", provider.name),
-                            format!("{}: {message}", def.name),
-                        );
-                    }
+                    report_proxy_notes(
+                        report,
+                        &def,
+                        &format!("proxy-providers.{}[{index}]", provider.name),
+                    );
                 }
                 ProxyParse::Quarantined { name, kind, reason } => {
                     report.warn(
@@ -243,6 +241,17 @@ fn parse_provider_proxies(
         }
     }
     Ok(())
+}
+
+fn report_proxy_notes(report: &mut LoadReport, def: &ProxyDef, path: &str) {
+    for (level, message) in proxy_notes(def) {
+        report.push(
+            level,
+            "proxy_option",
+            path,
+            format!("{}: {message}", def.name),
+        );
+    }
 }
 
 fn quarantine_dependents(
@@ -356,7 +365,7 @@ fn resolve_groups(
             .with_line(line));
         }
         let prefix = format!("proxy-groups.{}.", group.name);
-        report.warn_ignored(&prefix, &group.ignored);
+        report.report_ignored(&prefix, &group.ignored);
         names.groups.insert(group.name.clone());
         groups.push(group);
     }
@@ -459,7 +468,7 @@ fn resolve_groups(
     Ok((groups, refused))
 }
 
-fn warn_ignored_sections(raw: &RawConfig, report: &mut LoadReport) {
+fn note_ignored_sections(raw: &RawConfig, report: &mut LoadReport) {
     for key in [
         "certificate",
         "private-key",
@@ -472,7 +481,7 @@ fn warn_ignored_sections(raw: &RawConfig, report: &mut LoadReport) {
                 .as_str()
                 .map_or(!value.is_null(), |text| !text.is_empty())
         }) {
-            report.warn(
+            report.info(
                 "not_applied",
                 format!("tls.{key}"),
                 "inbound TLS settings are not used by this core",
@@ -491,11 +500,11 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
     let sniffer = SnifferConfig::from_map(&raw.sniffer).map_err(|err| err.within("sniffer"))?;
     let (ntp, ntp_notes) = NtpConfig::read(&raw.ntp)?;
     let notes = [general_notes, dns_notes, ntp_notes].concat();
-    report.warn_ignored("", &notes);
+    report.report_ignored("", &notes);
     let geo = GeoConfig::from_map(&raw.geox_url)?;
     let hosts = parse_hosts(&raw.hosts, &mut report)?;
 
-    warn_ignored_sections(&raw, &mut report);
+    note_ignored_sections(&raw, &mut report);
     if dns.enable {
         for key in dns.dhcp_keys() {
             report.warn(
@@ -526,13 +535,7 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
         }
         match parsed {
             ProxyParse::Ok(def) => {
-                for message in proxy_warnings(&def) {
-                    report.warn(
-                        "proxy_option",
-                        format!("proxies[{index}]"),
-                        format!("{name}: {message}"),
-                    );
-                }
+                report_proxy_notes(&mut report, &def, &format!("proxies[{index}]"));
                 names.known.insert(name);
                 proxies.push(*def);
             }
@@ -1247,7 +1250,7 @@ proxy-groups:
     }
 
     #[test]
-    fn a_node_option_the_core_reads_differently_is_warned_under_its_node() {
+    fn a_node_option_the_core_reads_differently_is_noted_under_its_node() {
         let text = "proxies:\n  - {name: a, type: trojan, server: h.test, port: 443, password: p, client-fingerprint: chrome_pq}\n";
         let profile = load_text(text).unwrap();
         assert_eq!(profile.proxies.len(), 1);

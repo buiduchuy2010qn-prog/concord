@@ -349,7 +349,7 @@ async fn a_core_on_its_own_takes_the_allowed_origins_from_its_profile() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_embedded_core_ignores_the_profiles_allowed_origins_with_a_warning() {
+async fn an_embedded_core_ignores_the_profiles_allowed_origins_and_notes_it() {
     let rig = Rig::with_profile(false, &format!("{PROFILE}{LISTED_CORS}")).await;
     let applied = rig
         .control
@@ -359,6 +359,7 @@ async fn an_embedded_core_ignores_the_profiles_allowed_origins_with_a_warning() 
     assert!(
         applied.warnings.iter().any(|warning| {
             warning.code.as_deref() == Some("host_owned_key")
+                && warning.level == "info"
                 && warning.path == "external-controller-cors"
         }),
         "{:?}",

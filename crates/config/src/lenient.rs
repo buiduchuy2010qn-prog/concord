@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use crate::Map;
 use crate::error::{ConfigError, Result};
+use crate::report::Level;
 
 pub fn parse_int_base0(text: &str) -> Option<i128> {
     let (negative, digits) = match text.strip_prefix('-') {
@@ -94,6 +95,7 @@ pub fn to_bool(value: &Value) -> Option<bool> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ignored {
+    pub level: Level,
     pub code: &'static str,
     pub key: String,
     pub why: String,
@@ -271,11 +273,25 @@ impl<'a> Fields<'a> {
     /// A number mihomo keeps as a Go `int` and does not check: one this type cannot hold is
     /// noted and read as `fallback`, as is an absent one.
     pub fn loose<T: TryFrom<i128>>(&mut self, key: &str, fallback: T) -> Result<T> {
+        self.loose_at(Level::Info, key, fallback)
+    }
+
+    /// [`Fields::loose`] for a port, whose `fallback` leaves the listener closed.
+    pub fn loose_port<T: TryFrom<i128>>(&mut self, key: &str, fallback: T) -> Result<T> {
+        self.loose_at(Level::Warning, key, fallback)
+    }
+
+    fn loose_at<T: TryFrom<i128>>(&mut self, level: Level, key: &str, fallback: T) -> Result<T> {
         let Some(number) = self.integer(key, "int", i128::MIN, i128::MAX)? else {
             return Ok(fallback);
         };
         Ok(T::try_from(number).unwrap_or_else(|_| {
-            self.note("out_of_range", key, format!("{number} is out of range"));
+            self.note(
+                level,
+                "out_of_range",
+                key,
+                format!("{number} is out of range"),
+            );
             fallback
         }))
     }
@@ -431,10 +447,17 @@ impl<'a> Fields<'a> {
         Ok(out)
     }
 
-    /// Notes a key this core reads past when it asks for something, for the load report.
+    /// Notes, at `info`, a key this core reads past when it asks for something, for the load report.
     pub fn ignore(&mut self, key: &str, why: &str) {
         if self.lookup(key).is_some_and(crate::raw::asks_for_something) {
-            self.note("not_applied", key, why.to_string());
+            self.note(Level::Info, "not_applied", key, why.to_string());
+        }
+    }
+
+    /// Like [`Fields::ignore`] for a key whose being ignored changes what the profile asks for, at `warning`.
+    pub fn ignore_with_warning(&mut self, key: &str, why: &str) {
+        if self.lookup(key).is_some_and(crate::raw::asks_for_something) {
+            self.note(Level::Warning, "not_applied", key, why.to_string());
         }
     }
 
@@ -445,13 +468,19 @@ impl<'a> Fields<'a> {
         }
     }
 
-    /// Notes a value this core skipped, for the load report.
-    pub fn warn(&mut self, key: &str, why: &str) {
-        self.note("not_applied", key, why.to_string());
+    /// Notes, at `info`, a value this core skipped, for the load report.
+    pub fn note_skipped(&mut self, key: &str, why: &str) {
+        self.note(Level::Info, "not_applied", key, why.to_string());
     }
 
-    fn note(&self, code: &'static str, key: &str, why: String) {
+    /// Like [`Fields::note_skipped`] for a value whose skipping changes what the profile asks for, at `warning`.
+    pub fn warn_skipped(&mut self, key: &str, why: &str) {
+        self.note(Level::Warning, "not_applied", key, why.to_string());
+    }
+
+    fn note(&self, level: Level, code: &'static str, key: &str, why: String) {
         self.ignored.borrow_mut().push(Ignored {
+            level,
             code,
             key: self.name(key),
             why,

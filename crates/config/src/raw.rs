@@ -9,7 +9,7 @@ use crate::error::{ConfigError, Result};
 use crate::general::General;
 use crate::keys::{self, Tier, Tiers};
 use crate::lenient::scalar_text;
-use crate::report::LoadReport;
+use crate::report::{Level, LoadReport};
 use crate::rule::RuleLines;
 use crate::yaml::{self, ParsedDocument, SourceLines};
 
@@ -195,32 +195,35 @@ fn section_user_keys(report: &mut LoadReport, name: &str, user: &Map, tiers: &Ti
     for (key, value) in user {
         match tiers.of(key) {
             Some(Tier::T2) if asks_for_something(value) => {
-                report.warn(
-                    "unsupported_key",
-                    format!("{name}.{key}"),
-                    unsupported_message(name, key),
-                );
+                let (level, message) = unsupported_note(name, key);
+                report.push(level, "unsupported_key", format!("{name}.{key}"), message);
             }
-            None => report.warn("unknown_key", format!("{name}.{key}"), "unknown key"),
+            None => report.info("unknown_key", format!("{name}.{key}"), "unknown key"),
             _ => {}
         }
     }
 }
 
-fn unsupported_message(section: &str, key: &str) -> &'static str {
+/// Only a `tun` key that narrows or widens what the TUN captures changes behaviour when ignored,
+/// and not the package keys: the host picks the apps, and mihomo reads them on Android alone.
+fn unsupported_note(section: &str, key: &str) -> (Level, &'static str) {
     match key {
-        "global-client-fingerprint" if section.is_empty() => {
-            "key was removed and is ignored; set client-fingerprint on each node instead"
-        }
-        _ if section != "tun" || !keys::TUN_SCOPE.contains(&key) => {
-            "key is not supported by this core and is ignored"
-        }
-        "include-package" | "exclude-package" | "include-android-user" => {
-            "key is not supported by this core and is ignored, so the TUN captures other apps than the profile says; an app that embeds the core picks the apps itself"
-        }
-        _ => {
-            "key is not supported by this core and is ignored, so the TUN captures other traffic than the profile says"
-        }
+        "global-client-fingerprint" if section.is_empty() => (
+            Level::Info,
+            "key was removed and is ignored; set client-fingerprint on each node instead",
+        ),
+        _ if section != "tun" || !keys::TUN_SCOPE.contains(&key) => (
+            Level::Info,
+            "key is not supported by this core and is ignored",
+        ),
+        "include-package" | "exclude-package" | "include-android-user" => (
+            Level::Info,
+            "key is not supported by this core and is ignored, so the TUN captures other apps than the profile says; an app that embeds the core picks the apps itself",
+        ),
+        _ => (
+            Level::Warning,
+            "key is not supported by this core and is ignored, so the TUN captures other traffic than the profile says",
+        ),
     }
 }
 
@@ -307,16 +310,13 @@ impl RawConfig {
                     }
                     Some(Tier::T2) => {
                         if asks_for_something(&value) {
-                            raw.report.warn(
-                                "unsupported_key",
-                                other,
-                                unsupported_message("", other),
-                            );
+                            let (level, message) = unsupported_note("", other);
+                            raw.report.push(level, "unsupported_key", other, message);
                         }
                         raw.extra.insert(key, value);
                     }
                     None => {
-                        raw.report.warn("unknown_key", other, "unknown key");
+                        raw.report.info("unknown_key", other, "unknown key");
                         raw.extra.insert(key, value);
                     }
                 },

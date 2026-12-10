@@ -70,7 +70,7 @@ backed up, the refusal is dropped and the request times out on the host's side.
 `externalControllerCors` (`allowOrigins`, `allowPrivateNetwork`) says which browser origins may call it; an absent
 field takes mihomo's default (every origin, private network allowed), and `allowOrigins: []` refuses every
 cross-origin request, which a profile cannot ask for. The profile's `external-controller`, `secret` and
-`external-controller-cors` are ignored while a host drives the core (`host_owned_key` warning).
+`external-controller-cors` are ignored while a host drives the core (`host_owned_key`, at `info`).
 
 A dashboard may change what the host keeps: a group's pick (`PUT /proxies/:name`, `DELETE` to clear a fixed pick)
 and the general settings `PATCH /configs` reaches (`mode`, `log-level`, `ipv6`, `allow-lan`, `mixed-port`,

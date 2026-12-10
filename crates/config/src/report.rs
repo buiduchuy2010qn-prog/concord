@@ -25,9 +25,14 @@ pub struct LoadReport {
 }
 
 impl LoadReport {
-    pub fn warn_ignored(&mut self, prefix: &str, notes: &[Ignored]) {
+    pub fn report_ignored(&mut self, prefix: &str, notes: &[Ignored]) {
         for note in notes {
-            self.warn(note.code, format!("{prefix}{}", note.key), note.to_string());
+            self.push(
+                note.level,
+                note.code,
+                format!("{prefix}{}", note.key),
+                note.to_string(),
+            );
         }
     }
 

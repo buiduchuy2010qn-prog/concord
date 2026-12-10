@@ -149,7 +149,7 @@ pub(super) fn parse(f: &mut Fields<'_>) -> Result<OpenVpnOpts> {
         out.ip_stack_congestion_controller = stack.string("congestion-controller")?;
     }
     if f.raw("udp") == Some(&Value::Bool(false)) {
-        f.warn("udp", "an OpenVPN node always carries UDP, as in mihomo");
+        f.note_skipped("udp", "an OpenVPN node always carries UDP, as in mihomo");
     }
     check_credentials(&out)?;
     Ok(out)

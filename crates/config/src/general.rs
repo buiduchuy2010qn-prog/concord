@@ -152,11 +152,11 @@ impl General {
     pub fn read(map: &Map) -> Result<(General, Vec<Ignored>)> {
         let mut f = Fields::new(map, "", false);
         let mut general = General {
-            port: f.loose("port", 0)?,
-            socks_port: f.loose("socks-port", 0)?,
-            mixed_port: f.loose("mixed-port", 0)?,
-            redir_port: f.loose("redir-port", 0)?,
-            tproxy_port: f.loose("tproxy-port", 0)?,
+            port: f.loose_port("port", 0)?,
+            socks_port: f.loose_port("socks-port", 0)?,
+            mixed_port: f.loose_port("mixed-port", 0)?,
+            redir_port: f.loose_port("redir-port", 0)?,
+            tproxy_port: f.loose_port("tproxy-port", 0)?,
             allow_lan: f.boolean("allow-lan")?,
             ..General::default()
         };

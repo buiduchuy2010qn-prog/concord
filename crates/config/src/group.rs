@@ -148,7 +148,7 @@ fn parse_policy_priority(text: &str, f: &mut Fields<'_>) -> Vec<PriorityRule> {
     for pair in text.split(';').map(str::trim).filter(|p| !p.is_empty()) {
         let split = last_unescaped_colon(pair).filter(|&i| i > 0 && i + 1 < pair.len());
         let Some(idx) = split else {
-            f.warn(
+            f.note_skipped(
                 "policy-priority",
                 &format!("`{pair}` is skipped: it must be `pattern:factor`"),
             );
@@ -160,7 +160,7 @@ fn parse_policy_priority(text: &str, f: &mut Fields<'_>) -> Vec<PriorityRule> {
                 pattern: unescape(pattern),
                 factor,
             }),
-            _ => f.warn(
+            _ => f.note_skipped(
                 "policy-priority",
                 &format!("`{pair}` is skipped: the factor must be a positive number"),
             ),
@@ -293,7 +293,7 @@ pub fn parse_group(map: &Map) -> Result<GroupDef> {
         text => text.to_string(),
     };
     for key in ["routing-mark", "interface-name", "dialer-proxy"] {
-        f.ignore(key, "a group does not dial, so set it on the nodes");
+        f.ignore_with_warning(key, "a group does not dial, so set it on the nodes");
     }
     def.ignored = f.take_ignored();
     Ok(def)
@@ -523,7 +523,7 @@ mod tests {
     }
 
     #[test]
-    fn an_invalid_priority_pair_is_skipped_with_a_warning() {
+    fn an_invalid_priority_pair_is_skipped_and_noted() {
         let def = smart("nocolon;:2;hk:;jp:abc;sg:0;tw:-1;us:inf;ok:3");
         assert_eq!(rules(&def), [("ok", 3.0)]);
         assert_eq!(def.ignored.len(), 7, "{:?}", def.ignored);

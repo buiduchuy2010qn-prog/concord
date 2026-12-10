@@ -746,8 +746,8 @@ pub struct ProxyDef {
     pub common: CommonOpts,
     pub kind: ProxyKind,
     pub smux: Option<SmuxOpts>,
-    /// Keys read past with a reason, reported as warnings.
-    pub ignored: Vec<String>,
+    /// Keys read past with a reason, each at the level it is reported.
+    pub ignored: Vec<crate::lenient::Ignored>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -531,7 +531,7 @@ pub fn parse_rule_providers(
         if !provider.path_in_bundle.is_empty()
             && !matches!(provider.source, RuleSource::Inline { .. })
         {
-            report.warn(
+            report.info(
                 "not_applied",
                 format!("rule-providers.{name}.path-in-bundle"),
                 "BundleMRS.7z is not read by this core; the provider loads from its path or url",

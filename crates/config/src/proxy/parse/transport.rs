@@ -150,8 +150,8 @@ fn xhttp_opts(f: &mut Fields<'_>, caps: &Capabilities) -> R<XhttpOpts> {
 }
 
 pub(super) fn transport(f: &mut Fields<'_>, network: &str, caps: &Capabilities) -> R<Transport> {
-    f.ignore("ws-path", "it was removed; write ws-opts.path");
-    f.ignore("ws-headers", "it was removed; write ws-opts.headers");
+    f.ignore_with_warning("ws-path", "it was removed; write ws-opts.path");
+    f.ignore_with_warning("ws-headers", "it was removed; write ws-opts.headers");
     let network = network.to_ascii_lowercase();
     if T2_NETWORKS.contains(&network.as_str()) {
         return quarantine(format!("network '{network}' is not supported by this core"));

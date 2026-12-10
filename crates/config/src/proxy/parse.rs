@@ -128,7 +128,7 @@ pub fn parse_proxy(map: &Map, caps: &Capabilities) -> Result<ProxyParse> {
     let name = f.string("name")?;
     match parse_typed(&mut f, type_name, caps) {
         Ok((kind, common, smux)) => {
-            let ignored = f.take_ignored().iter().map(ToString::to_string).collect();
+            let ignored = f.take_ignored();
             f.finish()?;
             Ok(ProxyParse::Ok(Box::new(ProxyDef {
                 name,
@@ -624,6 +624,13 @@ mod tests {
         }
     }
 
+    fn texts(def: &ProxyDef) -> Vec<String> {
+        crate::proxy::proxy_notes(def)
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect()
+    }
+
     fn def(value: Value) -> ProxyDef {
         match parse(value) {
             Ok(ProxyParse::Ok(def)) => *def,
@@ -816,7 +823,7 @@ mod tests {
         };
         assert_eq!((opts.heartbeat_interval, opts.cwnd), (0, 0));
         assert_eq!(
-            crate::proxy::proxy_warnings(&tuic),
+            texts(&tuic),
             [
                 "heartbeat-interval is ignored: -1 is out of range",
                 "cwnd is ignored: 4294967296 is out of range"
@@ -828,7 +835,7 @@ mod tests {
                                "grpc-opts": {"ping-interval": -5}, "smux": {"enabled": true, "max-streams": -1}}),
         );
         assert_eq!(
-            crate::proxy::proxy_warnings(&vmess),
+            texts(&vmess),
             [
                 "smux.max-streams is ignored: -1 is out of range",
                 "grpc-opts.ping-interval is ignored: -5 is out of range",
@@ -866,7 +873,7 @@ mod tests {
         ];
         for (node, expected) in cases {
             let parsed = def(node);
-            assert_eq!(crate::proxy::proxy_warnings(&parsed), expected);
+            assert_eq!(texts(&parsed), expected);
         }
         let removed = [
             (
@@ -887,13 +894,13 @@ mod tests {
             ),
         ];
         for (node, expected) in removed {
-            assert_eq!(crate::proxy::proxy_warnings(&def(node)), expected);
+            assert_eq!(texts(&def(node)), expected);
         }
         let reality_kept = def(
             json!({"name": "d", "type": "vless", "server": "x", "port": 1, "uuid": "u",
             "tls": true, "reality-opts": {"public-key": key}}),
         );
-        assert!(crate::proxy::proxy_warnings(&reality_kept).is_empty());
+        assert!(texts(&reality_kept).is_empty());
     }
 
     #[test]

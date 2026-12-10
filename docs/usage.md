@@ -85,8 +85,8 @@ as below. Ports below 1024 need the privilege the platform asks for, `CAP_NET_BI
 concord -t -c config.yaml
 ```
 
-Loads the profile without running it and prints what applying it would warn about as JSON,
-`{"warnings": [{"level", "code", "path", "message"}]}`, or `{"error": "..."}` with exit status 1 when it does not
+Loads the profile without running it and prints what applying it would report as JSON,
+`{"warnings": [{"level", "code", "path", "message"}]}`, where `level` is `warning` for what changes behaviour and `info` for the rest, or `{"error": "..."}` with exit status 1 when it does not
 load. `--android` checks it as the Android build loads it. While `mitm` is enabled, each of its lines that cannot be
 read is skipped and reported (`mitm_line`, with the line of the profile); jq and cron expressions, scripts and the
 files a line names are checked when the section is applied.

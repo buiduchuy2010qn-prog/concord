@@ -124,7 +124,7 @@ pub fn parse_hosts(map: &Map, report: &mut LoadReport) -> Result<HostsConfig> {
             HostValue::Ips(ips)
         };
         if !valid_domain(domain) {
-            report.warn(
+            report.info(
                 "invalid_host",
                 format!("hosts.{domain}"),
                 "skip invalid hosts entry",
@@ -133,7 +133,7 @@ pub fn parse_hosts(map: &Map, report: &mut LoadReport) -> Result<HostsConfig> {
         }
         if let HostValue::Domain(target) = &parsed {
             if target.eq_ignore_ascii_case(domain) {
-                report.warn(
+                report.info(
                     "invalid_host",
                     format!("hosts.{domain}"),
                     "the entry maps the name to itself and is skipped, so the name is resolved by DNS",

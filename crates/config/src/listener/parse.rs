@@ -28,7 +28,7 @@ use super::tunnel::{bind_addr, parse_networks, parse_tunnel};
 use super::*;
 use crate::Map;
 use crate::error::{ConfigError, Result};
-use crate::lenient::Fields;
+use crate::lenient::{Fields, Ignored};
 use crate::net::parse_port_ranges;
 use crate::report::LoadReport;
 
@@ -125,7 +125,7 @@ pub fn from_general(general: &Map, report: &mut LoadReport) -> Result<InboundDef
                 report.warn("listener_skipped", "tuic-server", err.to_string());
             }
         }
-        report.warn_ignored("", &f.take_ignored());
+        report.report_ignored("", &f.take_ignored());
     }
     Ok(defs)
 }
@@ -188,7 +188,12 @@ pub fn read(
                     )));
                 }
                 for note in ignored {
-                    report.warn("listener_option", path.clone(), note);
+                    report.push(
+                        note.level,
+                        "listener_option",
+                        path.clone(),
+                        note.to_string(),
+                    );
                 }
                 defs.listeners.push(def);
             }
@@ -295,7 +300,7 @@ fn unescape(part: &str) -> Option<String> {
     Some(decoded.into_owned())
 }
 
-fn parse_listener(map: &Map) -> R<(ListenerDef, Vec<String>)> {
+fn parse_listener(map: &Map) -> R<(ListenerDef, Vec<Ignored>)> {
     let Some(Value::String(type_name)) = map.get("type") else {
         return Err(ConfigError::new("missing type").into());
     };
@@ -345,7 +350,7 @@ fn parse_listener(map: &Map) -> R<(ListenerDef, Vec<String>)> {
         }
         other => return skip(format!("listener type '{other}' is not implemented yet")),
     };
-    let ignored = f.take_ignored().iter().map(ToString::to_string).collect();
+    let ignored = f.take_ignored();
     f.finish()?;
     Ok((
         ListenerDef {
@@ -446,7 +451,7 @@ fn server_tls(f: &mut Fields<'_>) -> R<Option<TcpTls>> {
             return skip("ech-key requires certificate");
         }
         if !certificate.is_empty() || !private_key.is_empty() {
-            f.warn(
+            f.warn_skipped(
                 "certificate",
                 "TLS needs both certificate and private-key; served without TLS",
             );
@@ -577,7 +582,7 @@ fn tunnel_listener(f: &mut Fields<'_>) -> R<ListenerKind> {
         if matches!(name.as_str(), "tcp" | "udp") {
             known.push(name.as_str());
         } else {
-            f.warn("network", &format!("unknown network type {name}"));
+            f.note_skipped("network", &format!("unknown network type {name}"));
         }
     }
     Ok(ListenerKind::Tunnel {

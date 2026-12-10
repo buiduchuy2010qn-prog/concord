@@ -8,6 +8,7 @@ use crate::error::{ConfigError, Result};
 use crate::keys::{default_number, dns_defaults};
 use crate::lenient::{Fields, Ignored};
 use crate::net::IpCidr;
+use crate::report::Level;
 use crate::rule::{self, Cond, RuleDef};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,6 +256,7 @@ fn fallback(
         return Ok(fallback);
     }
     notes.push(Ignored {
+        level: Level::Warning,
         code: "not_applied",
         key: "dns.fallback".to_string(),
         why: "dns.nameserver has no server this core asks, so its names are refused and not sent to the fallback".to_string(),
@@ -273,6 +275,7 @@ pub fn parse_upstreams(
         if let Some(why) = overlay(server) {
             skipped = true;
             notes.push(Ignored {
+                level: Level::Warning,
                 code: "not_applied",
                 key: format!("{what}[{index}]"),
                 // Not the entry: it may carry credentials.
