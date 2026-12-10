@@ -716,6 +716,31 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn an_elevated_scoped_read_stays_inside_the_home() {
+        use std::os::unix::fs::MetadataExt;
+
+        let (dir, _) = home();
+        let outside = tempfile::tempdir().unwrap();
+        let meta = std::fs::metadata(dir.path()).unwrap();
+        let home = HomeDir::with_owner(dir.path(), meta.uid(), meta.gid());
+        assert!(home.is_elevated());
+        home.write_atomic("temp/profile.yaml", b"proxies: []")
+            .unwrap();
+        let inside = dir.path().join("temp/profile.yaml");
+        let elsewhere = outside.path().join("profile.yaml");
+        std::fs::write(&elsewhere, b"proxies: []").unwrap();
+        let scope = CallerScope::embedded(Some(Arc::new(home)), false);
+
+        assert_eq!(
+            HomeDir::read_scoped(&scope, &inside, 64).unwrap(),
+            b"proxies: []"
+        );
+        let refused = HomeDir::read_scoped(&scope, &elsewhere, 64).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+    }
+
     fn home() -> (tempfile::TempDir, HomeDir) {
         let dir = tempfile::tempdir().unwrap();
         let home = HomeDir::new(dir.path());

@@ -3,8 +3,9 @@
 use std::io;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 
-use concord_platform::HomeDir;
+use concord_platform::{CallerScope, HomeDir};
 
 const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
 
@@ -53,6 +54,30 @@ fn make_junction(link: &Path, target: &Path) {
         link.display(),
         target.display()
     );
+}
+
+#[test]
+fn an_elevated_scoped_read_stays_inside_the_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let mut home = HomeDir::with_windows_guard(dir.path(), None).unwrap();
+    home.validate_root().unwrap();
+    assert!(home.is_elevated());
+
+    let staged = dir.path().join("temp");
+    std::fs::create_dir(&staged).unwrap();
+    let inside = staged.join("profile.yaml");
+    std::fs::write(&inside, b"proxies: []").unwrap();
+    let elsewhere = outside.path().join("profile.yaml");
+    std::fs::write(&elsewhere, b"proxies: []").unwrap();
+    let scope = CallerScope::embedded(Some(Arc::new(home)), false);
+
+    assert_eq!(
+        HomeDir::read_scoped(&scope, &inside, 64).unwrap(),
+        b"proxies: []"
+    );
+    let refused = HomeDir::read_scoped(&scope, &elsewhere, 64).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
 }
 
 #[test]
