@@ -552,3 +552,41 @@ async fn a_system_dns_update_during_an_install_reaches_the_runtime_it_installs()
     engine.shutdown().await;
     server.abort();
 }
+
+#[tokio::test]
+async fn a_system_dns_update_before_the_bootstrap_reaches_the_runtime_it_installs() {
+    use concord_common::{HostResolver, Initiator, IpVersion};
+    let (stub, asked, server) =
+        super::mesh_tests::udp_dns_stub(std::net::Ipv4Addr::new(192, 0, 2, 54)).await;
+    let engine = super::tests::bare_engine();
+    let home = tempfile::tempdir().unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
+    engine.update_system_dns(format!("127.0.0.1:{stub}"));
+    until("the update did not land", || {
+        lock(&engine.runtime_settings).system_dns.is_some()
+    })
+    .await;
+    assert!(engine.runtime().is_none());
+
+    engine
+        .ensure_bootstrap(&engine.home().unwrap())
+        .await
+        .unwrap();
+    let runtime = engine.runtime().unwrap();
+    let _ = timeout(
+        PATIENCE,
+        runtime
+            .dns
+            .lookup("example.test", IpVersion::Ipv4, Initiator::Direct),
+    )
+    .await;
+    assert!(
+        asked.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "the bootstrap runtime did not ask the servers the host had handed over"
+    );
+    engine.shutdown().await;
+    server.abort();
+}

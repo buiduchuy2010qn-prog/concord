@@ -528,15 +528,18 @@ impl Engine {
         runtime: &Arc<concord_tunnel::Runtime>,
         applied: Applied,
     ) {
-        {
-            let settings = lock(&self.runtime_settings);
-            if let Some(servers) = settings.system_dns.clone() {
-                runtime.dns.set_system_servers(servers);
-            }
-            runtime.program.set_stats_enabled(settings.rule_stats);
-            self.shared.tunnel.install(runtime.clone());
-        }
+        self.install_runtime(runtime);
         self.set_applied(state, Some(applied));
+    }
+
+    /// Puts `runtime` in force with the host settings that arrived before it did.
+    pub(super) fn install_runtime(&self, runtime: &Arc<concord_tunnel::Runtime>) {
+        let settings = lock(&self.runtime_settings);
+        if let Some(servers) = settings.system_dns.clone() {
+            runtime.dns.set_system_servers(servers);
+        }
+        runtime.program.set_stats_enabled(settings.rule_stats);
+        self.shared.tunnel.install(runtime.clone());
     }
 
     #[expect(

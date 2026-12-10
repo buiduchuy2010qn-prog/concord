@@ -504,7 +504,7 @@ impl Engine {
         .await
         .map_err(|err| Failure::core(err.to_string()))?;
         built.globals.put_in_force(&self.shared);
-        self.shared.tunnel.install(built.runtime);
+        self.install_runtime(&built.runtime);
         self.shared.tunnel.set_status(TunnelStatus::Inner);
         Ok(())
     }
