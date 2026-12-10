@@ -481,7 +481,9 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   give up after 5 s (the Surge script default), leaving the body as it came; a jq filter that never ends, such as
   `until(false; .)`, keeps its blocking thread busy until the process exits, as jaq cannot be interrupted. A jq
   filter whose output nests 128 deep or more leaves the body as it came. A script is compiled when its configuration
-  is read, so one that does not compile, a top-level `return` included, is refused then rather than failing each run.
+  is read, so one that does not compile is refused then rather than failing each run. A script that fails to compile only
+  because it `return`s from its top level runs as the body of a function, since scripts written
+  for Surge, Loon and Quantumult X do that.
 
 A `domain` rule provider takes `format: domain-set`, Concord's own name for Surge's DOMAIN-SET files. It reads as
 `text` does, but for one difference: a leading dot, as in `.example.com`, covers `example.com` itself too, where

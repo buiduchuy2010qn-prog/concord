@@ -1327,7 +1327,7 @@ async fn mitm_refresh_installs_new_content_and_refuses_content_that_does_not_com
         names
     };
     let index_before = std::fs::read(&index_file).unwrap();
-    for broken in ["$done({ v: ", "return $done({ v: 3 });"] {
+    for broken in ["$done({ v: ", "const a = 1; const a = 2;"] {
         *concord_common::sync::lock(&body) = broken.into();
         for attempt in 0..2 {
             engine.mitm().fetch_module(Some("mod-ver".into())).unwrap();

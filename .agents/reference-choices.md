@@ -1066,6 +1066,11 @@ does). The index and the engine in force stay (a file it newly wrote that no ind
 has do not refuse it, so a module that was broken before still takes a fix. With MITM off nothing compiles, so a
 refresh does not run until MITM is on.
 
+A script that fails to compile only because it `return`s from its top level is compiled again as the body of a function
+called once (`crates/mitm/src/quickjs/bytecode.rs`, `compile_script`): basis O. Scripts written for Surge, Loon and
+Quantumult X do this, and none of their manuals says how a script is run. A script that compiles as a global one stays
+a global one, so no script that ran before changes.
+
 Every tunable (`rules.md`, "Tunables") with its basis: A, a spec; B, the reference's value for the same knob (or,
 where mihomo and sing-box have none, the default of the Rust library used there, or the nearest analogue named as
 one); C, a derivation from a runtime mechanism; O, a derivation from a cited requirement of a feature only Concord

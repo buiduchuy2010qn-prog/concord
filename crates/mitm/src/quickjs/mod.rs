@@ -72,7 +72,7 @@ impl ScriptRuntime for QuickJs {
         };
         let bytecode = {
             let _one = lock(&COMPILING);
-            bytecode::compile(text, memory_limit).map_err(|err| CompileError(err.into()))?
+            bytecode::compile_script(text, memory_limit).map_err(|err| CompileError(err.into()))?
         };
         Ok(Arc::new(Program {
             compiled: Arc::new(run::Compiled {

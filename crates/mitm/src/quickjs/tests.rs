@@ -1463,7 +1463,6 @@ async fn a_script_that_cannot_run_is_refused_at_load_and_programs_share_no_globa
         "function broken( {",
         "const DUP = 1; const DUP = 2;",
         "invalid *** syntax",
-        "return $done({});",
     ] {
         let err = compile(source).err().expect(source);
         assert!(err.to_string().contains("SyntaxError"), "{source}: {err}");
@@ -1966,4 +1965,43 @@ fn bytes_copied_out_of_the_engine_are_those_of_the_view_alone() {
         let detached = "const whole = new Uint8Array([7, 7]); whole.buffer.transfer(); whole";
         assert!(copied(detached).is_empty());
     });
+}
+
+#[tokio::test]
+async fn a_script_may_return_from_its_top_level_and_keeps_its_globals_otherwise() {
+    let rig = rig();
+    let early = run(
+        &rig,
+        "if ($request.url) { $done({ body: 'early' }); return; } throw new Error('late')",
+        request_invocation(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(early.body.as_deref(), Some(&b"early"[..]));
+
+    let global = run(
+        &rig,
+        "var kept = 1; $done({ body: typeof globalThis.kept })",
+        request_invocation(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        global.body.as_deref(),
+        Some(&b"number"[..]),
+        "a script that compiles as it is runs as a global one"
+    );
+}
+
+#[tokio::test]
+async fn a_top_level_return_followed_by_bad_syntax_still_fails_with_the_bad_syntax() {
+    let rig = rig();
+    let err = rig
+        .runtime
+        .compile("bad.js", b"return; function (", 0)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("SyntaxError"), "{err}");
+    assert!(!err.contains("return not in a function"), "{err}");
 }

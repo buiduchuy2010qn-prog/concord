@@ -64,6 +64,22 @@ pub(super) fn compile(source: &str, memory_limit: usize) -> Result<Vec<u8>, Thro
     })
 }
 
+/// The part of QuickJS's message for a `return` outside any function.
+const TOP_LEVEL_RETURN: &str = "return not in a function";
+
+/// A module script's bytecode. A script that fails only for a top-level `return`, as scripts
+/// written for Surge, Loon and Quantumult X do, is compiled again as the body of a function
+/// called once, opened on the first line so that positions stay the script's own.
+pub(super) fn compile_script(source: &str, memory_limit: usize) -> Result<Vec<u8>, Thrown> {
+    match compile(source, memory_limit) {
+        Err(err) if err.0.contains(TOP_LEVEL_RETURN) => {
+            let body = format!("(function(){{{source}\n}})()");
+            compile(&body, memory_limit)
+        }
+        done => done,
+    }
+}
+
 /// Runs bytecode from [compile] as a global script of `ctx`.
 #[allow(
     unsafe_code,
