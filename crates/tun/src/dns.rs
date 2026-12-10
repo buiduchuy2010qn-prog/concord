@@ -2,13 +2,13 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_common::dns_relay;
 pub use concord_common::dns_relay::DnsHijack;
+use concord_common::dns_relay::{self, DNS_TIMEOUT};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::options::Prefix;
 
-const TIMEOUT: Duration = Duration::from_secs(10);
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 #[error("invalid dns-hijack entry {entry:?}")]
@@ -65,14 +65,14 @@ impl DnsMatcher {
 }
 
 pub(crate) async fn answer_udp(hijack: &dyn DnsHijack, query: &[u8]) -> Option<Vec<u8>> {
-    dns_relay::answer_datagram(hijack, query, TIMEOUT).await
+    dns_relay::answer_datagram(hijack, query, DNS_TIMEOUT).await
 }
 
 pub(crate) async fn serve_tcp<S>(stream: S, hijack: Arc<dyn DnsHijack>)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    dns_relay::serve_stream(stream, hijack.as_ref(), Some(TIMEOUT), TIMEOUT).await;
+    dns_relay::serve_stream(stream, hijack.as_ref(), Some(READ_TIMEOUT), DNS_TIMEOUT).await;
 }
 
 #[cfg(test)]
@@ -178,7 +178,7 @@ mod tests {
         let q = query(7, 0x01);
         let started = tokio::time::Instant::now();
         let answer = answer_udp(&Stalled, &q).await;
-        assert_eq!(started.elapsed(), Duration::from_secs(10));
+        assert_eq!(started.elapsed(), DNS_TIMEOUT);
         assert_eq!(answer, servfail(&q));
     }
 
@@ -187,6 +187,7 @@ mod tests {
         let (mut client, server) = duplex(4096);
         let task = tokio::spawn(serve_tcp(server, Arc::new(Stalled)));
         for id in [1u16, 2] {
+            let started = tokio::time::Instant::now();
             let q = query(id, 0x01);
             let mut frame = (q.len() as u16).to_be_bytes().to_vec();
             frame.extend_from_slice(&q);
@@ -196,6 +197,7 @@ mod tests {
             let mut answer = vec![0u8; usize::from(u16::from_be_bytes(prefix))];
             client.read_exact(&mut answer).await.unwrap();
             assert_eq!(answer, servfail(&q).unwrap());
+            assert_eq!(started.elapsed(), DNS_TIMEOUT);
         }
         drop(client);
         task.await.unwrap();

@@ -10,6 +10,10 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 pub const RELAY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The resolver's deadline for a query and for each upstream exchange, and the TUN hijack's
+/// bound around resolving.
+pub const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The engine's resolver. `None` is answered with SERVFAIL, as mihomo does when its resolver fails.
 #[async_trait]
 pub trait DnsHijack: Send + Sync + 'static {

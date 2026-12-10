@@ -222,8 +222,15 @@ impl GeoUpdater {
         Ok((home, spilled))
     }
 
-    /// A download a config needs: nothing is compared with what is on disk. The report goes with
-    /// the install, which a caller dropped does not end.
+    /// The file's modified time and length; `None` when it is absent.
+    fn stamp(&self, file: GeoFile) -> Option<(SystemTime, u64)> {
+        let meta = std::fs::metadata(self.store.path(file)).ok()?;
+        Some((meta.modified().ok()?, meta.len()))
+    }
+
+    /// A download a config needs: it is not compared with what is on disk, except that a file
+    /// another update replaced while this one downloaded is kept. The report goes with the
+    /// install, which a caller dropped does not end.
     async fn download_and_install(
         &self,
         file: GeoFile,
@@ -231,10 +238,12 @@ impl GeoUpdater {
         fetcher: &dyn Fetcher,
     ) -> Result<(), GeoUpdateError> {
         let fetch = self.fetch(file);
+        let before = self.stamp(file);
         match self
             .download_geo(file, urls, file.to_string(), fetcher)
             .await
         {
+            Ok(_) if self.stamp(file) != before => finished(fetch, Ok(())),
             Ok((home, spilled)) => {
                 let install = self.installation(file, home, spilled);
                 self.tasks
@@ -840,6 +849,73 @@ mod tests {
             "{why}"
         );
         assert!(!why.contains("hunter2"), "{why}");
+    }
+
+    /// Installs `newer` as its own download starts, then answers with `older`.
+    struct Overtaken {
+        geo: Arc<GeoUpdater>,
+        newer: Vec<u8>,
+        older: Vec<u8>,
+    }
+
+    #[async_trait::async_trait]
+    impl Fetcher for Overtaken {
+        async fn get_into(
+            &self,
+            request: FetchRequest,
+            sink: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
+        ) -> Result<FetchHead, FetchError> {
+            update_once(&self.geo, GeoFile::GeoSite, &Body(self.newer.clone()))
+                .await
+                .unwrap();
+            Body(self.older.clone()).get_into(request, sink).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refetch_of_a_missing_file_keeps_what_an_update_installed_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink: Arc<dyn EventSink> = Arc::new(NullSink);
+        let store = Arc::new(GeoStore::new(dir.path()));
+        let geo = GeoUpdater::new(
+            store.clone(),
+            sink.clone(),
+            Arc::new(RouteCounters::new(sink)),
+            tokio_util::task::TaskTracker::new(),
+        );
+        geo.set_home(Arc::new(HomeDir::new(dir.path())));
+        let (newer, older) = (site("CN", "new.cn"), site("CN", "old.cn"));
+        let fetcher = Overtaken {
+            geo: geo.clone(),
+            newer: newer.clone(),
+            older,
+        };
+
+        geo.fetch_missing(GeoFile::GeoSite, &GeoUrls::default(), &fetcher)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(store.path(GeoFile::GeoSite)).unwrap(), newer);
+    }
+
+    #[tokio::test]
+    async fn a_refetch_replaces_a_file_on_disk_that_cannot_be_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink: Arc<dyn EventSink> = Arc::new(NullSink);
+        let store = Arc::new(GeoStore::new(dir.path()));
+        let geo = GeoUpdater::new(
+            store.clone(),
+            sink.clone(),
+            Arc::new(RouteCounters::new(sink)),
+            tokio_util::task::TaskTracker::new(),
+        );
+        geo.set_home(Arc::new(HomeDir::new(dir.path())));
+        std::fs::write(store.path(GeoFile::GeoSite), b"not-geosite").unwrap();
+        let good = site("CN", "a.cn");
+
+        geo.fetch_missing(GeoFile::GeoSite, &GeoUrls::default(), &Body(good.clone()))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(store.path(GeoFile::GeoSite)).unwrap(), good);
     }
 
     #[tokio::test]

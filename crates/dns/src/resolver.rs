@@ -25,7 +25,7 @@ use crate::record::Trace;
 use crate::trie::DomainTrie;
 use crate::{DomainMatch, IpMatch, msg};
 
-pub(crate) const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) use concord_common::dns_relay::DNS_TIMEOUT;
 const DEFAULT_CACHE_SIZE: usize = 4096;
 const DEFAULT_IPV6_WAIT: Duration = Duration::from_millis(100);
 
