@@ -375,6 +375,39 @@ fn subscriptions_dedupe_names_and_accept_base64() {
     assert!(decode_subscription("nothing here").is_err());
 }
 
+const GBK_COMMENT: &[u8] = b"# \xb6\xa9\xd4\xc4\xd0\xc5\xcf\xa2\n";
+
+fn subscription_with_gbk_lines() -> Vec<u8> {
+    let mut bytes = b"trojan://a@x.example:443#one\n".to_vec();
+    bytes.extend_from_slice(GBK_COMMENT);
+    bytes.extend_from_slice(b"trojan://b@y.example:443#\xb6\xa9\xd4\xc4\n");
+    bytes.extend_from_slice(b"trojan://c@z.example:443#three\n");
+    bytes
+}
+
+fn assert_gbk_subscription_read(proxies: &[Map]) {
+    assert_eq!(proxies.len(), 3);
+    assert_eq!(proxies[0]["server"], "x.example");
+    assert_eq!(proxies[1]["server"], "y.example");
+    assert_eq!(proxies[1]["name"], "\u{fffd}\u{fffd}\u{fffd}\u{fffd}");
+    assert_eq!(proxies[2]["server"], "z.example");
+}
+
+#[test]
+fn a_non_utf8_line_does_not_fail_the_subscription() {
+    let proxies = decode_subscription_bytes(&subscription_with_gbk_lines()).unwrap();
+    assert_gbk_subscription_read(&proxies);
+    assert!(decode_subscription_bytes(GBK_COMMENT).is_err());
+}
+
+#[test]
+fn a_non_utf8_line_inside_base64_does_not_fail_the_subscription() {
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(subscription_with_gbk_lines());
+    let proxies = decode_subscription_bytes(encoded.as_bytes()).unwrap();
+    assert_gbk_subscription_read(&proxies);
+}
+
 #[test]
 fn subscriptions_accept_url_safe_base64() {
     use base64::Engine as _;

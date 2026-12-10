@@ -10,16 +10,23 @@ use crate::Map;
 use crate::error::{ConfigError, Result};
 
 pub fn decode_subscription_text(text: &str) -> Result<Vec<Map>> {
-    let trimmed = text.trim_matches(['\r', '\n', ' ']);
-    let data = match decode_base64_std(trimmed).or_else(|| decode_base64_url(trimmed)) {
-        Some(bytes) if !text.contains("://") => {
-            String::from_utf8(bytes).unwrap_or_else(|_| text.to_string())
-        }
-        _ => text.to_string(),
+    decode_subscription_bytes(text.as_bytes())
+}
+
+pub fn decode_subscription_bytes(bytes: &[u8]) -> Result<Vec<Map>> {
+    let trimmed = trim_line_breaks(bytes);
+    let decoded = match std::str::from_utf8(trimmed)
+        .ok()
+        .and_then(|text| decode_base64_std(text).or_else(|| decode_base64_url(text)))
+    {
+        Some(decoded) if !bytes.windows(3).any(|window| window == b"://") => Some(decoded),
+        _ => None,
     };
+    let data = decoded.as_deref().unwrap_or(bytes);
     let mut proxies = Vec::new();
     let mut names: HashMap<String, u32> = HashMap::new();
-    for raw in data.split('\n') {
+    for raw in data.split(|&byte| byte == b'\n') {
+        let raw = String::from_utf8_lossy(raw);
         let line = raw.trim_end_matches([' ', '\r']);
         if line.is_empty() {
             continue;
@@ -41,6 +48,21 @@ pub fn decode_subscription_text(text: &str) -> Result<Vec<Map>> {
         ));
     }
     Ok(proxies)
+}
+
+fn trim_line_breaks(mut bytes: &[u8]) -> &[u8] {
+    let blank = |byte: &u8| matches!(byte, b'\r' | b'\n' | b' ');
+    while let [first, rest @ ..] = bytes
+        && blank(first)
+    {
+        bytes = rest;
+    }
+    while let [rest @ .., last] = bytes
+        && blank(last)
+    {
+        bytes = rest;
+    }
+    bytes
 }
 
 pub(super) fn text(value: &str) -> Value {

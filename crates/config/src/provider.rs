@@ -592,6 +592,15 @@ mod tests {
     }
 
     #[test]
+    fn a_share_link_provider_keeps_its_nodes_with_non_utf8_lines() {
+        let body = b"trojan://a@x.example:443#one\n# \xb6\xa9\xd4\xc4\n\
+            trojan://b@y.example:443#\xb6\xa9\n";
+        let proxies = parse_provider_content_bounded(body, None, 1 << 20).unwrap();
+        assert_eq!(proxies.len(), 2);
+        assert_eq!(proxies[1]["server"], "y.example");
+    }
+
+    #[test]
     fn proxy_providers_cover_the_three_vehicles() {
         let http = parse_proxy_provider(
             "p",
