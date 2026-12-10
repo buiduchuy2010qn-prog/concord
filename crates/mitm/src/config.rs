@@ -49,8 +49,18 @@ pub struct Config {
 }
 
 struct LineIssue {
-    text: String,
+    error: SectionError,
     unread: bool,
+}
+
+/// An error a section reports for one of its lines, with the module and the line number in it
+/// when the line is a module's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SectionError {
+    pub text: String,
+    pub message: String,
+    pub module: Option<Arc<str>>,
+    pub line: usize,
 }
 
 /// What the files a section consulted in the resources directory held as compiling read them,
@@ -83,7 +93,14 @@ impl Applied {
         self.errors
             .iter()
             .filter(|issue| unread || !issue.unread)
-            .map(|issue| issue.text.clone())
+            .map(|issue| issue.error.text.clone())
+            .collect()
+    }
+
+    pub(crate) fn section_errors(&self) -> Vec<SectionError> {
+        self.errors
+            .iter()
+            .map(|issue| issue.error.clone())
             .collect()
     }
 }
@@ -422,9 +439,14 @@ impl PreparedCandidate {
                 if let Some(err) = read.error {
                     let line = format!("{key} {}: {err}", quote(text));
                     errors.push(LineIssue {
-                        text: match origin {
-                            Some(module) => format!("module {module}: {line}"),
-                            None => line,
+                        error: SectionError {
+                            text: match origin {
+                                Some(module) => format!("module {module}: {line}"),
+                                None => line,
+                            },
+                            message: err.message.clone(),
+                            module: origin.map(Arc::from),
+                            line: index,
                         },
                         unread: read.unread,
                     });

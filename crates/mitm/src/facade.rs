@@ -14,7 +14,8 @@ use concord_tls::TrustStore;
 use crate::ca::{Authority, CaError, CertificateInfo, PreparedCa};
 use crate::capture::{Body, CaptureStore, Exchange, ExchangeList, QueryAnswer};
 use crate::config::{
-    Applied, CompiledSection, ParseEnv, PreparedCandidate, RawConfig, Validation, check_def_for,
+    Applied, CompiledSection, ParseEnv, PreparedCandidate, RawConfig, SectionError, Validation,
+    check_def_for,
 };
 use crate::cron::LocalClock;
 use crate::engine::{MitmEngine, Shared};
@@ -120,11 +121,11 @@ impl PreparedMitm {
         self
     }
 
-    fn errors(&self) -> Vec<String> {
+    fn errors(&self) -> Vec<SectionError> {
         match &self.kind {
             PreparedKind::Disable => Vec::new(),
-            PreparedKind::KeepUnchanged { applied } => applied.errors(true),
-            PreparedKind::Enable { compiled, .. } => compiled.applied.errors(true),
+            PreparedKind::KeepUnchanged { applied } => applied.section_errors(),
+            PreparedKind::Enable { compiled, .. } => compiled.applied.section_errors(),
         }
     }
 }
@@ -367,8 +368,8 @@ impl Mitm {
             .map_err(|err| PrepareError::Aborted(err.to_string()))
     }
 
-    /// The first error `prepared` reports that the section in force does not.
-    pub fn first_new_error(&self, prepared: &PreparedMitm) -> Option<String> {
+    /// The errors `prepared` reports that the section in force does not.
+    pub fn new_errors(&self, prepared: &PreparedMitm) -> Vec<SectionError> {
         let current = lock(&self.state)
             .applied
             .as_ref()
@@ -377,7 +378,8 @@ impl Mitm {
         prepared
             .errors()
             .into_iter()
-            .find(|error| !current.contains(error))
+            .filter(|error| !current.contains(&error.text))
+            .collect()
     }
 
     /// Atomically installs a prepared section (or disables MITM when given

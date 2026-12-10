@@ -1058,12 +1058,17 @@ go either, leave the stated length and encoding as they came (`crates/mitm/src/s
 `apply_response_script_result`). The same holds for a request script's own answer, while a `map-local` line's fixed data
 still gives its length (`crates/mitm/src/exchange.rs`, `local_response`).
 
-A MITM module refresh (`crates/engine/src/engine/mitm/fetch.rs`, `publish`) is refused when the profile
-compiled from its files reports an error the profile in force does not: basis O, a product decision the reference
-row for MITM and modules leaves to Concord (Surge's manual does not say what a module update with a broken script
-does). The index and the engine in force stay (a file it newly wrote that no index entry names is removed at the next open), and
-`resourceUpdate` fails with that error, so a broken update never takes the place of a script that runs. Errors the profile in force already
-has do not refuse it, so a module that was broken before still takes a fix. With MITM off nothing compiles, so a
+A MITM module refresh (`crates/engine/src/engine/mitm/fetch.rs`, `publish`) does not take a file whose content
+makes the profile report an error the profile in force does not: basis O, a product decision the reference row for
+MITM and modules leaves to Concord (Surge's manual does not say what a module update with a broken script does). The
+error names the module and the line it is on (`concord_mitm::SectionError`), the line names the file it reads
+(`ResourceDef::lines`), and that file alone stays as it was in the index, with the error recorded on its URL
+(`moduleStatus` reports it as failed) and `resourceUpdate` failing with the first error. The module's other files
+install, so one script that does not compile neither keeps the engine from a fix to another nor leaves a module that
+was just downloaded entirely undownloaded. A new error on a line that reads no file this refresh changed (a line of the
+profile's own, or one the refresh left alone) refuses the whole refresh, with the index and the engine in force kept
+(a file it newly wrote that no index entry names is removed at the next open). Errors the profile in force already
+has do not hold a file back, so a module that was broken before still takes a fix. With MITM off nothing compiles, so a
 refresh does not run until MITM is on.
 
 A script that fails to compile only because it `return`s from its top level is compiled again as the body of a function

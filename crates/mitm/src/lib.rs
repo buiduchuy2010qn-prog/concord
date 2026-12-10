@@ -53,7 +53,7 @@ pub use capture::{
     RateBucket, RouteNote,
 };
 pub use concord_config::mitm::{IssueKind, LineError};
-pub use config::{Config, Issue, LineEntry, RawConfig, Validation};
+pub use config::{Config, Issue, LineEntry, RawConfig, SectionError, Validation};
 pub use cron::{LocalClock, UtcClock};
 pub use engine::MitmEngine;
 pub use facade::{CommitOutcome, Mitm, MitmEnv, PrepareError, PrepareTarget, PreparedMitm};

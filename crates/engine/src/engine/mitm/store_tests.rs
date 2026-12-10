@@ -281,13 +281,18 @@ fn reading(urls: &[&str], scripts: &[&str]) -> AppliedModule {
 
 /// A module whose text runs one script from each URL.
 fn scripting(urls: &[&str]) -> AppliedModule {
+    let mut text = "[Script]\n".to_string();
+    for (i, url) in urls.iter().enumerate() {
+        text += &format!("S{i} = type=generic, script-path={url}\n");
+    }
+    module_of(text)
+}
+
+fn module_of(text: String) -> AppliedModule {
     let mut module = AppliedModule::default();
     module.spec.name = "m".into();
     module.spec.enabled = true;
-    module.text = "[Script]\n".into();
-    for (i, url) in urls.iter().enumerate() {
-        module.text += &format!("S{i} = type=generic, script-path={url}\n");
-    }
+    module.text = text;
     let empty = BTreeMap::new();
     let env = concord_config::mitm::module::Environment::current("en".into());
     module.def = concord_config::mitm::module::read_module(
@@ -1019,5 +1024,91 @@ async fn a_profile_with_mitm_off_or_listing_no_modules_keeps_the_index() {
         rig.try_apply(section, vec![]).await.unwrap();
         assert_eq!(rig.store.stored(URL), stored);
     }
+    drop(rig.shutdown_into_dir().await);
+}
+
+#[tokio::test]
+async fn a_file_that_does_not_compile_leaves_the_others_of_its_module_installed() {
+    const GOOD: &str = "https://cdn.test/good.js";
+    const BAD: &str = "https://cdn.test/bad.js";
+    const LAST: &str = "https://cdn.test/last.js";
+    let rig = Rig::new();
+    rig.answers.set(GOOD, 200, b"$done({ v: 1 });");
+    rig.answers.set(BAD, 200, b"function (");
+    rig.answers.set(LAST, 200, b"$done({ v: 3 });");
+    rig.apply_modules(vec![scripting(&[GOOD, BAD, LAST])]).await;
+    rig.wait_idle().await;
+
+    assert!(rig.store.stored(GOOD).is_some());
+    assert!(rig.store.stored(LAST).is_some());
+    assert_eq!(rig.store.stored(BAD), None);
+    let (file, state, failure) = rig.store.state_of_for_module("m", BAD);
+    assert_eq!((file, state), (None, ResourceState::Failed));
+    assert!(failure.unwrap().detail.contains("SyntaxError"));
+    assert_eq!(rig.run("S0").await, r#"{"v":1}"#);
+    assert_eq!(rig.run("S2").await, r#"{"v":3}"#);
+    assert!(matches!(
+        rig.sink.module_phases("m").last(),
+        Some(ResourcePhase::Failed(_))
+    ));
+    drop(rig.shutdown_into_dir().await);
+}
+
+#[tokio::test]
+async fn an_update_that_does_not_compile_keeps_that_file_and_installs_the_others() {
+    const BAD: &str = "https://cdn.test/bad.js";
+    const OTHER: &str = "https://cdn.test/other.js";
+    let rig = Rig::new();
+    rig.answers.set(BAD, 200, b"$done({ v: 1 });");
+    rig.answers.set(OTHER, 200, b"$done({ v: 1 });");
+    rig.apply_modules(vec![scripting(&[BAD, OTHER])]).await;
+    rig.wait_idle().await;
+    let kept = rig.store.stored(BAD);
+    assert!(kept.is_some());
+
+    rig.answers.set(BAD, 200, b"function (");
+    rig.answers.set(OTHER, 200, b"$done({ v: 2 });");
+    rig.store.fill(rig.mitm.clone(), Refetch::All).unwrap();
+    rig.wait_idle().await;
+
+    assert_eq!(rig.store.stored(BAD), kept);
+    let (_, state, failure) = rig.store.state_of_for_module("m", BAD);
+    assert_eq!(state, ResourceState::Failed);
+    assert!(failure.unwrap().detail.contains("SyntaxError"));
+    assert_eq!(rig.run("S0").await, r#"{"v":1}"#, "the file in force stays");
+    assert_eq!(rig.run("S1").await, r#"{"v":2}"#, "the other one updates");
+    drop(rig.shutdown_into_dir().await);
+}
+
+#[tokio::test]
+async fn a_loon_module_runs_the_scripts_it_fetched_one_of_which_returns_from_its_top_level() {
+    const PLAIN: &str = "https://cdn.test/plain.js";
+    const EARLY: &str = "https://cdn.test/early.js";
+    let rig = Rig::new();
+    rig.answers.set(PLAIN, 200, b"$done({ v: 1 });");
+    rig.answers.set(
+        EARLY,
+        200,
+        b"if (true) { $done({ v: 2 }); return; } $done({ v: 9 });",
+    );
+    let module = module_of(format!(
+        "#!name=Loon\n[Script]\n\
+         generic then script(\"{PLAIN}\") with tag=\"plain\"\n\
+         generic then script(\"{EARLY}\") with tag=\"early\"\n\
+         generic then script(\"{EARLY}\") with tag=\"again\"\n"
+    ));
+    assert_eq!(module.def.resources.len(), 2, "{:?}", module.def.resources);
+    rig.apply_modules(vec![module]).await;
+    rig.wait_idle().await;
+
+    assert!(rig.store.stored(PLAIN).is_some());
+    assert!(rig.store.stored(EARLY).is_some());
+    assert_eq!(rig.run("plain").await, r#"{"v":1}"#);
+    assert_eq!(rig.run("early").await, r#"{"v":2}"#);
+    assert_eq!(rig.run("again").await, r#"{"v":2}"#);
+    assert!(matches!(
+        rig.sink.module_phases("m").last(),
+        Some(ResourcePhase::Updated)
+    ));
     drop(rig.shutdown_into_dir().await);
 }

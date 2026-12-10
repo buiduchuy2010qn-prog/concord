@@ -11,7 +11,7 @@ use concord_common::sync::lock;
 use concord_common::{ResourceKind, ResourcePhase, ResourceUpdate};
 use concord_config::mitm::modules::stored_name_of;
 use concord_group::Spilled;
-use concord_mitm::Mitm;
+use concord_mitm::{Mitm, SectionError};
 use tokio_util::sync::CancellationToken;
 
 use super::super::disk;
@@ -44,6 +44,40 @@ fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+/// Puts back each file this refresh changed that a line with a new error reads, recording the
+/// error on its URL. `false` when an error is on no such file: the whole refresh is refused then.
+fn hold_back(index: &mut Index, held: &Index, applied: &Applied, errors: &[SectionError]) -> bool {
+    let mut blamed = Vec::new();
+    for error in errors {
+        let line = u32::try_from(error.line).unwrap_or(u32::MAX);
+        let urls: Vec<&String> = applied
+            .modules
+            .iter()
+            .filter(|module| module.in_force() && Some(&module.origin()) == error.module.as_ref())
+            .flat_map(|module| &module.def.resources)
+            .filter(|resource| resource.lines.contains(&line))
+            .map(|resource| &resource.url)
+            .filter(|url| {
+                index.urls.get(*url).and_then(|entry| entry.file.as_ref())
+                    != held.urls.get(*url).and_then(|entry| entry.file.as_ref())
+            })
+            .collect();
+        if urls.is_empty() {
+            return false;
+        }
+        blamed.extend(
+            urls.into_iter()
+                .map(|url| (url.clone(), error.message.clone())),
+        );
+    }
+    for (url, message) in blamed {
+        let mut entry = held.urls.get(&url).cloned().unwrap_or_default();
+        entry.error = Some(FetchFailure::other(message));
+        index.urls.insert(url, entry);
+    }
+    true
 }
 
 impl ResourceStore {
@@ -195,18 +229,16 @@ impl ResourceStore {
             .await
             .map_err(FetchFailure::other)?;
         let Candidate {
-            index,
+            mut index,
             staged,
             content,
-            failure,
+            mut failure,
         } = candidate;
-        let phase = match failure {
-            Some(detail) => ResourcePhase::Failed(detail),
-            None if content => ResourcePhase::Updated,
-            None => ResourcePhase::Unchanged,
-        };
         if !content && index == lock(&self.state).index {
-            return Ok(phase);
+            return Ok(match failure {
+                Some(detail) => ResourcePhase::Failed(detail),
+                None => ResourcePhase::Unchanged,
+            });
         }
         let mut engine = None;
         if content {
@@ -223,17 +255,34 @@ impl ResourceStore {
                 .await
                 .map_err(FetchFailure::other)?
                 .map_err(FetchFailure::local)?;
-            let target = Self::target(&index, &job.applied);
-            let checked = job
+            let mut checked = job
                 .mitm
-                .prepare(target, &job.applied.tasks)
+                .prepare(Self::target(&index, &job.applied), &job.applied.tasks)
                 .await
                 .map_err(FetchFailure::other)?;
-            if let Some(error) = job.mitm.first_new_error(&checked) {
-                return Err(FetchFailure::other(error));
+            let refused = job.mitm.new_errors(&checked);
+            if let Some(first) = refused.first() {
+                let held = lock(&self.state).index.clone();
+                if !hold_back(&mut index, &held, &job.applied, &refused) {
+                    return Err(FetchFailure::other(&first.text));
+                }
+                failure.get_or_insert_with(|| first.text.clone());
+                checked = job
+                    .mitm
+                    .prepare(Self::target(&index, &job.applied), &job.applied.tasks)
+                    .await
+                    .map_err(FetchFailure::other)?;
+                if let Some(error) = job.mitm.new_errors(&checked).first() {
+                    return Err(FetchFailure::other(&error.text));
+                }
             }
             engine = Some(checked);
         }
+        let phase = match failure {
+            Some(detail) => ResourcePhase::Failed(detail),
+            None if content => ResourcePhase::Updated,
+            None => ResourcePhase::Unchanged,
+        };
         let home = Arc::clone(&self.home);
         let index = self
             .io_tasks

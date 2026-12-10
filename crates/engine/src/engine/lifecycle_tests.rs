@@ -1314,9 +1314,9 @@ async fn mitm_refresh_installs_new_content_and_refuses_content_that_does_not_com
     );
     unblock_index(&index_file, &index_aside);
 
-    // 3. Content that does not compile leaves the script and the index as they were, the second
-    //    time too when its file is already there, and a restart runs v2 from the index on disk
-    //    and removes the files it does not name.
+    // 3. Content that does not compile leaves the script and the file the index names as they
+    //    were, the second time too when its file is already there, and a restart runs v2 from
+    //    the index on disk and removes the files it does not name.
     let managed = home.path().join(MANAGED_DIR);
     let listing = || {
         let mut names: Vec<_> = std::fs::read_dir(&managed)
@@ -1326,7 +1326,13 @@ async fn mitm_refresh_installs_new_content_and_refuses_content_that_does_not_com
         names.sort();
         names
     };
-    let index_before = std::fs::read(&index_file).unwrap();
+    let named = || {
+        let index: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&index_file).unwrap()).unwrap();
+        index["urls"][&url]["file"].clone()
+    };
+    let named_before = named();
+    assert!(named_before.is_string());
     for broken in ["$done({ v: ", "const a = 1; const a = 2;"] {
         *concord_common::sync::lock(&body) = broken.into();
         for attempt in 0..2 {
@@ -1337,11 +1343,7 @@ async fn mitm_refresh_installs_new_content_and_refuses_content_that_does_not_com
                 r#"{"v":2}"#,
                 "{broken} {attempt}"
             );
-            assert_eq!(
-                std::fs::read(&index_file).unwrap(),
-                index_before,
-                "{broken} {attempt}"
-            );
+            assert_eq!(named(), named_before, "{broken} {attempt}");
         }
     }
 
@@ -1364,7 +1366,7 @@ async fn mitm_refresh_installs_new_content_and_refuses_content_that_does_not_com
     .await
     .expect("script installed after restart");
     assert_eq!(out.result, r#"{"v":2}"#);
-    assert_eq!(std::fs::read(&index_file).unwrap(), index_before);
+    assert_eq!(named(), named_before);
     assert_eq!(listing().len(), 1);
 
     // 4. With MITM off a refresh leaves the file the profile runs once MITM is back on.
