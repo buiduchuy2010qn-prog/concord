@@ -43,23 +43,18 @@ impl TlsDialer for InboundTls {
 }
 
 impl Engine {
-    /// `dns.listen` serves only while the core runs, like the listeners.
-    pub(super) async fn sync_dns_server(&self, applied: &Applied) {
+    /// `dns.listen` follows the applied config, not the run: it is open before the first health
+    /// check or provider load, which may resolve through it.
+    pub(super) async fn sync_dns_server(
+        &self,
+        applied: &Applied,
+        runtime: &Arc<concord_tunnel::Runtime>,
+    ) {
         let mut server = self.dns_server.lock().await;
-        let config = self
-            .runtime()
-            .filter(|_| self.running.load(Ordering::SeqCst));
-        let Some(config) = config else {
-            if let Some(stopped) = server.take() {
-                stopped.stop().await;
-            }
-            self.faults.set_dns(None);
-            return;
-        };
         let (address, mark) = (applied.dns_listen.as_str(), applied.dns_listen_mark);
         if let Some(running) = server.as_ref() {
             if running.address() == address && running.mark() == mark {
-                running.set_config(config);
+                running.set_config(runtime.clone());
                 return;
             }
             if let Some(stopped) = server.take() {
@@ -70,7 +65,7 @@ impl Engine {
         if address.is_empty() {
             return;
         }
-        match DnsServer::start(address, mark, config, &self.own) {
+        match DnsServer::start(address, mark, runtime.clone(), &self.own) {
             Ok(started) => {
                 tracing::info!("DNS server listening at: {address}");
                 *server = Some(started);
@@ -185,7 +180,6 @@ impl Engine {
                     .await;
             }
             self.reconcile_listeners(applied).await;
-            self.sync_dns_server(applied).await;
             self.sync_watchdog(applied);
         }
         self.reset_resolver_connections();
@@ -222,10 +216,6 @@ impl Engine {
         self.set_running(false);
         self.listeners.stop_all(&self.own).await;
         self.faults.set_listeners(Vec::new());
-        if let Some(stopped) = self.dns_server.lock().await.take() {
-            stopped.stop().await;
-        }
-        self.faults.set_dns(None);
         if !self.shared.android {
             self.tun.lock().await.close().await;
             self.faults.set_tun(None);

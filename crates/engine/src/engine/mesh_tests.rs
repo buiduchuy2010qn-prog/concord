@@ -3192,8 +3192,7 @@ async fn ephemeral_explicit_stop_and_start_preserves_in_memory_suffixes_without_
     // and fails closed without reaching the profile upstream (`up_asked == 0`).
     assert!(!engine.shared.mesh.running());
     assert_eq!(engine.shared.mesh.name("db.corp.example"), NameClaim::Yes);
-    // stop_admitted closes the listener before awaiting the blocked mesh drain.
-    assert!(engine.dns_server.lock().await.is_none());
+    assert!(engine.dns_server.lock().await.is_some());
     let runtime = engine.runtime().unwrap();
     let query = encode_dns_a_query(0x4242, "db.corp.example");
     let reply = tokio::time::timeout(
@@ -3220,21 +3219,16 @@ async fn ephemeral_explicit_stop_and_start_preserves_in_memory_suffixes_without_
     assert_eq!(engine.shared.mesh.name("api.corp.example"), NameClaim::Yes);
     assert_eq!(up_asked.load(Ordering::SeqCst), 0);
 
-    // Phase 2: Real `start_listeners()` — hold `dns_server` lock so we prove the new mesh
-    // generation has ALREADY started BEFORE the DNS listener opens to accept its first query.
-    let hold_dns_open = engine.dns_server.lock().await;
+    // Phase 2: Real `start_listeners()` starts the new mesh generation.
     let start_task = tokio::spawn({
         let engine = engine.clone();
         async move { engine.start_listeners().await }
     });
     tokio::time::timeout(Duration::from_secs(2), starter2_entered.notified())
         .await
-        .expect("start_listeners must start the new mesh generation before opening dns.listen");
+        .expect("start_listeners must start the new mesh generation");
     assert!(engine.shared.mesh.running());
 
-    // Release DNS listener bind while attempt 2's first digest has NOT arrived yet, then send a
-    // real UDP DNS query through `dns.listen`.
-    drop(hold_dns_open);
     tokio::time::timeout(Duration::from_secs(2), start_task)
         .await
         .expect("start_listeners did not finish")

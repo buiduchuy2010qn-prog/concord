@@ -163,9 +163,10 @@ What the engine runs has one of three lifetimes, and a new service picks one:
 - The core's, from `core.init` to shutdown: the control plane, the external controller, MITM's CA, scripts and
   captures, the geo store and its auto-update.
 - A config's, from one apply to the next: the runtime (rules, nodes, resolver, groups), health checks, provider and
-  rule-set updates, NTP and the fake-ip store. They run whether or not the core runs.
-- A run's, from `engine.start` to `engine.stop`: what takes traffic in, the inbound listeners, the desktop TUN and
-  `dns.listen`, and MITM's scheduled scripts. An apply opens them only while the core runs. Android's TUN comes and
+  rule-set updates, NTP, the fake-ip store and `dns.listen`, which a health check may resolve through. They run
+  whether or not the core runs.
+- A run's, from `engine.start` to `engine.stop`: what takes traffic in, the inbound listeners and the desktop TUN, and
+  MITM's scheduled scripts. An apply opens them only while the core runs. Android's TUN comes and
   goes with `tun.start` and `tun.stop` instead, and its stop ends the run.
 
 A stop leaves established connections relaying. A new service starts and stops where the Go core's counterpart does;

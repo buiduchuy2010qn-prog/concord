@@ -172,12 +172,16 @@ Concord already takes these from the references; keep them unless the reference 
   CONNECTION_CLOSE and its drain; `proxy::quic::tests::a_stop_sends_connection_close_and_the_drivers_end_with_the_connection`
   holds it.
 
-- [language-neutral] **When `dns.listen` serves** follows mihomo `v1.19.33` (`3f27ef39`): `ApplyConfig` opens
-  the DNS listener (`updateDNS`, `dns.ReCreateServer` at `hub/executor/executor.go:303`) in the same pass as the
-  inbound listeners (`:105`, `:107`), so the two share one lifetime. A host opens and closes Concord's listeners with
-  `engine.start` and `engine.stop`, and `dns.listen` goes with them (`crates/engine/src/engine/reconcile.rs`,
-  `sync_dns_server`). What mihomo's apply starts besides them (health checks, provider updates, NTP) stays with the
-  config and runs whatever the run state. `engine::lifecycle_tests` holds it.
+- [language-neutral] **When `dns.listen` serves** follows mihomo `3c0d10a5`: `ApplyConfig` opens the DNS listener
+  (`updateDNS`, `dns.ReCreateServer` at `hub/executor/executor.go:303`) at `:105`, before `loadProvider` at `:115`
+  starts the providers and their health checks, so a node named through `proxy-server-nameserver: [udp://<dns.listen>]`
+  resolves on the first round. Concord's `config.apply` opens it the same way, ahead of `start_background`
+  (`crates/engine/src/engine/update.rs`, `start_applied_services`), whether or not the core runs; a changed address
+  closes the old listener and opens the new one, and `shutdown` closes it. `engine.start` and `engine.stop` do not touch
+  it (`crates/engine/src/engine/reconcile.rs`, `sync_dns_server`), while the inbound listeners stay the run's: mihomo's
+  `updateListeners` (`:107`) shares the apply pass, but the host here opens them only on `engine.start`. A bind that
+  fails is a warning and a fault, never a rejected config. `engine::lifecycle_tests` holds it, including that the first
+  health check reaches a node resolved through the core's own `dns.listen`.
 
 - [language-neutral] **VMess server request checks** follow sing-vmess `v0.2.5` `service.go:208-216`: the AuthID's
   CRC32 and a timestamp within 120 s of the clock, before any account's header key is tried, and a replayed AuthID

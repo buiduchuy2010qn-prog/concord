@@ -459,7 +459,6 @@ impl Engine {
             } else {
                 None
             };
-            let resolver = runtime.dns.clone();
             let mut seq = self.intent.lock().await;
             Self::apply_mesh(mesh);
             // The old watchdog goes before the install and the new one starts after it, so
@@ -503,7 +502,7 @@ impl Engine {
                 applied_ref,
                 retiring,
                 post_commit,
-                resolver,
+                &runtime,
                 outbounds,
                 selections,
                 deferred_geo,
@@ -552,7 +551,7 @@ impl Engine {
         applied: &super::Applied,
         retiring: Option<tokio_util::sync::CancellationToken>,
         post_commit: super::mitm::PostCommitWork,
-        resolver: Arc<concord_dns::Resolver>,
+        runtime: &Arc<concord_tunnel::Runtime>,
         outbounds: Arc<concord_group::Outbounds>,
         selections: Arc<concord_group::SelectionStore>,
         deferred_geo: Vec<concord_rules::geo::GeoFile>,
@@ -564,7 +563,7 @@ impl Engine {
         // The old config's DNS and listeners are handed over before the MITM index is written and
         // before its saver is told to stop: its credentials must not admit anyone during a disk wait,
         // and a query its resolver took after the last snapshot would hand out an address no file holds.
-        self.sync_dns_server(applied).await;
+        self.sync_dns_server(applied, runtime).await;
         self.reconcile_listeners(applied).await;
         self.mitm.finish_post_commit(post_commit).await;
         if let Some(old) = retiring {
@@ -576,7 +575,7 @@ impl Engine {
                 self.shared.fake_ip_store.clone(),
                 &self.own,
                 home.clone(),
-                resolver,
+                runtime.dns.clone(),
                 applied.stop.clone(),
             );
         }

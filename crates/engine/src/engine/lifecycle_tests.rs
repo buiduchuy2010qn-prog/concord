@@ -4,9 +4,9 @@
 )]
 
 //! What runs in each phase of the core's life: a config applied, the core started, stopped and
-//! started again. Only what takes traffic in is the run's: the listeners and `dns.listen` open
-//! with `engine.start` and close with `engine.stop`. Health checks and provider updates go on
-//! from the apply whether or not the core runs, and a stop leaves established connections alone.
+//! started again. Only what takes traffic in is the run's: the listeners open with
+//! `engine.start` and close with `engine.stop`. `dns.listen` goes with the applied config, as
+//! do health checks and provider updates, and a stop leaves established connections alone.
 //! A task that comes up with `engine.start` and outlives `engine.stop` fails here.
 
 use std::collections::BTreeMap;
@@ -20,6 +20,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{sleep, timeout};
 
+use super::mesh_tests::nameserver;
 use super::tests::{bare_engine, running, socks};
 #[cfg(feature = "mitm")]
 use super::tests::{block_index, unblock_index};
@@ -107,6 +108,10 @@ impl Listening {
     const NONE: Listening = Listening {
         mixed: false,
         dns: false,
+    };
+    const DNS_ONLY: Listening = Listening {
+        mixed: false,
+        dns: true,
     };
 }
 
@@ -256,7 +261,7 @@ async fn engine_stop_ends_everything_engine_start_began() {
     let applied = settled_tasks(&engine).await;
     assert_eq!(
         listening_checked(&engine, ports).await,
-        Listening::NONE,
+        Listening::DNS_ONLY,
         "applied, never started"
     );
 
@@ -267,7 +272,7 @@ async fn engine_stop_ends_everything_engine_start_began() {
     timeout(PATIENCE, engine.stop_listeners()).await.unwrap();
     assert_eq!(
         listening_checked(&engine, ports).await,
-        Listening::NONE,
+        Listening::DNS_ONLY,
         "stopped"
     );
     fetched.assert_goes_on("stopped").await;
@@ -285,6 +290,7 @@ async fn engine_stop_ends_everything_engine_start_began() {
         "a second start ran a different set of tasks"
     );
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
+    assert_eq!(listening(ports).await, Listening::NONE, "shut down");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -295,7 +301,7 @@ async fn a_start_before_the_first_apply_opens_what_the_apply_brings() {
     assert_eq!(listening(ports).await, Listening::ALL);
 
     timeout(PATIENCE, engine.stop_listeners()).await.unwrap();
-    assert_eq!(listening_checked(&engine, ports).await, Listening::NONE);
+    assert_eq!(listening_checked(&engine, ports).await, Listening::DNS_ONLY);
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
 }
 
@@ -316,7 +322,7 @@ async fn engine_stop_leaves_an_established_connection_relaying() {
 }
 
 #[tokio::test]
-async fn stop_listeners_releases_dns_udp_and_tcp_ports_before_returning() {
+async fn shutdown_releases_dns_udp_and_tcp_ports_before_returning() {
     let port = port_to_bind_later();
     let home = tempfile::tempdir().unwrap();
     let config = format!(
@@ -338,13 +344,65 @@ async fn stop_listeners_releases_dns_udp_and_tcp_ports_before_returning() {
     );
 
     timeout(PATIENCE, engine.stop_listeners()).await.unwrap();
-    let addr = (Ipv4Addr::LOCALHOST, port);
-    let tcp = std::net::TcpListener::bind(addr)
-        .expect("DNS TCP port must be free when stop_listeners returns");
-    let udp = std::net::UdpSocket::bind(addr)
-        .expect("DNS UDP port must be free when stop_listeners returns");
-    drop((tcp, udp));
+    assert!(accepts(port).await, "a stop leaves dns.listen open");
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
+    let addr = (Ipv4Addr::LOCALHOST, port);
+    let tcp =
+        std::net::TcpListener::bind(addr).expect("DNS TCP port must be free when shutdown returns");
+    let udp =
+        std::net::UdpSocket::bind(addr).expect("DNS UDP port must be free when shutdown returns");
+    drop((tcp, udp));
+}
+
+async fn first_health_check_reaches_a_node_named_through_dns_listen(
+    proxy_server_nameserver: impl Fn(u16) -> String,
+) {
+    let node = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let node_port = node.local_addr().unwrap().port();
+    let reached = Arc::new(AtomicUsize::new(0));
+    let counted = reached.clone();
+    tokio::spawn(async move {
+        while let Ok(_connection) = node.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let upstream = nameserver().await;
+    let listen = port_to_bind_later();
+    let own = proxy_server_nameserver(listen);
+    let home = tempfile::tempdir().unwrap();
+    let config = format!(
+        "dns:\n  enable: true\n  listen: 127.0.0.1:{listen}\n  nameserver:\n    - 127.0.0.1:{upstream}\n  \
+         proxy-server-nameserver:\n    - {own}\n\
+         proxies:\n  - {{name: n, type: socks5, server: node.test, port: {node_port}}}\n\
+         proxy-groups:\n  - {{name: g, type: url-test, proxies: [n], url: 'http://check.test/', interval: 3600, lazy: false}}\n\
+         rules:\n  - MATCH,g\n"
+    );
+    std::fs::write(home.path().join("config.yaml"), config).unwrap();
+    let engine = bare_engine();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
+    apply(&engine).await;
+    super::mesh_tests::until("the first health check dials the node", || {
+        reached.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    timeout(PATIENCE, engine.shutdown()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_health_check_reaches_a_node_named_through_the_cores_own_dns_listen() {
+    first_health_check_reaches_a_node_named_through_dns_listen(|port| format!("127.0.0.1:{port}"))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_health_check_reaches_a_node_named_through_a_udp_url_to_dns_listen() {
+    first_health_check_reaches_a_node_named_through_dns_listen(|port| {
+        format!("udp://127.0.0.1:{port}")
+    })
+    .await;
 }
 
 #[cfg(feature = "mitm")]
