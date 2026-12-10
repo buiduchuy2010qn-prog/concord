@@ -82,7 +82,7 @@ pub use transparent::{make_transparent, original_dst, prepare_listener};
 pub use udp_batch::{SplitDatagram, UDP_BATCH, UdpBatch};
 pub use udpbuf::grow_udp_buffers;
 #[cfg(target_os = "macos")]
-pub use utun::{UTUN_BATCH, UTUN_BATCH_FRAME, utun_recv_batch, utun_send_batch};
+pub use utun::{UTUN_BATCH, UTUN_BATCH_FRAME, utun_recv_batch, utun_send_batch, utun_tune};
 pub use watch::FileWatch;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -360,6 +360,17 @@ impl TunDevice {
     }
 
     fn wrap(inner: tun_rs::AsyncDevice) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+
+            let tuned = inner
+                .mtu()
+                .and_then(|mtu| concord_platform::utun_tune(inner.as_raw_fd(), usize::from(mtu)));
+            if let Err(err) = tuned {
+                tracing::warn!("utun pending-packet limit not set: {err}");
+            }
+        }
         #[cfg(not(target_os = "android"))]
         let (name, index) = (inner.name().unwrap_or_default(), inner.if_index().ok());
         #[cfg(target_os = "android")]

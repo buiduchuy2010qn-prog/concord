@@ -53,6 +53,80 @@ unsafe extern "C" {
     ) -> isize;
 }
 
+const SYSPROTO_CONTROL: libc::c_int = 2;
+const UTUN_OPT_MAX_PENDING_PACKETS: libc::c_int = 16;
+const RECEIVE_BUFFER_TARGET: usize = 8_388_608;
+const RECEIVE_BUFFER_MINIMUM: usize = 1_048_576;
+const RECEIVE_BUFFER_DEFAULT: usize = 524_288;
+const MAX_PENDING_LIMIT: usize = 64;
+
+/// Without a pending limit the interface keeps handing over one packet per wakeup; with it, it
+/// pauses until the socket is read. Values as sing-tun `611d83b7` (`tun_darwin.go:357-393`).
+pub fn utun_tune(fd: RawFd, mtu: usize) -> io::Result<()> {
+    let buffer = raise_receive_buffer(fd);
+    setsockopt_int(
+        fd,
+        SYSPROTO_CONTROL,
+        UTUN_OPT_MAX_PENDING_PACKETS,
+        max_pending(buffer, mtu) as libc::c_int,
+    )
+}
+
+fn raise_receive_buffer(fd: RawFd) -> usize {
+    let mut size = RECEIVE_BUFFER_TARGET;
+    while size >= RECEIVE_BUFFER_MINIMUM {
+        let asked = libc::c_int::try_from(size).unwrap_or(libc::c_int::MAX);
+        if setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, asked).is_ok() {
+            break;
+        }
+        size /= 2;
+    }
+    getsockopt_int(fd, libc::SOL_SOCKET, libc::SO_RCVBUF)
+        .ok()
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .filter(|bytes| *bytes > 0)
+        .unwrap_or(RECEIVE_BUFFER_DEFAULT)
+}
+
+fn max_pending(buffer: usize, mtu: usize) -> usize {
+    (buffer / 8 * 7 / (mtu + PREFIX)).clamp(1, MAX_PENDING_LIMIT)
+}
+
+fn setsockopt_int(
+    fd: RawFd,
+    level: libc::c_int,
+    name: libc::c_int,
+    value: libc::c_int,
+) -> io::Result<()> {
+    // SAFETY: `value` outlives the call and the length is its size.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            name,
+            (&raw const value).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn getsockopt_int(fd: RawFd, level: libc::c_int, name: libc::c_int) -> io::Result<libc::c_int> {
+    let mut value: libc::c_int = 0;
+    let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `value` and `len` outlive the call and `len` is its size.
+    let rc = unsafe { libc::getsockopt(fd, level, name, (&raw mut value).cast(), &mut len) };
+    if rc == 0 {
+        Ok(value)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// Strips utun's family prefix; `lens` gets 0 for a packet that did not fit its buffer.
 pub fn utun_recv_batch(
     fd: RawFd,
@@ -157,6 +231,21 @@ mod tests {
     use std::os::fd::AsRawFd;
 
     use super::*;
+
+    #[test]
+    fn pending_limit_holds_seven_eighths_of_the_buffer() {
+        assert_eq!(max_pending(512 << 10, 1500), 64);
+        assert_eq!(max_pending(64 << 10, 9000), 6);
+        assert_eq!(max_pending(1000, 1500), 1);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "a loopback test socket")]
+    fn the_receive_buffer_is_raised_past_the_control_default() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let after = raise_receive_buffer(socket.as_raw_fd());
+        assert!(after >= RECEIVE_BUFFER_MINIMUM, "{after}");
+    }
 
     #[test]
     #[allow(clippy::disallowed_methods, reason = "a loopback test pair")]
