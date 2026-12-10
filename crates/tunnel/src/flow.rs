@@ -200,14 +200,18 @@ impl FlowState {
     }
 
     pub fn owner_key(&self) -> FlowKey {
-        let dst = self
-            .dst_ip
-            .or_else(|| self.meta.dst.ip())
-            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        let dst = self.meta.arrived_at().unwrap_or_else(|| {
+            let ip = self
+                .meta
+                .dst
+                .ip()
+                .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+            SocketAddr::new(ip, self.port)
+        });
         FlowKey {
             network: self.meta.network,
             src: self.meta.src,
-            dst: SocketAddr::new(dst, self.port),
+            dst,
         }
     }
 
@@ -353,6 +357,36 @@ mod tests {
             src: "10.0.0.1:1000".parse().unwrap(),
             dst,
         })
+    }
+
+    #[test]
+    fn a_proxy_flow_is_looked_up_by_the_socket_it_arrived_on() {
+        let mut flow = state(Address::new("example.com", 443));
+        flow.meta.inbound.addr = Some("127.0.0.1:7890".parse().unwrap());
+        assert_eq!(flow.owner_key().dst, "127.0.0.1:7890".parse().unwrap());
+        assert_eq!(flow.owner_key().src, flow.meta.src);
+    }
+
+    #[test]
+    fn a_tun_flow_is_looked_up_by_the_destination_it_was_sent_to() {
+        let mut flow = state(Address::new("198.18.0.5", 443));
+        flow.meta.inbound.kind = InboundKind::Tun;
+        flow.host = Some(Host::const_new("example.com"));
+        flow.dst_ip = Some("93.184.216.34".parse().unwrap());
+        assert_eq!(flow.owner_key().dst, "198.18.0.5:443".parse().unwrap());
+    }
+
+    #[test]
+    fn a_flow_that_arrived_nowhere_in_particular_keeps_its_target_in_the_key() {
+        let mut flow = state(Address::from("1.1.1.1:53".parse::<SocketAddr>().unwrap()));
+        flow.meta.network = Network::Udp;
+        flow.meta.inbound.addr = Some("0.0.0.0:7890".parse().unwrap());
+        flow.dst_ip = Some("8.8.8.8".parse().unwrap());
+        assert_eq!(flow.owner_key().dst, "1.1.1.1:53".parse().unwrap());
+
+        let mut named = state(Address::new("example.com", 443));
+        named.meta.inbound.addr = Some("0.0.0.0:7890".parse().unwrap());
+        assert_eq!(named.owner_key().dst, "0.0.0.0:443".parse().unwrap());
     }
 
     #[test]
