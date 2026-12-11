@@ -165,7 +165,8 @@ impl Engine {
     }
 
     /// Starts the secondary hotspot tether TUN on a host-opened descriptor while the engine is
-    /// already running. Never touches the primary `tun` slot or engine lifecycle state.
+    /// already running. Holds `state` across `tether_tun` admission so lock ordering matches
+    /// `stop_vpn_tun` / `stop_admitted` / `teardown` and stale tickets across restarts are refused.
     #[cfg(unix)]
     pub async fn start_tether_tun(
         self: &Arc<Self>,
@@ -176,7 +177,8 @@ impl Engine {
         allow_quic: bool,
     ) -> Result<(), TunStartError> {
         let refused = |failure: Failure| TunStartError::Unavailable(failure.to_string());
-        let _ticket = self.life_ticket().map_err(refused)?;
+        let ticket = self.life_ticket().map_err(refused)?;
+        let state = self.admitted(ticket).await.map_err(refused)?;
         if !self.is_running() {
             return Err(TunStartError::Unavailable(
                 "core engine is not running".to_string(),
@@ -185,6 +187,7 @@ impl Engine {
         let options = tether_options(mtu, &address, &dns)?;
         let engine = Arc::clone(self);
         let started = self.own.spawn_to_end_join(async move {
+            let _state = state;
             let mut slot = engine.tether_tun.lock().await;
             slot.close().await;
             if !engine.is_running() {

@@ -196,10 +196,13 @@ impl Sockets {
 
     fn configure_tcp(socket: &Socket, opts: &SockOpts) -> io::Result<()> {
         socket.set_tcp_nodelay(true)?;
-        if cfg!(target_os = "android") {
-            apply_android_tcp_keepalive(socket);
-        } else if opts.disable_keep_alive {
+        if opts.disable_keep_alive {
             socket.set_keepalive(false)?;
+        } else if cfg!(target_os = "android")
+            && opts.keep_alive_idle_secs == 0
+            && opts.keep_alive_interval_secs == 0
+        {
+            apply_android_tcp_keepalive(socket);
         } else {
             let params = TcpKeepalive::new()
                 .with_time(keep_alive(opts.keep_alive_idle_secs))
@@ -618,8 +621,18 @@ mod tests {
         assert!(stream.nodelay().unwrap());
         let quiet = SockOpts {
             disable_keep_alive: true,
+            keep_alive_idle_secs: 30,
+            keep_alive_interval_secs: 10,
             ..SockOpts::default()
         };
+        let quiet_socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        Sockets::configure_tcp(&quiet_socket, &quiet).unwrap();
+        assert!(!quiet_socket.keepalive().unwrap());
+
+        let active_socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        Sockets::configure_tcp(&active_socket, &SockOpts::default()).unwrap();
+        assert!(active_socket.keepalive().unwrap());
+
         sockets(&platform).connect_tcp(addr, &quiet).await.unwrap();
     }
 

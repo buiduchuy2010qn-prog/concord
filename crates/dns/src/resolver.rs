@@ -21,6 +21,7 @@ use tokio::task::JoinHandle;
 use crate::client::{ClientRef, timed_out};
 use crate::dialer::{self, Cx};
 use crate::lru::{ArcCache, LruCache};
+use crate::proxy_host_cache;
 use crate::record::Trace;
 use crate::trie::DomainTrie;
 use crate::{DomainMatch, IpMatch, msg};
@@ -365,6 +366,13 @@ impl Group {
             let cached = result
                 .as_ref()
                 .ok()
+                .filter(|batch| {
+                    initiator != Initiator::Proxy
+                        || !proxy_host_cache::should_skip_group_cache_for_proxy(
+                            &msg::query_domain(query),
+                            &batch.msg,
+                        )
+                })
                 .and_then(|batch| Entry::from_batch(query, batch));
             let successor = {
                 let mut state = lock(&group.state);

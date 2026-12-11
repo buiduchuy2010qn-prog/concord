@@ -104,7 +104,7 @@ impl FlowHandler for TunFlows {
     }
 
     fn handle_udp(&self, flow: UdpFlow<'_>, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>) {
-        if self.block_quic && matches!(flow.dst.port(), 443 | 853) {
+        if self.block_quic && flow.dst.port() == 443 {
             return;
         }
         self.tunnel.handle_udp(flow, payload, reply);

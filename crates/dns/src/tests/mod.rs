@@ -1537,4 +1537,33 @@ async fn proxy_host_lookup_filters_poisoned_ips_and_falls_back_to_cached_public_
         uncached.is_err(),
         "uncached poisoned-only proxy host lookup must fail instead of returning private IPs"
     );
+
+    // Group::spawn_flight must NOT have cached the poisoned 10.0.0.1/100.64.0.1 response for
+    // `never-seen.carrier-node.com`: when upstream recovers without a manual cache flush, the
+    // very next lookup must re-query upstream and succeed.
+    mode.store(0, Ordering::SeqCst);
+    let recovered = resolver
+        .lookup(
+            "never-seen.carrier-node.com",
+            IpVersion::Ipv4,
+            Initiator::Proxy,
+        )
+        .await
+        .unwrap();
+    assert_eq!(recovered.v4, vec![ip("104.18.1.1")]);
+}
+
+#[tokio::test]
+async fn proxy_host_lookup_rejects_custom_fake_ip_range_answers() {
+    let server = serve_udp(answer_with(Ipv4Addr::new(28, 0, 0, 5)), Duration::ZERO).await;
+    let mut cfg = config(&[server.udp_url()]);
+    cfg.enhanced_mode = EnhancedMode::FakeIp;
+    cfg.fake_ip_range = Some("28.0.0.1/8".parse::<IpCidr>().unwrap());
+    let (resolver, _) = build(&cfg);
+
+    let err = resolver
+        .lookup("node.carrier-node.com", IpVersion::Ipv4, Initiator::Proxy)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
 }

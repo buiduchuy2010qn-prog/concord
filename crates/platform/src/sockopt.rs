@@ -77,27 +77,55 @@ pub fn send_space<T: ?Sized>(_stream: &T) -> Option<usize> {
 /// says (`component/keepalive/tcp_keepalive.go::SetDisableKeepAlive`).
 pub const KEEP_ALIVE: bool = !cfg!(target_os = "android");
 
+const ANDROID_KEEP_IDLE_SECS: std::ffi::c_int = 20;
+const ANDROID_KEEP_INTVL_SECS: std::ffi::c_int = 5;
+const ANDROID_KEEP_CNT: std::ffi::c_int = 3;
+const ANDROID_USER_TIMEOUT_MS: std::ffi::c_int =
+    (ANDROID_KEEP_IDLE_SECS + ANDROID_KEEP_INTVL_SECS * ANDROID_KEEP_CNT) * 1000;
+const _: () = assert!(
+    ANDROID_USER_TIMEOUT_MS
+        >= (ANDROID_KEEP_IDLE_SECS + ANDROID_KEEP_INTVL_SECS * ANDROID_KEEP_CNT) * 1000
+);
+
+#[cfg_attr(
+    not(target_os = "android"),
+    allow(
+        dead_code,
+        reason = "Android TCP keep-alive timings are validated by cross-platform unit tests"
+    )
+)]
+const fn android_tcp_keepalive_timings() -> (
+    std::ffi::c_int,
+    std::ffi::c_int,
+    std::ffi::c_int,
+    std::ffi::c_int,
+) {
+    (
+        ANDROID_KEEP_IDLE_SECS,
+        ANDROID_KEEP_INTVL_SECS,
+        ANDROID_KEEP_CNT,
+        ANDROID_USER_TIMEOUT_MS,
+    )
+}
+
 /// Applies aggressive TCP keep-alive (`20s` idle, `5s` interval, `3` probes) and
-/// `TCP_USER_TIMEOUT = 12s` on Android outbound TCP sockets so dropped carrier NAT sessions
-/// fail cleanly instead of stalling for ~15 minutes.
+/// `TCP_USER_TIMEOUT = 35s` on Android outbound TCP sockets so dropped carrier NAT sessions
+/// fail cleanly after all 3 probes instead of aborting after 1 probe or stalling for ~15 minutes.
 #[cfg(target_os = "android")]
 pub fn apply_android_tcp_keepalive(socket: &Socket) {
     use std::os::fd::AsRawFd;
 
-    const KEEP_IDLE_SECS: libc::c_int = 20;
-    const KEEP_INTVL_SECS: libc::c_int = 5;
-    const KEEP_CNT: libc::c_int = 3;
     const TCP_USER_TIMEOUT: libc::c_int = 18;
-    const USER_TIMEOUT_MS: libc::c_int = 12_000;
+    let (keep_idle, keep_intvl, keep_cnt, user_timeout_ms) = android_tcp_keepalive_timings();
 
     let fd = socket.as_raw_fd();
     let enable: libc::c_int = 1;
     let options = [
         (libc::SOL_SOCKET, libc::SO_KEEPALIVE, enable),
-        (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, KEEP_IDLE_SECS),
-        (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, KEEP_INTVL_SECS),
-        (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, KEEP_CNT),
-        (libc::IPPROTO_TCP, TCP_USER_TIMEOUT, USER_TIMEOUT_MS),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, keep_idle),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, keep_intvl),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, keep_cnt),
+        (libc::IPPROTO_TCP, TCP_USER_TIMEOUT, user_timeout_ms),
     ];
     for (level, name, value) in options {
         // SAFETY: pointer and length describe `value`; the descriptor belongs to `socket`.
@@ -431,6 +459,14 @@ pub fn prepare_udp_socket(_socket: &Socket) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn android_tcp_user_timeout_covers_full_keepalive_idle_and_probe_budget() {
+        let (idle, intvl, cnt, user_timeout_ms) = android_tcp_keepalive_timings();
+        assert_eq!((idle, intvl, cnt), (20, 5, 3));
+        assert_eq!(user_timeout_ms, 35_000);
+        assert!(user_timeout_ms >= (idle + intvl * cnt) * 1000);
+    }
 
     #[test]
     fn only_routable_destinations_are_global_unicast() {

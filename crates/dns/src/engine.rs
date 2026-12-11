@@ -91,6 +91,9 @@ pub struct Resolver {
 
 impl Resolver {
     pub fn attach_proxy_host_cache(&self, home: Arc<HomeDir>) {
+        if let Some(own) = &self.own {
+            own.attach_proxy_host_cache(Arc::clone(&home));
+        }
         self.proxy_host_cache.attach_home(home);
     }
     pub fn set_ipv6(&self, enabled: bool) {
@@ -366,14 +369,31 @@ impl Resolver {
         ipv6_enabled: bool,
         result: io::Result<LookupIps>,
     ) -> io::Result<LookupIps> {
+        let strip_fake = |mut ips: LookupIps| {
+            ips.v4.retain(|ip| !self.is_fake_ip(*ip));
+            ips.v6.retain(|ip| !self.is_fake_ip(*ip));
+            ips
+        };
+        let cached_fallback = || {
+            self.proxy_host_cache
+                .get(host, version, ipv6_enabled)
+                .map(strip_fake)
+                .filter(|ips| !ips.v4.is_empty() || !ips.v6.is_empty())
+        };
         match result {
             Ok(found) => {
-                let filtered = proxy_host_cache::filter_lookup(host, found);
-                self.proxy_host_cache.record(host, &filtered);
+                let filtered = strip_fake(proxy_host_cache::filter_lookup(host, found));
+                self.proxy_host_cache.record(
+                    host,
+                    version,
+                    ipv6_enabled,
+                    &filtered,
+                    Some(&self.dial.tasks),
+                );
                 if !filtered.v4.is_empty() || !filtered.v6.is_empty() {
                     return Ok(filtered);
                 }
-                if let Some(cached) = self.proxy_host_cache.get(host, version, ipv6_enabled) {
+                if let Some(cached) = cached_fallback() {
                     tracing::warn!(
                         "[DNS] filtered poisoned proxy host IPs for {host}; falling back to cached public IPs"
                     );
@@ -385,7 +405,7 @@ impl Resolver {
                 ))
             }
             Err(err) => {
-                if let Some(cached) = self.proxy_host_cache.get(host, version, ipv6_enabled) {
+                if let Some(cached) = cached_fallback() {
                     tracing::warn!(
                         "[DNS] proxy host lookup failed for {host} ({err}); falling back to cached public IPs"
                     );

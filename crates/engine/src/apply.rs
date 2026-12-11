@@ -200,7 +200,8 @@ fn sniffer_of(config: &SnifferConfig, rules: &dyn RuleEnv) -> Result<Dispatcher,
     }))
 }
 
-/// mihomo turns keep-alive off on Android for dialed and accepted sockets alike.
+/// mihomo turns keep-alive off on Android for accepted inbound sockets; outbound Android sockets
+/// use [`concord_platform::apply_android_tcp_keepalive`] unless `general.disable_keep_alive` is set.
 fn keep_alive_disabled(general: &General) -> bool {
     !concord_platform::KEEP_ALIVE || general.disable_keep_alive
 }
@@ -214,7 +215,7 @@ pub(crate) fn sock_opts(general: &General) -> SockOpts {
         mptcp: false,
         keep_alive_idle_secs: general.keep_alive_idle,
         keep_alive_interval_secs: general.keep_alive_interval,
-        disable_keep_alive: keep_alive_disabled(general),
+        disable_keep_alive: general.disable_keep_alive,
         tunnel_udp_buffers: false,
     }
 }
@@ -740,7 +741,7 @@ mod tests {
             (spec.keepalive_idle_secs, spec.keepalive_interval_secs),
             (120, 30)
         );
-        assert_eq!(sock_opts(&general).disable_keep_alive, !enabled);
+        assert!(!sock_opts(&general).disable_keep_alive);
 
         general.disable_keep_alive = true;
         assert!(!listen_spec(&general).tcp_keepalive);

@@ -14,7 +14,7 @@ mod dart;
 mod hub;
 
 #[cfg(unix)]
-pub use abi::concord_adopt_fd;
+pub use abi::{concord_adopt_fd, concord_discard_fd};
 pub use abi::{
     concord_close, concord_init_dart_api, concord_open, concord_open_callback, concord_send,
 };

@@ -160,8 +160,17 @@ impl Control {
         &self.fds
     }
 
+    #[cfg(unix)]
+    pub fn discard_fd(&self, handle: u64) {
+        drop(self.fds.take(handle));
+    }
+
     pub async fn shutdown(&self) {
+        #[cfg(unix)]
+        self.fds.clear();
         self.engine.shutdown().await;
+        #[cfg(unix)]
+        self.fds.clear();
     }
     fn state(&self) -> EngineStatus {
         let failed = lock(&self.failed)

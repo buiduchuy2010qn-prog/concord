@@ -90,3 +90,18 @@ pub extern "C" fn concord_adopt_fd(fd: i32) -> u64 {
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     guarded(move || hub().map_or(0, |hub| hub.adopt_fd(fd)))
 }
+
+/// Drops an adopted descriptor handle if it has not yet been consumed by `tun.start` or
+/// `tun.startTether`. Harmless when `handle` is 0, unknown, or already consumed.
+#[cfg(unix)]
+#[unsafe(no_mangle)]
+pub extern "C" fn concord_discard_fd(handle: u64) {
+    if handle == 0 {
+        return;
+    }
+    guarded(move || {
+        if let Some(hub) = hub() {
+            hub.discard_fd(handle);
+        }
+    });
+}

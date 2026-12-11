@@ -316,7 +316,14 @@ impl Resolver {
             Some(_) => {
                 let own = deps.for_own_lookups();
                 let system = system.clone();
-                Some(Self::assemble(config, hosts, own, None, system, None)?)
+                Some(Self::assemble(
+                    config,
+                    hosts,
+                    own,
+                    None,
+                    system,
+                    previous.and_then(|p| p.own.as_deref()),
+                )?)
             }
             None => None,
         };

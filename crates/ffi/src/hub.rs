@@ -134,6 +134,12 @@ impl Hub {
     pub fn adopt_fd(&self, fd: OwnedFd) -> u64 {
         self.server.service().adopted_fds().adopt(fd)
     }
+
+    /// Drops an adopted descriptor handle if it has not yet been consumed by `tun.start` or `tun.startTether`.
+    #[cfg(unix)]
+    pub fn discard_fd(&self, handle: u64) {
+        self.server.service().discard_fd(handle);
+    }
 }
 
 static HUB: OnceLock<Arc<Hub>> = OnceLock::new();

@@ -95,6 +95,24 @@ async fn an_inherited_start_waits_for_state_before_it_touches_the_slot() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_tether_start_waits_for_state_before_it_touches_the_slot() {
+    let engine = bare_engine();
+    let state = engine.state.lock().await;
+    let fd: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+    let mut start = pin!(engine.start_tether_tun(
+        fd,
+        1400,
+        vec!["10.129.0.1/24".into()],
+        vec!["0.0.0.0:53".into()],
+        false,
+    ));
+    assert!(stuck(&mut start).await);
+    assert!(engine.tether_tun.try_lock().is_ok());
+    drop(state);
+    assert!(start.await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_vpn_stop_waits_for_state_before_it_touches_the_slot() {
     let engine = bare_engine();
     let state = engine.state.lock().await;

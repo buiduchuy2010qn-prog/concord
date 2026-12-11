@@ -5,8 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use concord_common::addr::unmap;
 use concord_common::sync::lock;
-use concord_common::{IpVersion, LookupIps};
+use concord_common::{IpVersion, LookupIps, Tasks};
 use concord_platform::HomeDir;
+use hickory_proto::op::Message;
 
 const CACHE_FILENAME: &str = "proxy_host_cache.json";
 const MAX_CACHE_ENTRIES: usize = 512;
@@ -60,21 +61,48 @@ pub(crate) fn is_usable_public_ip(ip: IpAddr) -> bool {
                 return false;
             }
             let [a, b, _, _] = v4.octets();
+            let is_this_network = a == 0;
             let is_cgnat = a == 100 && (b & 0xc0) == 64;
             let is_fake_ip = a == 198 && (b == 18 || b == 19);
             let is_reserved = a >= 240;
-            !(is_cgnat || is_fake_ip || is_reserved)
+            !(is_this_network || is_cgnat || is_fake_ip || is_reserved)
         }
         IpAddr::V6(v6) => {
             if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
                 return false;
             }
-            let [first, ..] = v6.segments();
-            let is_unique_local = (first & 0xfe00) == 0xfc00;
-            let is_link_local = (first & 0xffc0) == 0xfe80;
-            !(is_unique_local || is_link_local)
+            let [s0, s1, s2, s3, s4, s5, _, _] = v6.segments();
+            let is_unique_local = (s0 & 0xfe00) == 0xfc00;
+            let is_link_local = (s0 & 0xffc0) == 0xfe80;
+            let is_nat64_well_known = (s0, s1, s2, s3, s4, s5) == (0x0064, 0xff9b, 0, 0, 0, 0);
+            let is_nat64_local = (s0, s1, s2) == (0x0064, 0xff9b, 0x0001);
+            let is_discard = (s0, s1, s2, s3) == (0x0100, 0, 0, 0);
+            let is_documentation = (s0, s1) == (0x2001, 0x0db8);
+            !(is_unique_local
+                || is_link_local
+                || is_nat64_well_known
+                || is_nat64_local
+                || is_discard
+                || is_documentation)
         }
     }
+}
+
+/// Returns `true` when `domain` is a public hostname and `msg` carries A/AAAA answers where every
+/// single record fails [`is_usable_public_ip`], so [`crate::resolver::Group`] skips caching the
+/// poisoned answer.
+pub(crate) fn should_skip_group_cache_for_proxy(domain: &str, msg: &Message) -> bool {
+    if !is_public_domain_host(domain) {
+        return false;
+    }
+    let mut has_ip = false;
+    for ip in crate::msg::ips_in(msg) {
+        has_ip = true;
+        if is_usable_public_ip(ip) {
+            return false;
+        }
+    }
+    has_ip
 }
 
 pub(crate) fn filter_lookup(host: &str, found: LookupIps) -> LookupIps {
@@ -113,6 +141,8 @@ struct CacheState {
     v4: HashMap<String, CacheEntry>,
     v6: HashMap<String, CacheEntry>,
     seq: u64,
+    dirty_version: u64,
+    persisted_version: u64,
     home: Option<Arc<HomeDir>>,
 }
 
@@ -192,6 +222,7 @@ fn upsert(map: &mut HashMap<String, CacheEntry>, key: &str, ips: &[IpAddr], seq:
 #[derive(Default)]
 pub(crate) struct ProxyHostCache {
     state: Mutex<CacheState>,
+    persist_lock: Mutex<()>,
 }
 
 impl ProxyHostCache {
@@ -200,6 +231,16 @@ impl ProxyHostCache {
     }
 
     pub(crate) fn attach_home(&self, home: Arc<HomeDir>) {
+        {
+            let state = lock(&self.state);
+            if state
+                .home
+                .as_ref()
+                .is_some_and(|existing| existing.root() == home.root())
+            {
+                return;
+            }
+        }
         let loaded = home
             .read(CACHE_FILENAME)
             .ok()
@@ -207,6 +248,13 @@ impl ProxyHostCache {
             .map(|text| decode_cache_json(&text))
             .unwrap_or_default();
         let mut state = lock(&self.state);
+        if state
+            .home
+            .as_ref()
+            .is_some_and(|existing| existing.root() == home.root())
+        {
+            return;
+        }
         for (host, ips) in loaded {
             let key = normalize_host_key(&host);
             if !is_public_domain_host(&key) {
@@ -231,35 +279,84 @@ impl ProxyHostCache {
         state.home = Some(home);
     }
 
-    pub(crate) fn record(&self, host: &str, found: &LookupIps) {
+    pub(crate) fn record(
+        self: &Arc<Self>,
+        host: &str,
+        version: IpVersion,
+        ipv6: bool,
+        found: &LookupIps,
+        tasks: Option<&Tasks>,
+    ) {
         let key = normalize_host_key(host);
         if !is_public_domain_host(&key) || (found.v4.is_empty() && found.v6.is_empty()) {
             return;
         }
-        let persist = {
+        let dual = !matches!(version, IpVersion::Ipv4 | IpVersion::Ipv6) && ipv6;
+        let should_persist = {
             let mut state = lock(&self.state);
             let mut changed = false;
             if !found.v4.is_empty() {
                 let seq = state.next_seq();
                 changed |= upsert(&mut state.v4, &key, &found.v4, seq);
+                if dual && found.v6.is_empty() {
+                    changed |= state.v6.remove(&key).is_some();
+                }
             }
             if !found.v6.is_empty() {
                 let seq = state.next_seq();
                 changed |= upsert(&mut state.v6, &key, &found.v6, seq);
+                if dual && found.v4.is_empty() {
+                    changed |= state.v4.remove(&key).is_some();
+                }
             }
             if changed {
-                state
-                    .home
-                    .as_ref()
-                    .map(|home| (Arc::clone(home), state.snapshot_json()))
+                state.dirty_version = state.dirty_version.saturating_add(1);
+                state.home.is_some()
             } else {
-                None
+                false
             }
         };
-        if let Some((home, json)) = persist
-            && let Err(err) = home.write_atomic(CACHE_FILENAME, json.as_bytes())
-        {
-            tracing::debug!("[DNS] failed to persist {CACHE_FILENAME}: {err}");
+        if should_persist {
+            if let Some(tasks) = tasks
+                && concord_common::task::in_runtime()
+            {
+                let cache = Arc::clone(self);
+                drop(tasks.spawn_blocking(move || cache.persist_latest()));
+            } else {
+                self.persist_latest();
+            }
+        }
+    }
+
+    fn persist_latest(&self) {
+        let _guard = lock(&self.persist_lock);
+        loop {
+            let snapshot = {
+                let state = lock(&self.state);
+                if state.dirty_version <= state.persisted_version {
+                    return;
+                }
+                let Some(home) = state.home.as_ref().cloned() else {
+                    return;
+                };
+                (home, state.dirty_version, state.snapshot_json())
+            };
+            let (home, version, json) = snapshot;
+            match home.write_atomic(CACHE_FILENAME, json.as_bytes()) {
+                Ok(()) => {
+                    let mut state = lock(&self.state);
+                    if state.persisted_version < version {
+                        state.persisted_version = version;
+                    }
+                    if state.dirty_version <= state.persisted_version {
+                        return;
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!("[DNS] failed to persist {CACHE_FILENAME}: {err}");
+                    return;
+                }
+            }
         }
     }
 
@@ -433,6 +530,8 @@ mod tests {
         for poisoned in [
             "127.0.0.1",
             "0.0.0.0",
+            "0.0.0.1",
+            "0.255.255.255",
             "10.0.0.1",
             "172.16.0.1",
             "192.168.1.1",
@@ -442,11 +541,21 @@ mod tests {
             "198.18.0.1",
             "198.19.255.254",
             "224.0.0.1",
+            "240.0.0.1",
             "::1",
             "::",
             "fe80::1",
             "fc00::1",
             "fd12::1",
+            "64:ff9b::104.18.1.1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b:1::1",
+            "64:ff9b:1:abcd::1",
+            "100::1",
+            "100::ffff:ffff:ffff:ffff",
+            "2001:db8::1",
+            "2001:db8:ffff::1",
+            "::ffff:0.0.0.1",
             "::ffff:10.0.0.1",
             "::ffff:100.64.0.1",
             "::ffff:198.18.0.1",
@@ -501,14 +610,17 @@ mod tests {
         first.attach_home(Arc::clone(&home));
         first.record(
             "vpn.carrier-node.com",
+            IpVersion::Dual,
+            true,
             &LookupIps {
                 v4: vec![ip("104.18.1.1"), ip("1.1.1.1")],
                 v6: vec![ip("2606:4700:4700::1111")],
             },
+            None,
         );
 
         let reloaded = ProxyHostCache::new();
-        reloaded.attach_home(home);
+        reloaded.attach_home(Arc::clone(&home));
         let found = reloaded
             .get("VPN.CARRIER-NODE.COM.", IpVersion::Dual, true)
             .unwrap();
@@ -520,5 +632,108 @@ mod tests {
             .unwrap();
         assert_eq!(v4_only.v4, vec![ip("104.18.1.1"), ip("1.1.1.1")]);
         assert!(v4_only.v6.is_empty());
+
+        // Dual lookup returning only v4 evicts stale v6; re-attaching the same home does not
+        // resurrect deleted entries by re-reading disk prematurely.
+        std::fs::write(
+            dir.path().join(CACHE_FILENAME),
+            "{\n  \"stale-disk.carrier-node.com\": [\"8.8.8.8\"]\n}\n",
+        )
+        .unwrap();
+        reloaded.attach_home(Arc::clone(&home));
+        assert!(
+            reloaded
+                .get("stale-disk.carrier-node.com", IpVersion::Dual, true)
+                .is_none(),
+            "attach_home with identical root must skip re-reading proxy_host_cache.json"
+        );
+
+        // Ipv4-only record preserves existing v6 entry.
+        reloaded.record(
+            "vpn.carrier-node.com",
+            IpVersion::Ipv4,
+            true,
+            &LookupIps {
+                v4: vec![ip("1.0.0.1")],
+                v6: Vec::new(),
+            },
+            None,
+        );
+        let after_v4_only = reloaded
+            .get("vpn.carrier-node.com", IpVersion::Dual, true)
+            .unwrap();
+        assert_eq!(after_v4_only.v4, vec![ip("1.0.0.1")]);
+        assert_eq!(after_v4_only.v6, vec![ip("2606:4700:4700::1111")]);
+
+        // Dual lookup with ipv6=true and empty v6 evicts stale v6 entry.
+        reloaded.record(
+            "vpn.carrier-node.com",
+            IpVersion::Dual,
+            true,
+            &LookupIps {
+                v4: vec![ip("1.0.0.1")],
+                v6: Vec::new(),
+            },
+            None,
+        );
+        let after_dual_v4 = reloaded
+            .get("vpn.carrier-node.com", IpVersion::Dual, true)
+            .unwrap();
+        assert_eq!(after_dual_v4.v4, vec![ip("1.0.0.1")]);
+        assert!(after_dual_v4.v6.is_empty());
+
+        // Symmetrically, Dual lookup with ipv6=true and empty v4 evicts stale v4 entry.
+        reloaded.record(
+            "vpn.carrier-node.com",
+            IpVersion::Dual,
+            true,
+            &LookupIps {
+                v4: Vec::new(),
+                v6: vec![ip("2606:4700:4700::1001")],
+            },
+            None,
+        );
+        let after_dual_v6 = reloaded
+            .get("vpn.carrier-node.com", IpVersion::Dual, true)
+            .unwrap();
+        assert!(after_dual_v6.v4.is_empty());
+        assert_eq!(after_dual_v6.v6, vec![ip("2606:4700:4700::1001")]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_async_records_coalesce_and_never_overwrite_newer_snapshot() {
+        use tokio_util::sync::CancellationToken;
+        use tokio_util::task::TaskTracker;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = Arc::new(HomeDir::new(dir.path()));
+        let tracker = TaskTracker::new();
+        let tasks = Tasks::current(tracker.clone(), CancellationToken::new());
+
+        let cache = ProxyHostCache::new();
+        cache.attach_home(Arc::clone(&home));
+        for i in 1..=20u8 {
+            cache.record(
+                &format!("n{i}.carrier-node.com"),
+                IpVersion::Dual,
+                true,
+                &LookupIps {
+                    v4: vec![IpAddr::from([104, 18, 1, i])],
+                    v6: Vec::new(),
+                },
+                Some(&tasks),
+            );
+        }
+        tracker.close();
+        tracker.wait().await;
+
+        let reloaded = ProxyHostCache::new();
+        reloaded.attach_home(home);
+        for i in 1..=20u8 {
+            let got = reloaded
+                .get(&format!("n{i}.carrier-node.com"), IpVersion::Ipv4, false)
+                .unwrap();
+            assert_eq!(got.v4, vec![IpAddr::from([104, 18, 1, i])]);
+        }
     }
 }

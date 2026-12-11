@@ -261,7 +261,23 @@ fn an_adopted_descriptor_is_consumed_by_the_tun_start_that_names_it() {
     host.call(3, "tun.start", source.clone());
     let again = host.call(4, "tun.start", source);
     assert_eq!(again["error"]["data"]["kind"], "not_found", "{again}");
-    host.call(5, "tun.stop", json!({}));
+
+    let (reader2, _writer2) = std::io::pipe().unwrap();
+    let discarded = crate::concord_adopt_fd(std::os::fd::IntoRawFd::into_raw_fd(reader2));
+    assert_ne!(discarded, 0);
+    crate::concord_discard_fd(discarded);
+    crate::concord_discard_fd(0);
+    let after_discard = host.call(
+        5,
+        "tun.start",
+        json!({"source": {"kind": "inherited", "handle": discarded}}),
+    );
+    assert_eq!(
+        after_discard["error"]["data"]["kind"], "not_found",
+        "{after_discard}"
+    );
+
+    host.call(6, "tun.stop", json!({}));
     concord_close(host.session);
 }
 
