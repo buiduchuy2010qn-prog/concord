@@ -254,6 +254,7 @@ pub(crate) struct GroupParts {
     pub cache_size: i32,
     pub ipv6_timeout: Duration,
     pub tasks: Tasks,
+    pub fake_ip_nets: Vec<concord_config::net::IpCidr>,
 }
 
 struct GroupState {
@@ -292,6 +293,25 @@ impl Group {
 
     fn cached(&self, query: &hickory_proto::op::Query) -> Option<Entry> {
         msg::with_cache_key(query, |key| lock(&self.state).cache.get(key))
+    }
+
+    fn is_fake_ip(&self, ip: IpAddr) -> bool {
+        let ip = concord_common::addr::unmap(ip);
+        self.parts.fake_ip_nets.iter().any(|net| net.contains(ip))
+    }
+
+    fn cached_for(&self, query: &hickory_proto::op::Query, initiator: Initiator) -> Option<Entry> {
+        let entry = self.cached(query)?;
+        if initiator == Initiator::Proxy
+            && proxy_host_cache::is_poisoned_proxy_message(
+                &msg::query_domain(query),
+                &entry.msg,
+                |ip| self.is_fake_ip(ip),
+            )
+        {
+            return None;
+        }
+        Some(entry)
     }
 
     fn should_ip_fallback(&self, ip: IpAddr) -> bool {
@@ -368,9 +388,10 @@ impl Group {
                 .ok()
                 .filter(|batch| {
                     initiator != Initiator::Proxy
-                        || !proxy_host_cache::should_skip_group_cache_for_proxy(
+                        || !proxy_host_cache::is_poisoned_proxy_message(
                             &msg::query_domain(query),
                             &batch.msg,
+                            |ip| group.is_fake_ip(ip),
                         )
                 })
                 .and_then(|batch| Entry::from_batch(query, batch));
@@ -472,7 +493,7 @@ impl Group {
         asked: &Asked<'_>,
         initiator: Initiator,
     ) -> Option<(Arc<Message>, Age)> {
-        let held = self.cached(asked.query())?;
+        let held = self.cached_for(asked.query(), initiator)?;
         Some(self.answer_from(asked, initiator, held))
     }
 
@@ -639,8 +660,8 @@ impl Group {
         aaaa: &Asked<'_>,
         initiator: Initiator,
     ) -> Option<io::Result<LookupIps>> {
-        let first = self.cached(a.query())?;
-        let second = self.cached(aaaa.query())?;
+        let first = self.cached_for(a.query(), initiator)?;
+        let second = self.cached_for(aaaa.query(), initiator)?;
         let (v4, _) = self.answer_from(a, initiator, first);
         let (v6, _) = self.answer_from(aaaa, initiator, second);
         Some(either_family(

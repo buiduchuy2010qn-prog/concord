@@ -311,6 +311,7 @@ impl Resolver {
         deps: ResolverDeps,
         previous: Option<&Resolver>,
     ) -> Result<Arc<Self>, DnsError> {
+        let proxy_host_cache = Self::carry_proxy_host_cache(previous);
         let system = Arc::new(SystemServers::new(deps.platform.clone()));
         let own = match &deps.mesh {
             Some(_) => {
@@ -323,11 +324,12 @@ impl Resolver {
                     None,
                     system,
                     previous.and_then(|p| p.own.as_deref()),
+                    Arc::clone(&proxy_host_cache),
                 )?)
             }
             None => None,
         };
-        Self::assemble(config, hosts, deps, own, system, previous)
+        Self::assemble(config, hosts, deps, own, system, previous, proxy_host_cache)
     }
 
     fn carry_proxy_host_cache(previous: Option<&Resolver>) -> Arc<ProxyHostCache> {
@@ -341,6 +343,7 @@ impl Resolver {
         own: Option<Arc<Self>>,
         system: Arc<SystemServers>,
         previous: Option<&Resolver>,
+        proxy_host_cache: Arc<ProxyHostCache>,
     ) -> Result<Arc<Self>, DnsError> {
         let shared = Arc::new(Shared::of(&deps));
         let tasks = shared.tasks.clone();
@@ -366,6 +369,10 @@ impl Resolver {
             bootstrap: None,
             prefer_h3: config.prefer_h3,
         };
+        let ipv6 = config.ipv6 && deps.ipv6;
+        let rules = deps.rules.as_ref();
+        let enhancer = enhancer(config, ipv6, deps.store_fake_ip, rules, previous)?;
+        let fake_ip_nets = enhancer.fake_ip_nets();
         let timeout = Duration::from_millis(u64::from(config.ipv6_timeout));
         let parts =
             |main, fallback, filters: Filters, lazy, policy, config: &DnsConfig| GroupParts {
@@ -379,6 +386,7 @@ impl Resolver {
                 cache_size: config.cache_max_size,
                 ipv6_timeout: timeout,
                 tasks: tasks.clone(),
+                fake_ip_nets: fake_ip_nets.clone(),
             };
         let no_filters = || Filters {
             domain: Vec::new(),
@@ -390,11 +398,7 @@ impl Resolver {
             Group::new(parts, Arc::clone(events))
         };
 
-        let ipv6 = config.ipv6 && deps.ipv6;
-        let rules = deps.rules.as_ref();
-        let enhancer = enhancer(config, ipv6, deps.store_fake_ip, rules, previous)?;
         let hosts = Hosts::from_config(hosts, config.enable && config.use_system_hosts)?;
-        let proxy_host_cache = Self::carry_proxy_host_cache(previous);
         if !config.enable {
             let main = plain(vec![Arc::clone(&builder.system_client)]);
             return Ok(Arc::new(Resolver {

@@ -143,6 +143,7 @@ async fn a_cache_hit_reads_the_shared_message() {
             cache_size: 16,
             ipv6_timeout: Duration::ZERO,
             tasks: concord_common::Tasks::current(Default::default(), Default::default()),
+            fake_ip_nets: Vec::new(),
         },
         events,
     );

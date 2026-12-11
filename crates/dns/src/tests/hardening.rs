@@ -590,6 +590,7 @@ async fn assert_silent_h2_is_reprobed_after_timeout(prefer_in_fallback: bool) {
             cache_size: 16,
             ipv6_timeout: Duration::ZERO,
             tasks: concord_common::Tasks::current(Default::default(), Default::default()),
+            fake_ip_nets: Vec::new(),
         },
         Arc::new(Sink::default()),
     );
@@ -873,6 +874,7 @@ async fn a_flight_that_died_does_not_hold_its_name() {
             cache_size: 16,
             ipv6_timeout: Duration::ZERO,
             tasks: concord_common::Tasks::current(Default::default(), Default::default()),
+            fake_ip_nets: Vec::new(),
         },
         Arc::new(Sink::default()),
     );
@@ -1052,6 +1054,7 @@ async fn questions_that_differ_only_in_who_asks_get_their_own_flights() {
             cache_size: 16,
             ipv6_timeout: Duration::ZERO,
             tasks: concord_common::Tasks::current(Default::default(), Default::default()),
+            fake_ip_nets: Vec::new(),
         },
         Arc::new(Sink::default()),
     );
@@ -1141,4 +1144,41 @@ async fn cache_clear_refreshes_discovered_system_dns() {
         vec![ip("10.0.57.10")]
     );
     assert_eq!(auto_old.hits(), 2);
+}
+
+#[tokio::test]
+async fn proxy_initiator_ignores_poisoned_or_custom_fake_ip_cached_by_app_query() {
+    use concord_config::net::IpCidr;
+
+    let poisoned = Arc::new(AtomicU8::new(1));
+    let poisoned_srv = Arc::clone(&poisoned);
+    let server = serve_udp(
+        Arc::new(move |req| {
+            let answer = match poisoned_srv.load(Ordering::SeqCst) {
+                1 => Ipv4Addr::new(28, 0, 1, 5), // Custom fake-ip range
+                2 => Ipv4Addr::new(127, 0, 0, 2),
+                _ => Ipv4Addr::new(104, 18, 2, 3),
+            };
+            answer_with(answer)(req)
+        }),
+        Duration::ZERO,
+    )
+    .await;
+    let mut cfg = config(&[server.udp_url()]);
+    cfg.enhanced_mode = concord_config::dns::EnhancedMode::FakeIp;
+    cfg.fake_ip_range = Some(IpCidr::parse("28.0.0.1/8").unwrap());
+    let (resolver, _) = build(&cfg);
+
+    // An App query first caches the custom fake-ip (28.0.1.5) inside the shared Group cache.
+    let app_ips = lookup_v4(&resolver, "node.example.com").await.unwrap();
+    assert_eq!(app_ips, vec![ip("28.0.1.5")]);
+
+    // Upstream recovers, and Initiator::Proxy must ignore the cached custom fake-ip entry and
+    // re-resolve the genuine public address instead of using the stale Group cache entry.
+    poisoned.store(0, Ordering::SeqCst);
+    let proxy_ips = resolver
+        .lookup("node.example.com", IpVersion::Ipv4, Initiator::Proxy)
+        .await
+        .unwrap();
+    assert_eq!(proxy_ips.v4, vec![ip("104.18.2.3")]);
 }

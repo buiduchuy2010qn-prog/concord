@@ -91,9 +91,7 @@ pub struct Resolver {
 
 impl Resolver {
     pub fn attach_proxy_host_cache(&self, home: Arc<HomeDir>) {
-        if let Some(own) = &self.own {
-            own.attach_proxy_host_cache(Arc::clone(&home));
-        }
+        // `self.own` shares the same `Arc<ProxyHostCache>`, so attaching `home` once suffices.
         self.proxy_host_cache.attach_home(home);
     }
     pub fn set_ipv6(&self, enabled: bool) {
@@ -383,13 +381,8 @@ impl Resolver {
         match result {
             Ok(found) => {
                 let filtered = strip_fake(proxy_host_cache::filter_lookup(host, found));
-                self.proxy_host_cache.record(
-                    host,
-                    version,
-                    ipv6_enabled,
-                    &filtered,
-                    Some(&self.dial.tasks),
-                );
+                self.proxy_host_cache
+                    .record(host, &filtered, Some(&self.dial.tasks));
                 if !filtered.v4.is_empty() || !filtered.v6.is_empty() {
                     return Ok(filtered);
                 }

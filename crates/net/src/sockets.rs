@@ -9,7 +9,7 @@ use concord_common::{
     BoxStream, CoreError, RawSocket, SockOpts, SocketFactory, io_error, ip4p_target,
 };
 use concord_platform::{
-    IcmpSocket, Platform, apply_android_tcp_keepalive, bind_to_interface, enable_tfo,
+    IcmpSocket, Platform, apply_android_tcp_keepalive_with, bind_to_interface, enable_tfo,
     grow_udp_buffers, icmp_echo_socket, is_global_unicast, mptcp_protocol, prepare_udp_socket,
     raw_socket_of, set_routing_mark, with_foreign_socket,
 };
@@ -198,11 +198,12 @@ impl Sockets {
         socket.set_tcp_nodelay(true)?;
         if opts.disable_keep_alive {
             socket.set_keepalive(false)?;
-        } else if cfg!(target_os = "android")
-            && opts.keep_alive_idle_secs == 0
-            && opts.keep_alive_interval_secs == 0
-        {
-            apply_android_tcp_keepalive(socket);
+        } else if cfg!(target_os = "android") {
+            apply_android_tcp_keepalive_with(
+                socket,
+                opts.keep_alive_idle_secs,
+                opts.keep_alive_interval_secs,
+            );
         } else {
             let params = TcpKeepalive::new()
                 .with_time(keep_alive(opts.keep_alive_idle_secs))

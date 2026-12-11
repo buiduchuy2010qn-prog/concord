@@ -89,16 +89,21 @@ pub(crate) fn is_usable_public_ip(ip: IpAddr) -> bool {
 }
 
 /// Returns `true` when `domain` is a public hostname and `msg` carries A/AAAA answers where every
-/// single record fails [`is_usable_public_ip`], so [`crate::resolver::Group`] skips caching the
-/// poisoned answer.
-pub(crate) fn should_skip_group_cache_for_proxy(domain: &str, msg: &Message) -> bool {
+/// single record fails [`is_usable_public_ip`] or matches `is_fake_ip`, so [`crate::resolver::Group`]
+/// never caches or serves that poisoned answer for proxy server dials.
+pub(crate) fn is_poisoned_proxy_message(
+    domain: &str,
+    msg: &Message,
+    is_fake_ip: impl Fn(IpAddr) -> bool,
+) -> bool {
     if !is_public_domain_host(domain) {
         return false;
     }
     let mut has_ip = false;
-    for ip in crate::msg::ips_in(msg) {
+    for raw in crate::msg::ips_in(msg) {
+        let ip = unmap(raw);
         has_ip = true;
-        if is_usable_public_ip(ip) {
+        if is_usable_public_ip(ip) && !is_fake_ip(ip) {
             return false;
         }
     }
@@ -279,35 +284,23 @@ impl ProxyHostCache {
         state.home = Some(home);
     }
 
-    pub(crate) fn record(
-        self: &Arc<Self>,
-        host: &str,
-        version: IpVersion,
-        ipv6: bool,
-        found: &LookupIps,
-        tasks: Option<&Tasks>,
-    ) {
+    pub(crate) fn record(self: &Arc<Self>, host: &str, found: &LookupIps, tasks: Option<&Tasks>) {
         let key = normalize_host_key(host);
         if !is_public_domain_host(&key) || (found.v4.is_empty() && found.v6.is_empty()) {
             return;
         }
-        let dual = !matches!(version, IpVersion::Ipv4 | IpVersion::Ipv6) && ipv6;
+        // Only update families that actually resolved public IPs: do not evict cached v6 when an
+        // AAAA query missed `ipv6-timeout` (or one family was poisoned), nor evict v4 on v6-only.
         let should_persist = {
             let mut state = lock(&self.state);
             let mut changed = false;
             if !found.v4.is_empty() {
                 let seq = state.next_seq();
                 changed |= upsert(&mut state.v4, &key, &found.v4, seq);
-                if dual && found.v6.is_empty() {
-                    changed |= state.v6.remove(&key).is_some();
-                }
             }
             if !found.v6.is_empty() {
                 let seq = state.next_seq();
                 changed |= upsert(&mut state.v6, &key, &found.v6, seq);
-                if dual && found.v4.is_empty() {
-                    changed |= state.v4.remove(&key).is_some();
-                }
             }
             if changed {
                 state.dirty_version = state.dirty_version.saturating_add(1);
@@ -610,8 +603,6 @@ mod tests {
         first.attach_home(Arc::clone(&home));
         first.record(
             "vpn.carrier-node.com",
-            IpVersion::Dual,
-            true,
             &LookupIps {
                 v4: vec![ip("104.18.1.1"), ip("1.1.1.1")],
                 v6: vec![ip("2606:4700:4700::1111")],
@@ -633,8 +624,7 @@ mod tests {
         assert_eq!(v4_only.v4, vec![ip("104.18.1.1"), ip("1.1.1.1")]);
         assert!(v4_only.v6.is_empty());
 
-        // Dual lookup returning only v4 evicts stale v6; re-attaching the same home does not
-        // resurrect deleted entries by re-reading disk prematurely.
+        // Re-attaching the same home does not resurrect disk entries prematurely.
         std::fs::write(
             dir.path().join(CACHE_FILENAME),
             "{\n  \"stale-disk.carrier-node.com\": [\"8.8.8.8\"]\n}\n",
@@ -648,11 +638,10 @@ mod tests {
             "attach_home with identical root must skip re-reading proxy_host_cache.json"
         );
 
-        // Ipv4-only record preserves existing v6 entry.
+        // A partial lookup (e.g. ipv6-timeout returning empty v6 or A poisoned while AAAA survives)
+        // must update the resolved family without evicting the opposite cached family.
         reloaded.record(
             "vpn.carrier-node.com",
-            IpVersion::Ipv4,
-            true,
             &LookupIps {
                 v4: vec![ip("1.0.0.1")],
                 v6: Vec::new(),
@@ -665,39 +654,50 @@ mod tests {
         assert_eq!(after_v4_only.v4, vec![ip("1.0.0.1")]);
         assert_eq!(after_v4_only.v6, vec![ip("2606:4700:4700::1111")]);
 
-        // Dual lookup with ipv6=true and empty v6 evicts stale v6 entry.
         reloaded.record(
             "vpn.carrier-node.com",
-            IpVersion::Dual,
-            true,
-            &LookupIps {
-                v4: vec![ip("1.0.0.1")],
-                v6: Vec::new(),
-            },
-            None,
-        );
-        let after_dual_v4 = reloaded
-            .get("vpn.carrier-node.com", IpVersion::Dual, true)
-            .unwrap();
-        assert_eq!(after_dual_v4.v4, vec![ip("1.0.0.1")]);
-        assert!(after_dual_v4.v6.is_empty());
-
-        // Symmetrically, Dual lookup with ipv6=true and empty v4 evicts stale v4 entry.
-        reloaded.record(
-            "vpn.carrier-node.com",
-            IpVersion::Dual,
-            true,
             &LookupIps {
                 v4: Vec::new(),
                 v6: vec![ip("2606:4700:4700::1001")],
             },
             None,
         );
-        let after_dual_v6 = reloaded
+        let after_v6_only = reloaded
             .get("vpn.carrier-node.com", IpVersion::Dual, true)
             .unwrap();
-        assert!(after_dual_v6.v4.is_empty());
-        assert_eq!(after_dual_v6.v6, vec![ip("2606:4700:4700::1001")]);
+        assert_eq!(after_v6_only.v4, vec![ip("1.0.0.1")]);
+        assert_eq!(after_v6_only.v6, vec![ip("2606:4700:4700::1001")]);
+    }
+
+    #[test]
+    fn poisoned_proxy_message_detects_custom_fake_ip_and_mapped_poison() {
+        use concord_config::net::IpCidr;
+        let fake_cidr = IpCidr::parse("28.0.0.1/8").unwrap();
+        let req =
+            crate::msg::build_query("node.example.com", hickory_proto::rr::RecordType::A).unwrap();
+        let mut fake_msg = crate::msg::empty_answer(&req);
+        fake_msg.answers.push(crate::msg::a_record(
+            &req.queries[0].name,
+            60,
+            std::net::Ipv4Addr::new(28, 0, 1, 5),
+        ));
+        assert!(is_poisoned_proxy_message(
+            "node.example.com",
+            &fake_msg,
+            |ip| fake_cidr.contains(ip)
+        ));
+
+        let mut clean_msg = crate::msg::empty_answer(&req);
+        clean_msg.answers.push(crate::msg::a_record(
+            &req.queries[0].name,
+            60,
+            std::net::Ipv4Addr::new(104, 18, 1, 1),
+        ));
+        assert!(!is_poisoned_proxy_message(
+            "node.example.com",
+            &clean_msg,
+            |ip| fake_cidr.contains(ip)
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -715,8 +715,6 @@ mod tests {
         for i in 1..=20u8 {
             cache.record(
                 &format!("n{i}.carrier-node.com"),
-                IpVersion::Dual,
-                true,
                 &LookupIps {
                     v4: vec![IpAddr::from([104, 18, 1, i])],
                     v6: Vec::new(),

@@ -83,6 +83,13 @@ impl Enhancer {
         self.pool4.iter().chain(self.pool6.iter()).map(Arc::as_ref)
     }
 
+    pub(crate) fn fake_ip_nets(&self) -> Vec<concord_config::net::IpCidr> {
+        if !self.fake_ip_enabled() {
+            return Vec::new();
+        }
+        self.pools().map(FakeIpPool::network).collect()
+    }
+
     /// Returns the pools of this one that `old` handed nothing to.
     pub(crate) fn patch_from(&self, old: &Enhancer) -> Vec<&FakeIpPool> {
         if let (Some(mine), Some(theirs)) = (&self.mapping, &old.mapping)

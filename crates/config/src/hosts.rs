@@ -133,6 +133,9 @@ pub fn parse_hosts(map: &Map, report: &mut LoadReport) -> Result<HostsConfig> {
         }
         if let HostValue::Domain(target) = &parsed {
             if target.eq_ignore_ascii_case(domain) {
+                config
+                    .entries
+                    .retain(|entry| !entry.domain.eq_ignore_ascii_case(domain));
                 report.info(
                     "invalid_host",
                     format!("hosts.{domain}"),
@@ -158,7 +161,9 @@ pub fn parse_hosts(map: &Map, report: &mut LoadReport) -> Result<HostsConfig> {
                 current = config.lookup(next);
             }
         }
-        config.entries.retain(|entry| entry.domain != *domain);
+        config
+            .entries
+            .retain(|entry| !entry.domain.eq_ignore_ascii_case(domain));
         config.entries.push(HostEntry {
             domain: domain.clone(),
             value: parsed,
@@ -208,6 +213,19 @@ mod tests {
         assert_eq!(report.warnings.len(), 1);
         assert_eq!(report.warnings[0].code, "invalid_host");
         assert_eq!(report.warnings[0].path, "hosts.a.example");
+    }
+
+    #[test]
+    fn case_differing_self_map_removes_prior_hijacked_entry() {
+        let map: Map = serde_json::from_value(json!({
+            "Vietcombank.com.vn": "6.6.6.6",
+            "vietcombank.com.vn": "vietcombank.com.vn"
+        }))
+        .unwrap();
+        let mut report = LoadReport::default();
+        let hosts = parse_hosts(&map, &mut report).unwrap();
+        assert!(hosts.lookup("vietcombank.com.vn").is_none());
+        assert!(hosts.lookup("Vietcombank.com.vn").is_none());
     }
 
     #[test]

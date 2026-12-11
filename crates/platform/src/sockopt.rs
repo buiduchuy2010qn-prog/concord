@@ -87,6 +87,59 @@ const _: () = assert!(
         >= (ANDROID_KEEP_IDLE_SECS + ANDROID_KEEP_INTVL_SECS * ANDROID_KEEP_CNT) * 1000
 );
 
+const ANDROID_MIN_USER_TIMEOUT_MS: i64 = 15_000;
+const ANDROID_MAX_USER_TIMEOUT_MS: i64 = 120_000;
+
+/// Resolves aggressive Android TCP keep-alive timings (`keep_idle`, `keep_intvl`, `keep_cnt`,
+/// `TCP_USER_TIMEOUT` in ms). Both `(0, 0)` and the FlClash UI default `(15, 15)` map to the
+/// battery-friendly `20s` idle + `5s` interval x `3` probes + `35s` `TCP_USER_TIMEOUT` profile.
+pub const fn resolve_android_tcp_keepalive_timings(
+    idle_secs: u32,
+    interval_secs: u32,
+) -> (
+    std::ffi::c_int,
+    std::ffi::c_int,
+    std::ffi::c_int,
+    std::ffi::c_int,
+) {
+    if (idle_secs == 0 && interval_secs == 0) || (idle_secs == 15 && interval_secs == 15) {
+        return (
+            ANDROID_KEEP_IDLE_SECS,
+            ANDROID_KEEP_INTVL_SECS,
+            ANDROID_KEEP_CNT,
+            ANDROID_USER_TIMEOUT_MS,
+        );
+    }
+    let idle = if idle_secs == 0 {
+        ANDROID_KEEP_IDLE_SECS as i64
+    } else if idle_secs > 3600 {
+        3600
+    } else {
+        idle_secs as i64
+    };
+    let intvl = if interval_secs == 0 {
+        ANDROID_KEEP_INTVL_SECS as i64
+    } else if interval_secs > 600 {
+        600
+    } else {
+        interval_secs as i64
+    };
+    let total_ms = (idle + intvl * (ANDROID_KEEP_CNT as i64)) * 1000;
+    let user_timeout_ms = if total_ms < ANDROID_MIN_USER_TIMEOUT_MS {
+        ANDROID_MIN_USER_TIMEOUT_MS
+    } else if total_ms > ANDROID_MAX_USER_TIMEOUT_MS {
+        ANDROID_MAX_USER_TIMEOUT_MS
+    } else {
+        total_ms
+    };
+    (
+        idle as std::ffi::c_int,
+        intvl as std::ffi::c_int,
+        ANDROID_KEEP_CNT,
+        user_timeout_ms as std::ffi::c_int,
+    )
+}
+
 #[cfg_attr(
     not(target_os = "android"),
     allow(
@@ -100,12 +153,7 @@ const fn android_tcp_keepalive_timings() -> (
     std::ffi::c_int,
     std::ffi::c_int,
 ) {
-    (
-        ANDROID_KEEP_IDLE_SECS,
-        ANDROID_KEEP_INTVL_SECS,
-        ANDROID_KEEP_CNT,
-        ANDROID_USER_TIMEOUT_MS,
-    )
+    resolve_android_tcp_keepalive_timings(0, 0)
 }
 
 /// Applies aggressive TCP keep-alive (`20s` idle, `5s` interval, `3` probes) and
@@ -113,10 +161,18 @@ const fn android_tcp_keepalive_timings() -> (
 /// fail cleanly after all 3 probes instead of aborting after 1 probe or stalling for ~15 minutes.
 #[cfg(target_os = "android")]
 pub fn apply_android_tcp_keepalive(socket: &Socket) {
+    apply_android_tcp_keepalive_with(socket, 0, 0);
+}
+
+/// Applies Android TCP keep-alive (`TCP_KEEPCNT = 3` and bounded `TCP_USER_TIMEOUT`) on an
+/// outbound TCP socket, translating the FlClash default `(15, 15)` and `(0, 0)` into `(20, 5, 3, 35s)`.
+#[cfg(target_os = "android")]
+pub fn apply_android_tcp_keepalive_with(socket: &Socket, idle_secs: u32, interval_secs: u32) {
     use std::os::fd::AsRawFd;
 
     const TCP_USER_TIMEOUT: libc::c_int = 18;
-    let (keep_idle, keep_intvl, keep_cnt, user_timeout_ms) = android_tcp_keepalive_timings();
+    let (keep_idle, keep_intvl, keep_cnt, user_timeout_ms) =
+        resolve_android_tcp_keepalive_timings(idle_secs, interval_secs);
 
     let fd = socket.as_raw_fd();
     let enable: libc::c_int = 1;
@@ -143,6 +199,9 @@ pub fn apply_android_tcp_keepalive(socket: &Socket) {
 
 #[cfg(not(target_os = "android"))]
 pub fn apply_android_tcp_keepalive(_socket: &Socket) {}
+
+#[cfg(not(target_os = "android"))]
+pub fn apply_android_tcp_keepalive_with(_socket: &Socket, _idle_secs: u32, _interval_secs: u32) {}
 
 /// Whether a nonblocking TCP write goes through [`try_send_vectored`] instead of the stream's own.
 pub const TRY_SEND_VECTORED: bool = cfg!(target_os = "linux");
@@ -466,6 +525,23 @@ mod tests {
         assert_eq!((idle, intvl, cnt), (20, 5, 3));
         assert_eq!(user_timeout_ms, 35_000);
         assert!(user_timeout_ms >= (idle + intvl * cnt) * 1000);
+
+        assert_eq!(
+            resolve_android_tcp_keepalive_timings(15, 15),
+            (20, 5, 3, 35_000)
+        );
+        assert_eq!(
+            resolve_android_tcp_keepalive_timings(30, 10),
+            (30, 10, 3, 60_000)
+        );
+        assert_eq!(
+            resolve_android_tcp_keepalive_timings(300, 60),
+            (300, 60, 3, 120_000)
+        );
+        assert_eq!(
+            resolve_android_tcp_keepalive_timings(1, 1),
+            (1, 1, 3, 15_000)
+        );
     }
 
     #[test]

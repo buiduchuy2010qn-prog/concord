@@ -858,3 +858,17 @@ async fn waited_guarded_name_withdrawn_on_settle_fails_while_cold_start_unsettle
     let cold_res = cold_task.await.unwrap().unwrap();
     assert_eq!(cold_res.v4, vec![Ipv4Addr::new(10, 9, 0, 1)]);
 }
+
+#[test]
+fn own_mesh_resolver_shares_single_proxy_host_cache_instance() {
+    let sink = Arc::new(Sink::default());
+    let mut d = deps(&sink);
+    d.mesh = Some(Tailnet::running());
+    let cfg = fake_ip_config("udp://127.0.0.1:53".to_string());
+    let resolver = crate::Resolver::new(&cfg, &HostsConfig::default(), d).unwrap();
+    let own = resolver.own.as_ref().expect("mesh resolver builds own");
+    assert!(Arc::ptr_eq(
+        &resolver.proxy_host_cache,
+        &own.proxy_host_cache
+    ));
+}
