@@ -15,7 +15,7 @@ use crate::apply::Applied;
 use crate::error::Failure;
 use crate::faults::{Service, ServiceFault};
 #[cfg(unix)]
-use crate::tun::{InheritedTun, TunStartError, vpn_options};
+use crate::tun::{InheritedTun, TunStartError, tether_options, vpn_options};
 use crate::tun::{KeepOffDevice, announce, congestion_of, options_of, start_runner};
 
 /// Every start registers its receipt before awaiting anything, and every close waits for it.
@@ -26,7 +26,11 @@ pub(crate) struct TunSlot {
 }
 
 impl TunSlot {
-    fn running(&self) -> bool {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn running(&self) -> bool {
         self.runner
             .as_ref()
             .is_some_and(|runner| !runner.is_finished())
@@ -57,6 +61,7 @@ impl Engine {
         source: DeviceSource,
         congestion: Congestion,
         exclusion: Option<Arc<dyn SelfExclusion>>,
+        block_quic: bool,
     ) -> Starting {
         start_runner(
             &self.shared.tunnel,
@@ -66,6 +71,7 @@ impl Engine {
             congestion,
             exclusion,
             self.shared.proxy_tasks.tasks(),
+            block_quic,
         )
     }
 
@@ -95,7 +101,13 @@ impl Engine {
             tunnel: self.shared.tunnel.clone(),
             auto_detect: applied.tun.auto_detect_interface,
         });
-        let starting = self.begin_tun(&options, DeviceSource::Create, congestion, Some(exclusion));
+        let starting = self.begin_tun(
+            &options,
+            DeviceSource::Create,
+            congestion,
+            Some(exclusion),
+            false,
+        );
         if let Err(err) = slot.admit(starting).await {
             let message = format!("Start TUN listening error: {err}");
             tracing::error!("{message}");
@@ -129,8 +141,13 @@ impl Engine {
                 let mut slot = engine.tun.lock().await;
                 slot.close().await;
                 let (options, congestion) = vpn_options(&tun)?;
-                let starting =
-                    engine.begin_tun(&options, DeviceSource::Adopt(fd), congestion, None);
+                let starting = engine.begin_tun(
+                    &options,
+                    DeviceSource::Adopt(fd),
+                    congestion,
+                    None,
+                    !tun.allow_quic,
+                );
                 slot.admit(starting).await?;
             }
             if engine.running.load(Ordering::SeqCst) {
@@ -147,10 +164,70 @@ impl Engine {
             .unwrap_or_else(|_| Err(refused(Failure::core("engine task aborted"))))
     }
 
+    /// Starts the secondary hotspot tether TUN on a host-opened descriptor while the engine is
+    /// already running. Never touches the primary `tun` slot or engine lifecycle state.
+    #[cfg(unix)]
+    pub async fn start_tether_tun(
+        self: &Arc<Self>,
+        fd: OwnedFd,
+        mtu: u16,
+        address: Vec<String>,
+        dns: Vec<String>,
+        allow_quic: bool,
+    ) -> Result<(), TunStartError> {
+        let refused = |failure: Failure| TunStartError::Unavailable(failure.to_string());
+        let _ticket = self.life_ticket().map_err(refused)?;
+        if !self.is_running() {
+            return Err(TunStartError::Unavailable(
+                "core engine is not running".to_string(),
+            ));
+        }
+        let options = tether_options(mtu, &address, &dns)?;
+        let engine = Arc::clone(self);
+        let started = self.own.spawn_to_end_join(async move {
+            let mut slot = engine.tether_tun.lock().await;
+            slot.close().await;
+            if !engine.is_running() {
+                return Err(TunStartError::Unavailable(
+                    "core engine is not running".to_string(),
+                ));
+            }
+            let starting = engine.begin_tun(
+                &options,
+                DeviceSource::Adopt(fd),
+                Congestion::Cubic,
+                None,
+                !allow_quic,
+            );
+            slot.admit(starting).await?;
+            if !engine.is_running() {
+                slot.close().await;
+                return Err(TunStartError::Unavailable(
+                    "core engine is not running".to_string(),
+                ));
+            }
+            Ok::<_, TunStartError>(())
+        });
+        started
+            .await
+            .map_err(rethrow_panic)
+            .unwrap_or_else(|_| Err(refused(Failure::core("engine task aborted"))))
+    }
+
+    pub async fn stop_tether_tun(&self) {
+        self.tether_tun.lock().await.close().await;
+    }
+
+    pub async fn is_tether_tun_running(&self) -> bool {
+        let slot = self.tether_tun.lock().await;
+        self.is_running() && slot.running()
+    }
+
     pub async fn stop_vpn_tun(self: &Arc<Self>) {
         let state = self.state.clone().lock_owned().await;
         let engine = Arc::clone(self);
         let stopped = self.own.spawn_to_end_join(async move {
+            engine.tether_tun.lock().await.close().await;
             engine.tun.lock().await.close().await;
             if engine.running.load(Ordering::SeqCst) {
                 engine.stop_admitted().await;

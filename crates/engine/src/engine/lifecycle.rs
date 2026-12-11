@@ -102,6 +102,7 @@ impl Engine {
         self.mitm.shutdown().await;
         self.route.watch(false);
         self.listeners.stop_all(&self.own).await;
+        self.tether_tun.lock().await.close().await;
         self.tun.lock().await.close().await;
         if let Some(stopped) = self.dns_server.lock().await.take() {
             stopped.stop().await;

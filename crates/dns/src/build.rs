@@ -22,6 +22,7 @@ use crate::fakeip::{FakeIpPool, STORE_SIZE, STORED_SIZE};
 use crate::hosts::Hosts;
 use crate::matchers::{CidrSet, FilterRule, GeoFallback, Skipper, domain_matchers};
 use crate::plain::{PlainClient, Transport};
+use crate::proxy_host_cache::ProxyHostCache;
 use crate::resolver::{Group, GroupParts, PolicyItem};
 use crate::system::{SystemClient, SystemServers};
 use crate::trie::{DomainSet, DomainTrie};
@@ -322,6 +323,10 @@ impl Resolver {
         Self::assemble(config, hosts, deps, own, system, previous)
     }
 
+    fn carry_proxy_host_cache(previous: Option<&Resolver>) -> Arc<ProxyHostCache> {
+        previous.map_or_else(ProxyHostCache::new, |old| Arc::clone(&old.proxy_host_cache))
+    }
+
     fn assemble(
         config: &DnsConfig,
         hosts: &HostsConfig,
@@ -382,7 +387,7 @@ impl Resolver {
         let rules = deps.rules.as_ref();
         let enhancer = enhancer(config, ipv6, deps.store_fake_ip, rules, previous)?;
         let hosts = Hosts::from_config(hosts, config.enable && config.use_system_hosts)?;
-
+        let proxy_host_cache = Self::carry_proxy_host_cache(previous);
         if !config.enable {
             let main = plain(vec![Arc::clone(&builder.system_client)]);
             return Ok(Arc::new(Resolver {
@@ -399,13 +404,12 @@ impl Resolver {
                 dial: Arc::clone(&shared),
                 mesh: deps.mesh.clone(),
                 own,
+                proxy_host_cache,
             }));
         }
-
         let default_clients = builder.clients(&config.default_nameserver, false)?;
         let default = plain(default_clients);
         builder.bootstrap = Some(Arc::clone(&default));
-
         let respect = config.respect_rules;
         let main_clients = builder.clients(&config.nameserver, respect)?;
         let main_policy =
@@ -465,6 +469,7 @@ impl Resolver {
             dial: Arc::clone(&shared),
             mesh: deps.mesh.clone(),
             own,
+            proxy_host_cache,
         }))
     }
 }

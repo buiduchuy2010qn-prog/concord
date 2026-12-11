@@ -77,6 +77,45 @@ pub fn send_space<T: ?Sized>(_stream: &T) -> Option<usize> {
 /// says (`component/keepalive/tcp_keepalive.go::SetDisableKeepAlive`).
 pub const KEEP_ALIVE: bool = !cfg!(target_os = "android");
 
+/// Applies aggressive TCP keep-alive (`20s` idle, `5s` interval, `3` probes) and
+/// `TCP_USER_TIMEOUT = 12s` on Android outbound TCP sockets so dropped carrier NAT sessions
+/// fail cleanly instead of stalling for ~15 minutes.
+#[cfg(target_os = "android")]
+pub fn apply_android_tcp_keepalive(socket: &Socket) {
+    use std::os::fd::AsRawFd;
+
+    const KEEP_IDLE_SECS: libc::c_int = 20;
+    const KEEP_INTVL_SECS: libc::c_int = 5;
+    const KEEP_CNT: libc::c_int = 3;
+    const TCP_USER_TIMEOUT: libc::c_int = 18;
+    const USER_TIMEOUT_MS: libc::c_int = 12_000;
+
+    let fd = socket.as_raw_fd();
+    let enable: libc::c_int = 1;
+    let options = [
+        (libc::SOL_SOCKET, libc::SO_KEEPALIVE, enable),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, KEEP_IDLE_SECS),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, KEEP_INTVL_SECS),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, KEEP_CNT),
+        (libc::IPPROTO_TCP, TCP_USER_TIMEOUT, USER_TIMEOUT_MS),
+    ];
+    for (level, name, value) in options {
+        // SAFETY: pointer and length describe `value`; the descriptor belongs to `socket`.
+        let _ = unsafe {
+            libc::setsockopt(
+                fd,
+                level,
+                name,
+                std::ptr::from_ref(&value).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn apply_android_tcp_keepalive(_socket: &Socket) {}
+
 /// Whether a nonblocking TCP write goes through [`try_send_vectored`] instead of the stream's own.
 pub const TRY_SEND_VECTORED: bool = cfg!(target_os = "linux");
 

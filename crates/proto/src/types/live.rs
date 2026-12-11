@@ -393,6 +393,24 @@ dto! {
         pub dns: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub congestion_controller: Option<String>,
+        #[serde(default = "default_true")]
+        pub allow_quic: bool,
+    }
+
+    pub struct TunStartTetherParams {
+        pub handle: u64,
+        #[serde(default)]
+        pub mtu: u16,
+        #[serde(default)]
+        pub address: Vec<String>,
+        #[serde(default)]
+        pub dns: Vec<String>,
+        #[serde(default)]
+        pub allow_quic: bool,
+    }
+
+    pub struct TunTetherStatus {
+        pub running: bool,
     }
 
     pub struct NetworkUpdateParams {
@@ -403,6 +421,10 @@ dto! {
         #[serde(default)]
         pub interface_changed: bool,
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Why a dial failed. `dns`: the name had no usable address. `handshake`: the path

@@ -1432,3 +1432,109 @@ async fn a_cache_hit_is_a_copy_the_caller_may_change() {
         "an AAAA question is not answered from the A entry"
     );
 }
+
+#[tokio::test]
+async fn proxy_host_lookup_filters_poisoned_ips_and_falls_back_to_cached_public_ip() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    let mode = Arc::new(AtomicU8::new(0));
+    let mode_for_server = Arc::clone(&mode);
+    let server = serve_udp(
+        Arc::new(move |req| {
+            let query = req.queries.first()?;
+            if query.query_type != RecordType::A {
+                return Some(crate::msg::empty_answer(req));
+            }
+            let mut resp = crate::msg::empty_answer(req);
+            match mode_for_server.load(Ordering::SeqCst) {
+                // Mode 0: mix of poisoned captive-portal IPs and one valid public IP.
+                0 => {
+                    resp.answers.push(crate::msg::a_record(
+                        &query.name,
+                        60,
+                        Ipv4Addr::new(10, 0, 0, 1),
+                    ));
+                    resp.answers.push(crate::msg::a_record(
+                        &query.name,
+                        60,
+                        Ipv4Addr::new(100, 64, 0, 1),
+                    ));
+                    resp.answers.push(crate::msg::a_record(
+                        &query.name,
+                        60,
+                        Ipv4Addr::new(198, 18, 0, 1),
+                    ));
+                    resp.answers.push(crate::msg::a_record(
+                        &query.name,
+                        60,
+                        Ipv4Addr::new(127, 0, 0, 1),
+                    ));
+                    resp.answers.push(crate::msg::a_record(
+                        &query.name,
+                        60,
+                        Ipv4Addr::new(104, 18, 1, 1),
+                    ));
+                }
+                // Mode 1: carrier DNS returns only poisoned IPs.
+                1 => {
+                    resp.answers.push(crate::msg::a_record(
+                        &query.name,
+                        60,
+                        Ipv4Addr::new(10, 0, 0, 1),
+                    ));
+                    resp.answers.push(crate::msg::a_record(
+                        &query.name,
+                        60,
+                        Ipv4Addr::new(100, 64, 0, 1),
+                    ));
+                }
+                // Mode 2: carrier DNS returns SERVFAIL.
+                _ => {
+                    resp.metadata.response_code = ResponseCode::ServFail;
+                }
+            }
+            Some(resp)
+        }),
+        Duration::ZERO,
+    )
+    .await;
+
+    let mut cfg = config(&[server.udp_url()]);
+    cfg.proxy_server_nameserver = vec![up(&server.udp_url())];
+    let (resolver, _) = build(&cfg);
+
+    let first = resolver
+        .lookup("edge.carrier-node.com", IpVersion::Ipv4, Initiator::Proxy)
+        .await
+        .unwrap();
+    assert_eq!(first.v4, vec![ip("104.18.1.1")]);
+
+    mode.store(1, Ordering::SeqCst);
+    resolver.reset_connections_and_clear_cache();
+    let poisoned_fallback = resolver
+        .lookup("edge.carrier-node.com", IpVersion::Ipv4, Initiator::Proxy)
+        .await
+        .unwrap();
+    assert_eq!(poisoned_fallback.v4, vec![ip("104.18.1.1")]);
+
+    mode.store(2, Ordering::SeqCst);
+    resolver.reset_connections_and_clear_cache();
+    let failure_fallback = resolver
+        .lookup("edge.carrier-node.com", IpVersion::Ipv4, Initiator::Proxy)
+        .await
+        .unwrap();
+    assert_eq!(failure_fallback.v4, vec![ip("104.18.1.1")]);
+
+    mode.store(1, Ordering::SeqCst);
+    let uncached = resolver
+        .lookup(
+            "never-seen.carrier-node.com",
+            IpVersion::Ipv4,
+            Initiator::Proxy,
+        )
+        .await;
+    assert!(
+        uncached.is_err(),
+        "uncached poisoned-only proxy host lookup must fail instead of returning private IPs"
+    );
+}

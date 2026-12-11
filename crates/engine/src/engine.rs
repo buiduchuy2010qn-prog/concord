@@ -168,6 +168,7 @@ pub struct Engine {
     state: Arc<AsyncMutex<Option<Applied>>>,
     /// Taken after `state`, never the other way round.
     tun: AsyncMutex<TunSlot>,
+    tether_tun: AsyncMutex<TunSlot>,
     tun_config: StdMutex<Option<(TunConfig, Option<Prefix>, bool)>>,
     dns_server: AsyncMutex<Option<DnsServer>>,
     faults: Faults,
@@ -339,6 +340,7 @@ impl Engine {
             listeners: Listeners::native(),
             state: Arc::new(AsyncMutex::new(None)),
             tun: AsyncMutex::default(),
+            tether_tun: AsyncMutex::new(TunSlot::new()),
             tun_config: StdMutex::new(None),
             dns_server: AsyncMutex::new(None),
             faults: Faults::default(),

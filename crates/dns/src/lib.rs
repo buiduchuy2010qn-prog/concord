@@ -16,6 +16,7 @@ mod matchers;
 mod mesh;
 mod msg;
 mod plain;
+mod proxy_host_cache;
 mod query;
 mod record;
 mod resets;

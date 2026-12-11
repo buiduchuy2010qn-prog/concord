@@ -2746,6 +2746,7 @@ async fn a_service_with_a_capability_it_lacks_answers_unsupported() {
             address: vec![],
             dns: vec![],
             congestion_controller: None,
+            allow_quic: true,
         })
         .await
         .unwrap_err();
@@ -2770,6 +2771,7 @@ async fn an_inherited_tun_that_cannot_start_tells_the_host_why() {
             address: vec!["nonsense".to_string()],
             dns: vec![],
             congestion_controller: None,
+            allow_quic: true,
         })
         .await
         .unwrap_err();
@@ -3138,5 +3140,34 @@ async fn a_shutdown_whose_request_goes_away_leaves_the_next_lifetime_unconfigure
         .snapshot
         .unwrap();
     assert_eq!(status.state, EngineState::Initialized);
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tether_tun_rpc_reports_status_stops_idempotently_and_validates_start() {
+    let rig = Rig::new().await;
+    assert!(
+        !rig.control
+            .tun_tether_status(Empty {})
+            .await
+            .unwrap()
+            .running
+    );
+    rig.control.tun_stop_tether(Empty {}).await.unwrap();
+    let err = rig
+        .control
+        .tun_start_tether(TunStartTetherParams {
+            handle: 99,
+            mtu: 1400,
+            address: vec!["10.129.0.1/24".to_string()],
+            dns: vec!["0.0.0.0:53".to_string()],
+            allow_quic: false,
+        })
+        .await
+        .unwrap_err();
+    #[cfg(unix)]
+    assert!(matches!(err.data, ErrorData::NotFound { ref entity, .. } if entity == "handle"));
+    #[cfg(not(unix))]
+    assert!(matches!(err.data, ErrorData::Unsupported { .. }));
     rig.finish().await;
 }

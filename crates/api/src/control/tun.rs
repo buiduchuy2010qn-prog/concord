@@ -45,6 +45,7 @@ impl Control {
                                 address: params.address,
                                 dns: params.dns,
                                 congestion_controller: params.congestion_controller,
+                                allow_quic: params.allow_quic,
                             },
                         )
                         .await
@@ -79,5 +80,50 @@ impl Control {
         }
         self.refresh();
         Ok(Empty {})
+    }
+
+    pub(super) async fn tun_start_tether(
+        &self,
+        params: TunStartTetherParams,
+    ) -> Result<Empty, ApiError> {
+        #[cfg(unix)]
+        {
+            let fd = self.fds.take(params.handle);
+            self.require_initialized()?;
+            let fd = fd.ok_or_else(|| ApiError::not_found("handle", params.handle.to_string()))?;
+            self.engine
+                .start_tether_tun(
+                    fd,
+                    params.mtu,
+                    params.address,
+                    params.dns,
+                    params.allow_quic,
+                )
+                .await
+                .map_err(tun_error)?;
+            Ok(Empty {})
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = params;
+            self.require_initialized()?;
+            Err(ApiError::unsupported_capability(
+                "tun.inherited",
+                "this platform has no descriptors to inherit",
+            ))
+        }
+    }
+
+    pub(super) async fn tun_stop_tether(&self, _params: Empty) -> Result<Empty, ApiError> {
+        self.engine.stop_tether_tun().await;
+        Ok(Empty {})
+    }
+
+    pub(super) async fn tun_tether_status(
+        &self,
+        _params: Empty,
+    ) -> Result<TunTetherStatus, ApiError> {
+        let running = self.engine.is_tether_tun_running().await;
+        Ok(TunTetherStatus { running })
     }
 }

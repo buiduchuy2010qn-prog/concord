@@ -724,6 +724,39 @@
       }
     },
     {
+      "name": "tun.startTether",
+      "kind": "unary",
+      "exec": "serial",
+      "params": {
+        "$ref": "#/$defs/TunStartTetherParams"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    {
+      "name": "tun.stopTether",
+      "kind": "unary",
+      "exec": "serial",
+      "params": {
+        "$ref": "#/$defs/Empty"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    {
+      "name": "tun.tetherStatus",
+      "kind": "unary",
+      "exec": "concurrent",
+      "params": {
+        "$ref": "#/$defs/Empty"
+      },
+      "result": {
+        "$ref": "#/$defs/TunTetherStatus"
+      }
+    },
+    {
       "name": "mesh.status",
       "kind": "unary",
       "exec": "concurrent",
@@ -4771,6 +4804,10 @@
             "string",
             "null"
           ]
+        },
+        "allowQuic": {
+          "type": "boolean",
+          "default": true
         }
       },
       "required": [
@@ -4817,6 +4854,55 @@
         }
       ],
       "description": "A device the core creates itself, or a descriptor the host opened and\nregistered beforehand."
+    },
+    "TunStartTetherParams": {
+      "type": "object",
+      "properties": {
+        "handle": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "mtu": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535,
+          "default": 0
+        },
+        "address": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "dns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "allowQuic": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "handle"
+      ]
+    },
+    "TunTetherStatus": {
+      "type": "object",
+      "properties": {
+        "running": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "running"
+      ]
     },
     "MeshParams": {
       "type": "object",

@@ -212,6 +212,34 @@ fn payloads_follow_the_conventions() {
         serde_json::from_value(json!({"kind": "inherited", "handle": 4})).unwrap();
     assert_eq!(source, TunSource::Inherited { handle: 4 });
 
+    let tun_default: TunStartParams = serde_json::from_value(json!({
+        "source": {"kind": "inherited", "handle": 4}
+    }))
+    .unwrap();
+    assert!(tun_default.allow_quic);
+    let tun_no_quic: TunStartParams = serde_json::from_value(json!({
+        "source": {"kind": "inherited", "handle": 4},
+        "allowQuic": false
+    }))
+    .unwrap();
+    assert!(!tun_no_quic.allow_quic);
+
+    let tether: TunStartTetherParams = serde_json::from_value(json!({
+        "handle": 7,
+        "mtu": 1400,
+        "address": ["10.129.0.1/24"],
+        "dns": ["0.0.0.0:53"],
+        "allowQuic": true
+    }))
+    .unwrap();
+    assert_eq!(tether.handle, 7);
+    assert_eq!(tether.mtu, 1400);
+    assert!(tether.allow_quic);
+    assert_eq!(
+        serde_json::to_value(TunTetherStatus { running: true }).unwrap(),
+        json!({"running": true})
+    );
+
     let event = serde_json::to_value(CoreEvent::ResourceUpdate {
         kind: ResourceKind::ProxyProvider,
         name: "p".into(),

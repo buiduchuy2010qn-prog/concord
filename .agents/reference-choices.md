@@ -1749,6 +1749,8 @@ each row's value to the code.
 | `engine::oom::RELEASE_SHRINK_FLOOR` | 16 | B | sing-box `v1.15.0-alpha.13` `service/oomkiller/timer.go:25` (`releaseShrinkFloor = 16`); same value. |
 | `tunnel::udp::batch::BATCH_DATAGRAMS` | 64 | C | Equals the TUN driver's read batch `RX_BATCH` = 64 (`crates/tun/src/stack/driver.rs::RX_BATCH`, sing-tun goReadBatch `stack_go_profile_default.go:14`): a round holds no more datagrams of one session than one read can bring, so the cap never splits a round. |
 | `tunnel::usage::MAX_ENTRIES` | 32768 | O | Bounds what a host that does not collect costs: 32,768 keys of app, host and exit names of tens of bytes each, with their counters, stay within a few MiB. It does not bound a reply, which `usage.take` cuts to the room the request leaves (`crates/rpc/src/envelope.rs`, `result_room`); past the cap the bytes are kept by direction alone (`crates/tunnel/src/usage.rs:17`). |
+| `dns::proxy_host_cache::MAX_CACHE_ENTRIES` | 512 | O | Bounds the in-memory and on-disk last-known-good public-IP fallback cache for proxy server hostnames so carrier-poisoned or timed-out lookups recover without unbounded state growth (`crates/dns/src/proxy_host_cache.rs:12`). |
+| `engine::tun::DEFAULT_TETHER_MTU` | 1400 | O | Fallback MTU for Android tether TUN adoption when the host passes 0, leaving encapsulation headroom inside 1500-byte Wi-Fi hotspot frames (`crates/engine/src/tun.rs:32`). |
 
 ## Wire And Format Constants
 

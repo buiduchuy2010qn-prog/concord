@@ -10,7 +10,7 @@ use concord_common::{
     CoreError, DnsMode, EventSink, Host, HostResolver, Initiator, IpVersion, LookupIps, SockOpts,
     SocketFactory,
 };
-use concord_platform::Platform;
+use concord_platform::{HomeDir, Platform};
 use concord_tls::TrustStore;
 use hickory_proto::op::{Message, ResponseCode};
 use hickory_proto::rr::RecordType;
@@ -22,6 +22,7 @@ use crate::enhance::Enhancer;
 use crate::fakeip::FakeIpPool;
 use crate::hosts::Hosts;
 use crate::msg;
+use crate::proxy_host_cache::{self, ProxyHostCache};
 use crate::resolver::Group;
 use crate::system::SystemServers;
 
@@ -85,9 +86,13 @@ pub struct Resolver {
     /// has its own upstream connections and answers, so nothing the network carries serves
     /// what the network needs to come up. The two share the system servers.
     pub(crate) own: Option<Arc<Resolver>>,
+    pub(crate) proxy_host_cache: Arc<ProxyHostCache>,
 }
 
 impl Resolver {
+    pub fn attach_proxy_host_cache(&self, home: Arc<HomeDir>) {
+        self.proxy_host_cache.attach_home(home);
+    }
     pub fn set_ipv6(&self, enabled: bool) {
         self.ipv6.store(enabled, Ordering::Relaxed);
         if let Some(own) = &self.own {
@@ -341,11 +346,53 @@ impl Resolver {
             return found;
         }
         let group = self.group_for(initiator);
-        match version {
+        let ipv6_enabled = self.ipv6.load(Ordering::Relaxed);
+        let result = match version {
             IpVersion::Ipv4 => group.lookup_v4(host, initiator).await,
             IpVersion::Ipv6 => group.lookup_v6(host, initiator).await,
-            _ if self.ipv6.load(Ordering::Relaxed) => group.lookup_dual(host, initiator).await,
+            _ if ipv6_enabled => group.lookup_dual(host, initiator).await,
             _ => group.lookup_v4(host, initiator).await,
+        };
+        if initiator == Initiator::Proxy && proxy_host_cache::is_public_domain_host(host) {
+            return self.resolve_proxy_host_result(host, version, ipv6_enabled, result);
+        }
+        result
+    }
+
+    fn resolve_proxy_host_result(
+        &self,
+        host: &str,
+        version: IpVersion,
+        ipv6_enabled: bool,
+        result: io::Result<LookupIps>,
+    ) -> io::Result<LookupIps> {
+        match result {
+            Ok(found) => {
+                let filtered = proxy_host_cache::filter_lookup(host, found);
+                self.proxy_host_cache.record(host, &filtered);
+                if !filtered.v4.is_empty() || !filtered.v6.is_empty() {
+                    return Ok(filtered);
+                }
+                if let Some(cached) = self.proxy_host_cache.get(host, version, ipv6_enabled) {
+                    tracing::warn!(
+                        "[DNS] filtered poisoned proxy host IPs for {host}; falling back to cached public IPs"
+                    );
+                    return Ok(cached);
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("filtered non-public IP for proxy host {host}"),
+                ))
+            }
+            Err(err) => {
+                if let Some(cached) = self.proxy_host_cache.get(host, version, ipv6_enabled) {
+                    tracing::warn!(
+                        "[DNS] proxy host lookup failed for {host} ({err}); falling back to cached public IPs"
+                    );
+                    return Ok(cached);
+                }
+                Err(err)
+            }
         }
     }
 }

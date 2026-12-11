@@ -216,6 +216,7 @@ impl Engine {
         self.set_running(false);
         self.listeners.stop_all(&self.own).await;
         self.faults.set_listeners(Vec::new());
+        self.tether_tun.lock().await.close().await;
         if !self.shared.android {
             self.tun.lock().await.close().await;
             self.faults.set_tun(None);

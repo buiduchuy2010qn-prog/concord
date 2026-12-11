@@ -647,6 +647,7 @@ async fn build_dns(
     if profile.store_fake_ip {
         shared.fake_ip_store.restore(home, cold);
     }
+    dns.attach_proxy_host_cache(Arc::clone(home));
     Ok((dns, upstreams))
 }
 

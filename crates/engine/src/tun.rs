@@ -26,6 +26,10 @@ use crate::error::Failure;
 const DEFAULT_MTU: u32 = 9000;
 const DEFAULT_INET4: &str = "198.18.0.1/30";
 const DEFAULT_INET6: &str = "fdfe:dcba:9876::1/126";
+#[cfg(any(unix, test))]
+const TETHER_INBOUND_NAME: &str = "FlClashTether";
+#[cfg(any(unix, test))]
+const DEFAULT_TETHER_MTU: u32 = 1400;
 
 /// What the TUN device asks of DNS, against whichever config is in force.
 struct TunnelDns(Tunnel);
@@ -79,11 +83,12 @@ const PING_WAIT: Duration = Duration::from_secs(10);
 /// The tunnel's flows, and the echo requests it cannot see: a request goes to its
 /// destination directly and is answered when the destination answers. One for a fake-ip
 /// or an address of the device itself is answered by the stack, as mihomo does.
-struct TunFlows {
-    tunnel: Tunnel,
-    tasks: Tasks,
-    sockets: Arc<Sockets>,
-    device: IpCidrSet,
+pub(crate) struct TunFlows {
+    pub(crate) tunnel: Tunnel,
+    pub(crate) tasks: Tasks,
+    pub(crate) sockets: Arc<Sockets>,
+    pub(crate) device: IpCidrSet,
+    pub(crate) block_quic: bool,
 }
 
 fn device_set(prefixes: impl IntoIterator<Item = Prefix>) -> IpCidrSet {
@@ -99,6 +104,9 @@ impl FlowHandler for TunFlows {
     }
 
     fn handle_udp(&self, flow: UdpFlow<'_>, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>) {
+        if self.block_quic && matches!(flow.dst.port(), 443 | 853) {
+            return;
+        }
         self.tunnel.handle_udp(flow, payload, reply);
     }
 
@@ -225,6 +233,57 @@ pub(crate) fn vpn_options(
     Ok((options, congestion))
 }
 
+#[cfg(any(unix, test))]
+fn parse_dns_hijack(server: &str) -> Option<std::net::SocketAddr> {
+    if let Ok(socket) = server.parse::<std::net::SocketAddr>() {
+        return Some(socket);
+    }
+    server
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .map(|ip| std::net::SocketAddr::new(ip, 53))
+}
+
+#[cfg(unix)]
+pub(crate) fn tether_options(
+    mtu: u16,
+    address: &[String],
+    dns: &[String],
+) -> Result<TunOptions, InheritedTunError> {
+    let mut options = TunOptions {
+        device: Some(TETHER_INBOUND_NAME.to_owned()),
+        inbound_name: TETHER_INBOUND_NAME.to_owned(),
+        mtu: if mtu == 0 {
+            DEFAULT_TETHER_MTU
+        } else {
+            u32::from(mtu)
+        },
+        auto_route: false,
+        ..TunOptions::default()
+    };
+    for addr in address.iter().map(|addr| addr.trim()) {
+        if addr.is_empty() {
+            continue;
+        }
+        let prefix =
+            Prefix::parse(addr).ok_or_else(|| InheritedTunError::Address(addr.to_string()))?;
+        if prefix.addr().is_ipv4() {
+            options.inet4_address.push(prefix);
+        } else {
+            options.inet6_address.push(prefix);
+        }
+    }
+    for server in dns.iter().map(|server| server.trim()) {
+        if server.is_empty() {
+            continue;
+        }
+        let socket =
+            parse_dns_hijack(server).ok_or_else(|| InheritedTunError::Dns(server.to_string()))?;
+        options.dns_hijack.push(socket.to_string());
+    }
+    Ok(options)
+}
+
 pub(crate) fn congestion_of(name: &str) -> Congestion {
     let (congestion, exact) = Congestion::parse(name);
     if !exact {
@@ -234,6 +293,10 @@ pub(crate) fn congestion_of(name: &str) -> Congestion {
 }
 
 /// `listener.ReCreateTun` and the Android start share everything but the descriptor.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal TUN runner constructor wiring engine dependencies and per-slot flags"
+)]
 pub(crate) fn start_runner(
     tunnel: &Tunnel,
     sockets: &Arc<Sockets>,
@@ -242,6 +305,7 @@ pub(crate) fn start_runner(
     congestion: Congestion,
     exclusion: Option<Arc<dyn SelfExclusion>>,
     tasks: Tasks,
+    block_quic: bool,
 ) -> Starting {
     let handler: Arc<dyn FlowHandler> = Arc::new(TunFlows {
         tunnel: tunnel.clone(),
@@ -254,6 +318,7 @@ pub(crate) fn start_runner(
                 .chain(&options.inet6_address)
                 .copied(),
         ),
+        block_quic,
     });
     TunRunner::start(
         options,
@@ -311,6 +376,7 @@ pub struct InheritedTun {
     pub address: Vec<String>,
     pub dns: Vec<String>,
     pub congestion_controller: Option<String>,
+    pub allow_quic: bool,
 }
 
 impl Engine {
@@ -412,6 +478,7 @@ mod tests {
             address: vec!["172.19.0.1/30".into(), " fdfe:dcba:9876::1/126".into()],
             dns: vec!["172.19.0.2".into()],
             congestion_controller: Some("bbr".into()),
+            allow_quic: true,
         };
         let (options, _) = vpn_options(&tun).unwrap();
         assert_eq!(options.mtu, 1480);
@@ -435,6 +502,7 @@ mod tests {
                 address: vec![address.into()],
                 dns: vec![dns.into()],
                 congestion_controller: None,
+                allow_quic: true,
             })
             .is_err()
         };
@@ -452,6 +520,7 @@ mod tests {
                 address: Vec::new(),
                 dns: Vec::new(),
                 congestion_controller: None,
+                allow_quic: true,
             };
             assert_eq!(vpn_options(&tun).unwrap().0.mtu, DEFAULT_MTU);
         }
@@ -496,5 +565,57 @@ mod tests {
                 assert_eq!(set.contains(ip), linear, "case={entries:?} ip={ip}");
             }
         }
+    }
+
+    #[test]
+    fn parse_dns_hijack_accepts_ip_and_socket_addr() {
+        assert_eq!(
+            parse_dns_hijack("0.0.0.0"),
+            Some("0.0.0.0:53".parse().unwrap())
+        );
+        assert_eq!(
+            parse_dns_hijack("0.0.0.0:53"),
+            Some("0.0.0.0:53".parse().unwrap())
+        );
+        assert_eq!(
+            parse_dns_hijack("10.129.0.1"),
+            Some("10.129.0.1:53".parse().unwrap())
+        );
+        assert_eq!(
+            parse_dns_hijack("10.129.0.1:5353"),
+            Some("10.129.0.1:5353".parse().unwrap())
+        );
+        assert_eq!(parse_dns_hijack("::"), Some("[::]:53".parse().unwrap()));
+        assert_eq!(
+            parse_dns_hijack("[::]:53"),
+            Some("[::]:53".parse().unwrap())
+        );
+        assert_eq!(parse_dns_hijack("nonsense"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tether_options_set_inbound_name_mtu_and_dns_hijack() {
+        let options = tether_options(
+            1400,
+            &["10.129.0.1/24".to_string()],
+            &["0.0.0.0:53".to_string(), "10.129.0.1".to_string()],
+        )
+        .unwrap();
+        assert_eq!(options.inbound_name, TETHER_INBOUND_NAME);
+        assert_eq!(options.device.as_deref(), Some(TETHER_INBOUND_NAME));
+        assert_eq!(options.mtu, 1400);
+        assert!(!options.auto_route);
+        assert_eq!(
+            options.inet4_address,
+            vec![Prefix::parse("10.129.0.1/24").unwrap()]
+        );
+        assert_eq!(
+            options.dns_hijack,
+            vec!["0.0.0.0:53".to_string(), "10.129.0.1:53".to_string()]
+        );
+        assert_eq!(tether_options(0, &[], &[]).unwrap().mtu, DEFAULT_TETHER_MTU);
+        assert!(tether_options(1400, &["bad".to_string()], &[]).is_err());
+        assert!(tether_options(1400, &[], &["bad".to_string()]).is_err());
     }
 }

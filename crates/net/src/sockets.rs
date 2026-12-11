@@ -9,9 +9,9 @@ use concord_common::{
     BoxStream, CoreError, RawSocket, SockOpts, SocketFactory, io_error, ip4p_target,
 };
 use concord_platform::{
-    IcmpSocket, Platform, bind_to_interface, enable_tfo, grow_udp_buffers, icmp_echo_socket,
-    is_global_unicast, mptcp_protocol, prepare_udp_socket, raw_socket_of, set_routing_mark,
-    with_foreign_socket,
+    IcmpSocket, Platform, apply_android_tcp_keepalive, bind_to_interface, enable_tfo,
+    grow_udp_buffers, icmp_echo_socket, is_global_unicast, mptcp_protocol, prepare_udp_socket,
+    raw_socket_of, set_routing_mark, with_foreign_socket,
 };
 use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
@@ -196,7 +196,9 @@ impl Sockets {
 
     fn configure_tcp(socket: &Socket, opts: &SockOpts) -> io::Result<()> {
         socket.set_tcp_nodelay(true)?;
-        if opts.disable_keep_alive {
+        if cfg!(target_os = "android") {
+            apply_android_tcp_keepalive(socket);
+        } else if opts.disable_keep_alive {
             socket.set_keepalive(false)?;
         } else {
             let params = TcpKeepalive::new()

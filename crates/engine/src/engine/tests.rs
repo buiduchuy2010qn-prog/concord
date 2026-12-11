@@ -2490,3 +2490,179 @@ pub(super) fn unblock_index(index: &std::path::Path, aside: &std::path::Path) {
     std::fs::remove_dir(index).unwrap();
     std::fs::rename(aside, index).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tether_tun_block_quic_drops_udp_443_and_853_and_passes_53_and_12345() {
+    use std::task::{Context, Poll};
+
+    use concord_common::{
+        Address, FlowHandler, InboundInfo, InboundKind, UdpFlow, UdpPayload, UdpReply,
+    };
+
+    struct NullReply;
+    impl UdpReply for NullReply {
+        fn poll_write_back(
+            &self,
+            _cx: &mut Context<'_>,
+            _payload: &[u8],
+            _from: &Address,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let (engine, _port, mut dials, _home) = dialing_a_silent_node().await;
+    let reply: Arc<dyn UdpReply> = Arc::new(NullReply);
+    let mut inbound = InboundInfo::new(InboundKind::Tun);
+    inbound.name = Arc::from("FlClashTether");
+
+    let send_udp = |flows: &crate::tun::TunFlows, src_port: u16, dst_port: u16| {
+        let flow = UdpFlow {
+            inbound: &inbound,
+            src: SocketAddr::from(([10, 129, 0, 2], src_port)),
+            conn: 0,
+            dst: Address::Socket(SocketAddr::from(([192, 0, 2, 1], dst_port))),
+            dscp: 0,
+        };
+        flows.handle_udp(flow, UdpPayload::Borrowed(b"ping"), &reply);
+    };
+
+    let blocking = crate::tun::TunFlows {
+        tunnel: engine.shared.tunnel.clone(),
+        tasks: engine.shared.proxy_tasks.tasks(),
+        sockets: engine.shared.sockets.clone(),
+        device: Default::default(),
+        block_quic: true,
+    };
+    send_udp(&blocking, 40_001, 443);
+    send_udp(&blocking, 40_002, 853);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), dials.recv())
+            .await
+            .is_err(),
+        "UDP 443 and 853 must be dropped when block_quic is true"
+    );
+
+    send_udp(&blocking, 40_003, 53);
+    tokio::time::timeout(Duration::from_secs(5), dials.recv())
+        .await
+        .expect("UDP 53 must pass when block_quic is true")
+        .unwrap();
+    send_udp(&blocking, 40_004, 12_345);
+    tokio::time::timeout(Duration::from_secs(5), dials.recv())
+        .await
+        .expect("UDP 12345 must pass when block_quic is true")
+        .unwrap();
+
+    let allowing = crate::tun::TunFlows {
+        tunnel: engine.shared.tunnel.clone(),
+        tasks: engine.shared.proxy_tasks.tasks(),
+        sockets: engine.shared.sockets.clone(),
+        device: Default::default(),
+        block_quic: false,
+    };
+    send_udp(&allowing, 40_005, 443);
+    tokio::time::timeout(Duration::from_secs(5), dials.recv())
+        .await
+        .expect("UDP 443 must pass when block_quic is false")
+        .unwrap();
+    send_udp(&allowing, 40_006, 853);
+    tokio::time::timeout(Duration::from_secs(5), dials.recv())
+        .await
+        .expect("UDP 853 must pass when block_quic is false")
+        .unwrap();
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn tether_tun_status_stop_and_auto_teardown() {
+    use concord_tun::route::fake::Recorder;
+    use concord_tun::testing::start_fake;
+    use concord_tun::{Prefix, TunOptions};
+
+    let fake_options = TunOptions {
+        device: Some("FlClashTether".to_owned()),
+        inbound_name: "FlClashTether".to_owned(),
+        inet4_address: vec![Prefix::parse("10.129.0.1/24").unwrap()],
+        ..TunOptions::default()
+    };
+
+    let engine = Engine::new(EngineConfig {
+        android: true,
+        ..quiet_config()
+    });
+    let (engine, _port, _home) = running_as(engine, "rules:\n  - MATCH,DIRECT\n").await;
+    assert!(!engine.is_tether_tun_running().await);
+
+    // 1. Admit fake tether runner, verify status and idempotent stop_tether_tun.
+    let starting = start_fake(&fake_options, Recorder::default()).unwrap();
+    let finished = starting.finished();
+    engine
+        .tether_tun
+        .lock()
+        .await
+        .admit(starting)
+        .await
+        .unwrap();
+    assert!(engine.is_tether_tun_running().await);
+    engine.stop_tether_tun().await;
+    assert!(!engine.is_tether_tun_running().await);
+    tokio::time::timeout(Duration::from_secs(5), finished.wait())
+        .await
+        .expect("stop_tether_tun must wait for runner teardown");
+    engine.stop_tether_tun().await;
+
+    // 2. stop_listeners() (stop_admitted) auto-closes tether_tun even on android.
+    let starting = start_fake(&fake_options, Recorder::default()).unwrap();
+    let finished = starting.finished();
+    engine
+        .tether_tun
+        .lock()
+        .await
+        .admit(starting)
+        .await
+        .unwrap();
+    assert!(engine.is_tether_tun_running().await);
+    engine.stop_listeners().await;
+    assert!(!engine.is_tether_tun_running().await);
+    tokio::time::timeout(Duration::from_secs(5), finished.wait())
+        .await
+        .expect("stop_admitted must close tether_tun");
+
+    // 3. stop_vpn_tun() auto-closes tether_tun.
+    engine.start_listeners().await;
+    let starting = start_fake(&fake_options, Recorder::default()).unwrap();
+    let finished = starting.finished();
+    engine
+        .tether_tun
+        .lock()
+        .await
+        .admit(starting)
+        .await
+        .unwrap();
+    assert!(engine.is_tether_tun_running().await);
+    engine.stop_vpn_tun().await;
+    assert!(!engine.is_tether_tun_running().await);
+    tokio::time::timeout(Duration::from_secs(5), finished.wait())
+        .await
+        .expect("stop_vpn_tun must close tether_tun");
+
+    // 4. shutdown() (lifecycle::teardown) auto-closes tether_tun.
+    engine.start_listeners().await;
+    let starting = start_fake(&fake_options, Recorder::default()).unwrap();
+    let finished = starting.finished();
+    engine
+        .tether_tun
+        .lock()
+        .await
+        .admit(starting)
+        .await
+        .unwrap();
+    assert!(engine.is_tether_tun_running().await);
+    engine.shutdown().await;
+    assert!(!engine.is_tether_tun_running().await);
+    tokio::time::timeout(Duration::from_secs(5), finished.wait())
+        .await
+        .expect("teardown must close tether_tun");
+}
