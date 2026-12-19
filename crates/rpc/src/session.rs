@@ -173,16 +173,16 @@ impl<S: ControlService> Session<S> {
             }
         };
         let Some(name) = envelope.method.as_deref() else {
-            let id = envelope.id.as_deref().map(id_key);
+            let id = envelope.id;
             let error = ApiError::new(
                 concord_proto::ErrorData::InvalidParams { path: None },
                 "a request needs a method",
             );
-            return Some(raw_error(
-                concord_proto::INVALID_REQUEST,
-                id.as_deref(),
-                &error,
-            ));
+            let answer = |id| raw_error(concord_proto::INVALID_REQUEST, id, &error);
+            return Some(match id {
+                Some(id) => self.unadmitted(&id, || answer(Some(&id))),
+                None => answer(None),
+            });
         };
         match name {
             "$/cancel" => {
@@ -195,19 +195,19 @@ impl<S: ControlService> Session<S> {
             }
             _ => {}
         }
-        let Some(id) = envelope.id.as_deref().map(id_key) else {
+        let Some(id) = envelope.id else {
             tracing::debug!("ignored the notification {name}");
             return None;
         };
         let spec = match self.gate(name) {
             Ok(Some(spec)) => spec,
             Ok(None) => {
-                return Some(error_response(
-                    Some(&id),
-                    &ApiError::unsupported_method(name),
-                ));
+                let error = ApiError::unsupported_method(name);
+                return Some(self.unadmitted(&id, || error_response(Some(&id), &error)));
             }
-            Err(error) => return Some(error_response(Some(&id), &error)),
+            Err(error) => {
+                return Some(self.unadmitted(&id, || error_response(Some(&id), &error)));
+            }
         };
         let held = envelope
             .params
@@ -219,13 +219,7 @@ impl<S: ControlService> Session<S> {
                 let error = ApiError::unavailable("session", "too many requests in flight");
                 return Some(error_response(Some(&id), &error));
             }
-            Err((id, Refusal::Duplicate)) => {
-                let error = ApiError::new(
-                    concord_proto::ErrorData::InvalidParams { path: None },
-                    format!("request id {id} is still in flight"),
-                );
-                return Some(raw_error(concord_proto::INVALID_REQUEST, None, &error));
-            }
+            Err((id, Refusal::Duplicate)) => return Some(still_in_flight(&id)),
         };
         let session = self.clone();
 
@@ -268,6 +262,16 @@ impl<S: ControlService> Session<S> {
             }
         }
         None
+    }
+
+    /// The answer to a message refused without a claim. It goes under the message's id only
+    /// while no admitted request holds that id, or the host would take it for that request's.
+    fn unadmitted(&self, id: &str, answer: impl FnOnce() -> Vec<u8>) -> Vec<u8> {
+        if lock(&self.admitted).requests.contains_key(id) {
+            still_in_flight(id)
+        } else {
+            answer()
+        }
     }
 
     /// Takes a slot and the parameter bytes for a request whose id is not in flight.
@@ -376,9 +380,10 @@ impl<S: ControlService> Session<S> {
     }
 
     fn cancel(&self, raw: Option<&RawValue>) {
-        let id = raw
-            .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
-            .and_then(|params| params.get("id").map(Value::to_string));
+        let id = raw.and_then(|raw| {
+            let named: HashMap<String, &RawValue> = serde_json::from_str(raw.get()).ok()?;
+            Some(id_key(named.get("id")?.get()))
+        });
         if let Some(id) = id
             && let Some(token) = lock(&self.admitted).requests.get(&id)
         {
@@ -488,6 +493,14 @@ fn raw_error(code: i32, id: Option<&str>, error: &ApiError) -> Vec<u8> {
     out
 }
 
+fn still_in_flight(id: &str) -> Vec<u8> {
+    let error = ApiError::new(
+        concord_proto::ErrorData::InvalidParams { path: None },
+        format!("request id {id} is still in flight"),
+    );
+    raw_error(concord_proto::INVALID_REQUEST, None, &error)
+}
+
 #[cfg(test)]
 mod tests {
     use concord_api::ServiceInfo;
@@ -524,6 +537,30 @@ mod tests {
                 debug: false,
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_request_before_hello_under_an_id_in_flight_is_not_answered_for_that_id() {
+        let (outbox, mut sink) = mpsc::channel(8);
+        let (serial, _jobs) = mpsc::unbounded_channel();
+        let session = Session::new(Arc::new(Bare), ServerConfig::default(), outbox, serial);
+        let mut tasks = JoinSet::new();
+        let refused = r#"{"jsonrpc":"2.0","id":5,"method":"core.hello","params":{"protocol":{"min":0,"max":0},"client":{"name":"t","version":"0"}}}"#;
+        assert!(session.handle(refused.as_bytes(), &mut tasks).is_none());
+
+        // The hello's answer is queued by a task that has not run yet.
+        let early = r#"{"jsonrpc":"2.0","id":5,"method":"core.stats"}"#;
+        let reply = session.handle(early.as_bytes(), &mut tasks).unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(reply["id"], serde_json::Value::Null, "{reply}");
+        assert_eq!(reply["error"]["code"], -32600, "{reply}");
+
+        sink.recv().await.expect("the hello is answered");
+        while tasks.join_next().await.is_some() {}
+        let reply = session.handle(early.as_bytes(), &mut tasks).unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(reply["id"], 5, "{reply}");
+        assert_eq!(reply["error"]["data"]["state"], "hello_required", "{reply}");
     }
 
     #[tokio::test]

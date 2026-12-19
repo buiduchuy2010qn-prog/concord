@@ -1317,6 +1317,107 @@ async fn a_second_request_with_an_id_in_flight_is_refused_without_touching_the_f
 }
 
 #[tokio::test]
+async fn an_unknown_method_under_an_id_in_flight_is_not_answered_for_that_id() {
+    let (mut client, mock, _) = ready(Mock::default()).await;
+    client
+        .send(json!({"jsonrpc": "2.0", "id": 7, "method": "delay.test", "params": {"proxy": "a"}}))
+        .await;
+    until(|| mock.running.load(Ordering::SeqCst) == 1).await;
+
+    client
+        .send(json!({"jsonrpc": "2.0", "id": 7, "method": "no.such"}))
+        .await;
+    let refusal = client.next_message().await.unwrap();
+
+    assert_eq!(refusal["id"], Value::Null, "{refusal}");
+    assert_eq!(refusal["error"]["code"], -32600, "{refusal}");
+    mock.release.notify_one();
+    let answer = client.response(7).await;
+    assert_eq!(answer["result"]["name"], "a", "{answer}");
+
+    client
+        .send(json!({"jsonrpc": "2.0", "id": 8, "method": "no.such"}))
+        .await;
+    let unknown = client.response(8).await;
+    assert_eq!(unknown["error"]["data"]["kind"], "unsupported", "{unknown}");
+}
+
+#[tokio::test]
+async fn a_message_without_a_method_under_an_id_in_flight_is_not_answered_for_that_id() {
+    let (mut client, mock, _) = ready(Mock::default()).await;
+    client
+        .send(json!({"jsonrpc": "2.0", "id": 7, "method": "delay.test", "params": {"proxy": "a"}}))
+        .await;
+    until(|| mock.running.load(Ordering::SeqCst) == 1).await;
+
+    client.send(json!({"jsonrpc": "2.0", "id": 7})).await;
+    let refusal = client.next_message().await.unwrap();
+
+    assert_eq!(refusal["id"], Value::Null, "{refusal}");
+    assert_eq!(refusal["error"]["code"], -32600, "{refusal}");
+    mock.release.notify_one();
+    let answer = client.response(7).await;
+    assert_eq!(answer["result"]["name"], "a", "{answer}");
+}
+
+/// Sends `rest` under `again`, another encoding of the id a request is in flight under, and
+/// expects it refused without that request being answered for.
+async fn refused_beside_the_request_in_flight(held: &str, again: &str, rest: &str) {
+    let (mut client, mock, _) = ready(Mock::default()).await;
+    let message = |id: &str, rest: &str| format!(r#"{{"jsonrpc":"2.0","id":{id},{rest}}}"#);
+    let first = message(held, r#""method":"delay.test","params":{"proxy":"a"}"#);
+    assert!(client.channel.send(first.into_bytes()).await);
+    until(|| mock.running.load(Ordering::SeqCst) == 1).await;
+
+    assert!(client.channel.send(message(again, rest).into_bytes()).await);
+    let refusal = client.next_message().await.unwrap();
+
+    assert_eq!(refusal["id"], Value::Null, "{again}: {refusal}");
+    assert_eq!(refusal["error"]["code"], -32600, "{again}: {refusal}");
+    mock.release.notify_one();
+    let answer = client.next_message().await.unwrap();
+    assert_eq!(answer["id"], serde_json::from_str::<Value>(held).unwrap());
+    assert_eq!(answer["result"]["name"], "a", "{answer}");
+}
+
+#[tokio::test]
+async fn another_encoding_of_an_id_in_flight_is_a_duplicate() {
+    let again = r#""method":"delay.test","params":{"proxy":"b"}"#;
+    refused_beside_the_request_in_flight(r#""a""#, r#""\u0061""#, again).await;
+}
+
+#[tokio::test]
+async fn a_message_refused_before_admission_is_not_answered_for_another_encoding_of_its_id() {
+    for rest in [r#""method":"no.such""#, r#""params":{}"#] {
+        refused_beside_the_request_in_flight(r#""a""#, r#""\u0061""#, rest).await;
+    }
+}
+
+#[tokio::test]
+async fn a_numeric_id_is_held_and_answered_as_it_was_written() {
+    let held = "0.10000000000000000001";
+    let (mut client, mock, _) = ready(Mock::default()).await;
+    let first = format!(
+        r#"{{"jsonrpc":"2.0","id":{held},"method":"delay.test","params":{{"proxy":"a"}}}}"#
+    );
+    assert!(client.channel.send(first.into_bytes()).await);
+    until(|| mock.running.load(Ordering::SeqCst) == 1).await;
+
+    // Another decimal value, though one f64 holds both.
+    let other = br#"{"jsonrpc":"2.0","id":0.1,"method":"no.such"}"#.to_vec();
+    assert!(client.channel.send(other).await);
+    let unknown = client.channel.recv().await.unwrap();
+    let unknown = String::from_utf8(unknown).unwrap();
+    assert!(unknown.contains(r#""id":0.1,"#), "{unknown}");
+    assert!(unknown.contains("unsupported"), "{unknown}");
+
+    mock.release.notify_one();
+    let answer = client.channel.recv().await.unwrap();
+    let answer = String::from_utf8(answer).unwrap();
+    assert!(answer.contains(&format!(r#""id":{held},"#)), "{answer}");
+}
+
+#[tokio::test]
 async fn parameters_in_flight_are_held_to_one_message_of_bytes() {
     let (mut client, mock, _) = start_with(Mock::default(), limited(4096));
     client.hello().await;
@@ -1395,4 +1496,54 @@ async fn a_reused_id_is_refused_as_a_duplicate_even_when_the_session_is_full() {
     mock.release.notify_waiters();
     let answer = client.response(first).await;
     assert_eq!(answer["result"]["name"], "p0", "{answer}");
+}
+
+/// How a request held under `held` ends when `$/cancel` with `params` reaches it first.
+async fn answered_after_a_cancel(held: &str, params: &str) -> Value {
+    let (mut client, mock, _) = ready(Mock::default()).await;
+    let request = format!(
+        r#"{{"jsonrpc":"2.0","id":{held},"method":"delay.test","params":{{"proxy":"a"}}}}"#
+    );
+    assert!(client.channel.send(request.into_bytes()).await);
+    until(|| mock.running.load(Ordering::SeqCst) == 1).await;
+
+    let cancel = format!(r#"{{"jsonrpc":"2.0","method":"$/cancel","params":{params}}}"#);
+    assert!(client.channel.send(cancel.into_bytes()).await);
+    // Answered only after the cancel before it was handled.
+    let barrier = json!({"jsonrpc": "2.0", "id": "barrier", "method": "no.such"});
+    client.send(barrier).await;
+    let mut answer = None;
+    loop {
+        let message = client.next_message().await.unwrap();
+        if message["id"] == "barrier" {
+            break;
+        }
+        answer = Some(message);
+    }
+    mock.release.notify_one();
+    match answer {
+        Some(answer) => answer,
+        None => client.next_message().await.unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn a_cancel_names_its_request_whatever_else_its_parameters_hold() {
+    for (held, params) in [
+        ("7", r#"{"id":7,"method":3}"#),
+        ("0.10000000000000000001", r#"{"id":0.10000000000000000001}"#),
+        (r#""a""#, r#"{"id":"\u0061"}"#),
+    ] {
+        let answer = answered_after_a_cancel(held, params).await;
+        assert_eq!(
+            answer["error"]["data"]["kind"], "cancelled",
+            "{params}: {answer}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_cancel_with_positional_parameters_cancels_nothing() {
+    let answer = answered_after_a_cancel("7", "[7]").await;
+    assert_eq!(answer["result"]["name"], "a", "{answer}");
 }

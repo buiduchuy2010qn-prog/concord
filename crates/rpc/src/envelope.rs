@@ -1,23 +1,33 @@
 use std::borrow::Cow;
 
 use concord_proto::ApiError;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 
 /// Any message from the peer. `result` and `error` are accepted and ignored, so a
 /// response to something the server never asked is not a parse failure.
 #[derive(Deserialize)]
 pub struct Envelope {
-    #[serde(default)]
-    pub id: Option<Box<RawValue>>,
+    /// In the form [`id_key`] gives it.
+    #[serde(default, deserialize_with = "id")]
+    pub id: Option<String>,
     #[serde(default)]
     pub method: Option<String>,
     #[serde(default)]
     pub params: Option<Box<RawValue>>,
 }
 
-pub fn id_key(id: &RawValue) -> String {
-    id.get().trim().to_string()
+fn id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let raw = Option::<Box<RawValue>>::deserialize(deserializer)?;
+    Ok(raw.map(|raw| id_key(raw.get())))
+}
+
+/// The one form a request id is held, compared and answered under: a string as serde writes
+/// its decoded text, anything else as it was written.
+pub fn id_key(json: &str) -> String {
+    let json = json.trim();
+    let text = serde_json::from_str::<String>(json).and_then(|text| serde_json::to_string(&text));
+    text.unwrap_or_else(|_| json.to_string())
 }
 
 const HEAD: &[u8] = br#"{"jsonrpc":"2.0","id":"#;

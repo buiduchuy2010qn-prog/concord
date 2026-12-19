@@ -6,7 +6,7 @@ use concord_netstack::Gather;
 use concord_netstack::wire::DropReason;
 use concord_platform::SparseBuf;
 
-use super::{Driver, ROUND_READ_BYTES, RX_BATCH};
+use super::{Driver, READ_RETRY_INITIAL, ROUND_READ_BYTES, RX_BATCH};
 use crate::device::{Device, MAX_BATCH};
 
 #[derive(Default)]
@@ -48,6 +48,10 @@ impl<D: Device> Driver<D> {
             }
         }
         self.rx_buf = buf;
+        // A later read in this same round can fail after the device delivered data.
+        if round.bytes != 0 {
+            self.read_retry = READ_RETRY_INITIAL;
+        }
         outcome.map(|()| round.packets > 0)
     }
 
@@ -79,9 +83,7 @@ impl<D: Device> Driver<D> {
             let wanted = lens.get_mut(..want).unwrap_or_default();
             let received = match self.dev.poll_recv_batch(cx, free, stride, wanted) {
                 Poll::Pending => return false,
-                Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Poll::Ready(Err(err)) => {
-                    tracing::error!("tun device read failed, the stack stops: {err}");
                     *outcome = Err(err);
                     return false;
                 }
