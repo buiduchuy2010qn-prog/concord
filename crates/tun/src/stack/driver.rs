@@ -206,6 +206,7 @@ async fn drive<D: Device>(
         .await?;
         let Some(error) = error else { return Ok(()) };
         if !recoverable_read(&error) {
+            tracing::error!("tun device read failed, the stack stops: {error}");
             return Err(io::Error::new(
                 error.kind(),
                 format!("tun device read failed: {error}"),

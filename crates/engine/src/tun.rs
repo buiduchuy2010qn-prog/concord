@@ -26,9 +26,9 @@ use crate::error::Failure;
 const DEFAULT_MTU: u32 = 9000;
 const DEFAULT_INET4: &str = "198.18.0.1/30";
 const DEFAULT_INET6: &str = "fdfe:dcba:9876::1/126";
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 const TETHER_INBOUND_NAME: &str = "FlClashTether";
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 const DEFAULT_TETHER_MTU: u32 = 1400;
 
 /// What the TUN device asks of DNS, against whichever config is in force.

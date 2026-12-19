@@ -293,6 +293,16 @@ fn enhancer(
     Ok(enhancer.with_mapping())
 }
 
+fn default_system_servers(dns_enabled: bool) -> Vec<SocketAddr> {
+    if dns_enabled {
+        return Vec::new();
+    }
+    FALLBACK_SYSTEM_SERVERS
+        .iter()
+        .filter_map(|text| text.parse::<SocketAddr>().ok())
+        .collect()
+}
+
 impl Resolver {
     /// Builds everything from the configuration; nothing is dialed until the
     /// first question.
@@ -347,14 +357,7 @@ impl Resolver {
     ) -> Result<Arc<Self>, DnsError> {
         let shared = Arc::new(Shared::of(&deps));
         let tasks = shared.tasks.clone();
-        let default_ns = if config.enable {
-            Vec::new()
-        } else {
-            FALLBACK_SYSTEM_SERVERS
-                .iter()
-                .filter_map(|text| text.parse::<SocketAddr>().ok())
-                .collect()
-        };
+        let default_ns = default_system_servers(config.enable);
         let system_client: ClientRef = Arc::new(SystemClient::new(
             Arc::clone(&system),
             Arc::clone(&shared),

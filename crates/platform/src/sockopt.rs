@@ -140,13 +140,7 @@ pub const fn resolve_android_tcp_keepalive_timings(
     )
 }
 
-#[cfg_attr(
-    not(target_os = "android"),
-    allow(
-        dead_code,
-        reason = "Android TCP keep-alive timings are validated by cross-platform unit tests"
-    )
-)]
+#[cfg(test)]
 const fn android_tcp_keepalive_timings() -> (
     std::ffi::c_int,
     std::ffi::c_int,
