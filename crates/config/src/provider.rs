@@ -221,7 +221,7 @@ fn parse_override(f: &mut Fields<'_>) -> Result<OverrideDef> {
         let pattern = e.req_string("pattern")?;
         let target = e.req_string("target")?;
         e.finish()?;
-        let matcher = filter::compile_as_written(&pattern, false)?;
+        let matcher = filter::compile_pattern(&pattern, false)?;
         let replacement = matcher.compile_replacement(&target);
         def.proxy_name.push(NameRewrite {
             pattern,
