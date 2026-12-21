@@ -639,7 +639,7 @@ impl Engine {
             return Err(Failure::config_kept(err));
         }
         tracing::error!(
-            "config apply failed, falling back to the built-in default - no proxies will be available: {err}"
+            "config apply failed, falling back to the built-in default - every connection is refused: {err}"
         );
         let Ok(mut built) = build(Profile::rejected_empty()).await else {
             return Err(Failure::config_rejected(err));

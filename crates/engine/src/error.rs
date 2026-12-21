@@ -14,8 +14,8 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// Why an engine call failed. A caller branches on the variant; the text is for people.
 #[derive(Debug)]
 pub enum Failure {
-    /// The profile did not apply; when `fell_back`, the built-in default runs in its place,
-    /// otherwise the config in force stays.
+    /// The profile did not apply; when `fell_back`, the built-in default, which refuses every
+    /// connection, runs in its place, otherwise the config in force stays.
     ConfigRejected {
         message: String,
         source: Option<Arc<dyn std::error::Error + Send + Sync>>,

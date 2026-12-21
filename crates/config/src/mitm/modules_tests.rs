@@ -388,7 +388,7 @@ fn later_modules_go_over_earlier_ones() {
 }
 
 #[test]
-fn the_system_resolver_a_host_appends_comes_after_the_modules() {
+fn a_module_can_replace_the_system_resolver() {
     let servers = |text: &str| -> Vec<String> {
         let loaded = load_str(text, &LoadOptions::default()).unwrap();
         loaded
@@ -398,19 +398,13 @@ fn the_system_resolver_a_host_appends_comes_after_the_modules() {
             .map(|server| server.text.clone())
             .collect()
     };
-    let base = BASE.replace(
-        "  nameserver: [1.1.1.1]\n",
-        "  nameserver: [1.1.1.1]\n  append-system: true\n",
-    );
+    let base = BASE.replace("[1.1.1.1]", "[1.1.1.1, system://]");
     let replacing = format!(
         "{base}mitm:\n  enable: true\n  modules:\n{}",
         inline("dns", "[General]\ndns-server = 8.8.8.8\n")
     );
-    assert_eq!(servers(&replacing), ["8.8.8.8", "system://"]);
+    assert_eq!(servers(&replacing), ["8.8.8.8"]);
     assert_eq!(servers(&base), ["1.1.1.1", "system://"]);
-    let named = base.replace("[1.1.1.1]", "[system, 1.1.1.1]");
-    assert_eq!(servers(&named), ["system", "1.1.1.1"]);
-    assert_eq!(servers(BASE), ["1.1.1.1"]);
 }
 
 #[test]
