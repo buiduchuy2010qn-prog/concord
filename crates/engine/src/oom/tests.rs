@@ -290,6 +290,7 @@ impl EngineFixture {
             tasks: self.engine.own.clone(),
             factory: Arc::new(SpyFactory(resets.clone())),
             extra_builtins: Vec::new(),
+            etag_support: true,
         };
         let spy_outbounds = Outbounds::build(&mut profile, deps).unwrap();
         let compile_env = concord_rules::CompileEnv::new(runtime.geo.clone(), Arc::default());
@@ -305,6 +306,7 @@ impl EngineFixture {
             scripts: runtime.scripts.clone(),
             upstreams: self.engine.shared.tunnel.dns_upstreams(),
             live: concord_tunnel::LiveOptions::default(),
+            refuse_all: false,
         });
         self.engine.shared.tunnel.install(spy_runtime);
         resets

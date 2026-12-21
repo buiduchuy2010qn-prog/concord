@@ -209,6 +209,146 @@ async fn a_read_error_ends_the_relay_with_that_error() {
     assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
 }
 
+struct Failing {
+    reads: bool,
+}
+
+impl AsyncRead for Failing {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.reads {
+            Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+impl AsyncWrite for Failing {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+        if self.reads {
+            Poll::Pending
+        } else {
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Stream for Failing {}
+
+async fn second_failed(a: BoxStream, b: BoxStream) -> bool {
+    let outcome = relay(a, b, &Counters::default(), &CancellationToken::new()).await;
+    match outcome.end {
+        RelayEnd::SecondFailed(_) => true,
+        RelayEnd::Error(_) => false,
+        end => panic!("{end:?}"),
+    }
+}
+
+/// Accepts writes, never finishes shutting down, and fails as scripted.
+struct FailingLate {
+    flush_fails: bool,
+}
+
+impl AsyncRead for FailingLate {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.flush_fails {
+            Poll::Pending
+        } else {
+            Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+        }
+    }
+}
+
+impl AsyncWrite for FailingLate {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Ok(data.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.flush_fails {
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        } else {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Pending
+    }
+}
+
+impl Stream for FailingLate {}
+
+#[tokio::test]
+async fn a_reset_after_the_first_stream_closed_is_not_the_second_streams_failure() {
+    let (closed, far) = pair(1024);
+    drop(far);
+    assert!(!second_failed(closed, Box::new(FailingLate { flush_fails: false })).await);
+}
+
+#[tokio::test]
+async fn a_flush_that_fails_after_the_first_stream_closed_is_not_the_second_streams_failure() {
+    let (closed, mut far) = pair(1024);
+    far.write_all(b"hello").await.unwrap();
+    far.shutdown().await.unwrap();
+    assert!(!second_failed(closed, Box::new(FailingLate { flush_fails: true })).await);
+}
+
+#[tokio::test]
+async fn an_error_is_attributed_to_the_stream_it_came_from() {
+    let (idle, _far) = pair(1024);
+    assert!(second_failed(idle, Box::new(Failing { reads: true })).await);
+    let (idle, _far) = pair(1024);
+    assert!(!second_failed(Box::new(Failing { reads: true }), idle).await);
+
+    let (sending, mut far) = pair(1024);
+    far.write_all(b"hello").await.unwrap();
+    assert!(second_failed(sending, Box::new(Failing { reads: false })).await);
+    let (sending, mut far) = pair(1024);
+    far.write_all(b"hello").await.unwrap();
+    assert!(!second_failed(Box::new(Failing { reads: false }), sending).await);
+}
+
+#[tokio::test]
+async fn a_reset_socket_is_attributed_to_the_stream_that_read_it() {
+    let (local, remote) = crate::test_support::loopback_pair().await;
+    let (remote_peer, _keep) = crate::test_support::loopback_pair().await;
+    remote.set_zero_linger().unwrap();
+    drop(remote);
+    let outcome = relay(
+        Box::new(remote_peer),
+        Box::new(local),
+        &Counters::default(),
+        &CancellationToken::new(),
+    )
+    .await;
+    assert!(
+        matches!(outcome.end, RelayEnd::SecondFailed(_)),
+        "{:?}",
+        outcome.end
+    );
+}
+
 #[tokio::test]
 async fn a_large_transfer_arrives_intact() {
     let payload: Vec<u8> = (0..1_500_000u32).map(|n| (n % 251) as u8).collect();

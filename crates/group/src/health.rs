@@ -44,6 +44,16 @@ pub struct HealthSnapshot {
     pub extra: Vec<UrlHealth>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Delays {
+    pub median: u16,
+    /// The middle result, or the lower of the two middle ones: slow results stay out of it until they
+    /// are more than half.
+    pub low_median: u16,
+    /// Slow in a full history only when at least three results are.
+    pub third_slowest: u16,
+}
+
 #[derive(Debug)]
 struct State {
     alive: bool,
@@ -206,8 +216,12 @@ impl NodeHealth {
         }
     }
 
-    /// The median of the delays this node's tests at `url` got, failed tests left out.
+    #[cfg(test)]
     pub fn median_delay_for(&self, url: &TestUrl) -> Option<u16> {
+        Some(self.delays_for(url)?.median)
+    }
+
+    pub(crate) fn delays_for(&self, url: &TestUrl) -> Option<Delays> {
         let inner = self.lock();
         let state = inner.extra.get(url)?;
         let mut buffer = [0u16; HISTORY];
@@ -221,11 +235,12 @@ impl NodeHealth {
         let delays = buffer.get_mut(..count)?;
         delays.sort_unstable();
         let high = *delays.get(count / 2)?;
-        if count % 2 == 1 {
-            return Some(high);
-        }
-        let low = *delays.get((count / 2).checked_sub(1)?)?;
-        u16::try_from((u32::from(low) + u32::from(high)) / 2).ok()
+        let low_median = *delays.get(count.checked_sub(1)? / 2)?;
+        Some(Delays {
+            median: u16::try_from((u32::from(low_median) + u32::from(high)) / 2).ok()?,
+            low_median,
+            third_slowest: delays.get(count.saturating_sub(3)).copied().unwrap_or(high),
+        })
     }
 
     /// The global state and each tested URL's, URLs in sorted order.

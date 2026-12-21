@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::latency::{SlowDials, Tails};
 use super::{
     EJECT_BASE, EJECT_DECAY, EJECT_MAX, ESCALATION_SITES, RTT_ALPHA, RTT_BETA, SITE_LIMIT,
     Settings, Stamp, T_FAIL_GAIN,
@@ -73,6 +74,8 @@ pub(super) struct NodeState {
     recovering: bool,
     site_fails: HashSet<Arc<str>>,
     pub connect: Option<Rtt>,
+    pub slow_dials: Option<Box<SlowDials>>,
+    pub tails: Tails,
 }
 
 impl NodeState {
@@ -89,6 +92,8 @@ impl NodeState {
             recovering: false,
             site_fails: HashSet::new(),
             connect: None,
+            slow_dials: None,
+            tails: Tails::default(),
         }
     }
 
@@ -225,6 +230,8 @@ impl NodeState {
         self.multiplier = self.multiplier.saturating_add(1);
         let span = EJECT_BASE.saturating_mul(self.multiplier).min(EJECT_MAX);
         self.eject = Some((now, span));
+        self.slow_dials = None;
+        self.tails = Tails::default();
         self.idle_since = None;
         self.recovering = true;
         self.consecutive = 0;

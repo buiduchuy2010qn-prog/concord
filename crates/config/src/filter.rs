@@ -226,6 +226,14 @@ fn replace_captures<'t, C>(
 }
 
 pub fn compile_pattern(pattern: &str, ignore_case: bool) -> Result<Matcher> {
+    compile_as_written(pattern, ignore_case).or_else(|err| {
+        escape_class_literals(pattern)
+            .and_then(|escaped| compile_as_written(&escaped, ignore_case).ok())
+            .ok_or(err)
+    })
+}
+
+fn compile_as_written(pattern: &str, ignore_case: bool) -> Result<Matcher> {
     let translated = translate_class_subtraction(pattern);
     let plain = regex::RegexBuilder::new(&translated)
         .case_insensitive(ignore_case)
@@ -241,9 +249,98 @@ pub fn compile_pattern(pattern: &str, ignore_case: bool) -> Result<Matcher> {
             };
             fancy_regex::Regex::new(&source)
                 .map(Matcher::Fancy)
-                .map_err(|err| ConfigError::new(format!("error parsing regexp: {err}")))
+                .map_err(|err| {
+                    ConfigError::new(format!("error parsing regexp: {err} in `{pattern}`"))
+                })
         }
     }
+}
+
+/// regexp2 v1.12.0 `syntax/parser.go::scanCharSet` reads a `-` after a class escape and a `[` that
+/// opens no subtraction as literals, which `regex` rejects.
+fn escape_class_literals(pattern: &str) -> Option<String> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::with_capacity(pattern.len() + 8);
+    let mut i = 0;
+    while let Some(&c) = chars.get(i) {
+        if c == '[' {
+            out.push(c);
+            i = escape_class(&chars, i + 1, &mut out);
+        } else {
+            let item = item_at(&chars, i);
+            out.extend(item);
+            i += item.len();
+        }
+    }
+    (out != pattern).then_some(out)
+}
+
+fn escape_class(chars: &[char], mut i: usize, out: &mut String) -> usize {
+    if chars.get(i) == Some(&'^') {
+        out.push('^');
+        i += 1;
+    }
+    let mut first = true;
+    let mut in_range = false;
+    while let Some(&c) = chars.get(i) {
+        if c == ']' && !first {
+            out.push(c);
+            return i + 1;
+        }
+        let item = item_at(chars, i);
+        i += item.len();
+        if is_set_escape(item) {
+            out.extend(item);
+        } else if in_range {
+            in_range = false;
+            if item == ['['] {
+                out.push('[');
+                i = escape_class(chars, i, out);
+            } else {
+                push_class_item(item, out);
+            }
+        } else if chars.get(i) == Some(&'-') && chars.get(i + 1).is_some_and(|&next| next != ']') {
+            push_class_item(item, out);
+            out.push('-');
+            i += 1;
+            in_range = true;
+        } else if item == ['-'] && chars.get(i) == Some(&'[') && !first {
+            out.push_str("-[");
+            i = escape_class(chars, i + 1, out);
+        } else {
+            push_class_item(item, out);
+        }
+        first = false;
+    }
+    i
+}
+
+fn push_class_item(item: &[char], out: &mut String) {
+    if let [c @ ('[' | ']' | '-' | '^' | '&' | '~')] = item {
+        out.push('\\');
+        out.push(*c);
+    } else {
+        out.extend(item);
+    }
+}
+
+fn item_at(chars: &[char], i: usize) -> &[char] {
+    let rest = chars.get(i..).unwrap_or_default();
+    let len = match rest {
+        ['\\', 'p' | 'P' | 'x', '{', ..] => rest
+            .iter()
+            .position(|&c| c == '}')
+            .map_or(rest.len(), |end| end + 1),
+        ['\\', 'p' | 'P', _, ..] => 3,
+        ['\\', _, ..] => 2,
+        _ => 1,
+    };
+    rest.get(..len).unwrap_or(rest)
+}
+
+/// A class escape, or `\-`: regexp2 adds it whole and never starts a range from it.
+fn is_set_escape(item: &[char]) -> bool {
+    matches!(item, ['\\', c, ..] if "dDsSwWpP-".contains(*c))
 }
 
 fn translate_class_subtraction(pattern: &str) -> String {
@@ -482,6 +579,71 @@ mod tests {
         let filter = CompiledFilter::compile("^[a-z-[aeiou]]+$").unwrap();
         assert!(filter.is_match("xyz"));
         assert!(!filter.is_match("abc"));
+    }
+
+    // Outcomes of `regexp2.Compile(pattern, regexp2.IgnoreCase)` and `MatchString` in regexp2 v1.12.0, the call
+    // behind mihomo's DOMAIN-REGEX.
+    #[test]
+    fn class_literals_read_as_regexp2_reads_them() {
+        let accepted: &[(&str, &[&str], &[&str])] = &[
+            (
+                r"^https?:\/\/int[\w-\.]+iqiyi\.com",
+                &["https://int-a.b.iqiyi.com", "HTTP://INT.IQIYI.COM"],
+                &["https://int/iqiyi.com"],
+            ),
+            (r"^[\w-\.]+$", &["a-b.c_d"], &["a/b"]),
+            (r"^[\d-z]$", &["5", "-", "z", "Z"], &["a"]),
+            (r"^[\s-x]$", &[" ", "-", "x"], &["a"]),
+            (r"^[\W-a]$", &["!", "-", "a"], &["b"]),
+            (r"^[\p{L}-1]$", &["é", "-", "1"], &["2"]),
+            (r"^[\P{L}-x]$", &["1", "-", "x"], &["a"]),
+            (r"^[\w-\d]$", &["-", "_", "7"], &["."]),
+            (r"^[\w-.]$", &["-", "."], &["/"]),
+            (r"^[\w-^]$", &["^", "-"], &["."]),
+            (r"^[\w-\]]$", &["]", "-"], &["."]),
+            (r"^[[]$", &["["], &["]"]),
+            (r"^[a[b]$", &["a", "[", "b"], &["]"]),
+            (r"^[\w-&&]$", &["&", "-", "a"], &["."]),
+            (r"^[\s-~~]$", &["~", " ", "-"], &["a"]),
+            (r"^[\w-[a]]$", &["b"], &["a", "-"]),
+            (r"^[\p{L}-[a]]$", &["b"], &["a", "-"]),
+        ];
+        for (pattern, hits, misses) in accepted {
+            let matcher =
+                compile_pattern(pattern, true).unwrap_or_else(|err| panic!("{pattern}: {err}"));
+            for text in *hits {
+                assert!(matcher.is_match(text), "{pattern} should match {text:?}");
+            }
+            for text in *misses {
+                assert!(
+                    !matcher.is_match(text),
+                    "{pattern} should not match {text:?}"
+                );
+            }
+        }
+        for pattern in [r"[a-\w]", r"^[\x{41}-\w]$", r"[\w-\.", r"^[\w-[[]$"] {
+            assert!(compile_pattern(pattern, true).is_err(), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_that_compiles_as_written_keeps_its_reading() {
+        let matcher = compile_pattern(r"^[a[b]]$", true).unwrap();
+        assert!(matcher.is_match("a") && matcher.is_match("b"));
+        assert!(!matcher.is_match("a]"));
+    }
+
+    #[test]
+    fn a_pattern_neither_reading_compiles_is_refused_naming_it() {
+        for pattern in [r"(?n)a", r"[a-\w]", r"[\w-\."] {
+            for ignore_case in [false, true] {
+                let error = compile_pattern(pattern, ignore_case)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.starts_with("error parsing regexp: "), "{error}");
+                assert!(error.ends_with(&format!(" in `{pattern}`")), "{error}");
+            }
+        }
     }
 
     #[test]

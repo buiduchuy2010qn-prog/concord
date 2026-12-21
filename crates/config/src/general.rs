@@ -70,6 +70,7 @@ pub struct General {
     pub keep_alive_interval: u32,
     pub disable_keep_alive: bool,
     pub global_ua: String,
+    pub etag_support: bool,
     pub geo_auto_update: bool,
     pub geo_update_interval: u32,
     pub external_controller: String,
@@ -107,6 +108,7 @@ impl Default for General {
             keep_alive_interval: 0,
             disable_keep_alive: false,
             global_ua: DEFAULT_GLOBAL_UA.to_string(),
+            etag_support: true,
             geo_auto_update: false,
             geo_update_interval: 24,
             external_controller: String::new(),
@@ -202,6 +204,7 @@ impl General {
         if let Some(ua) = f.opt_string("global-ua")? {
             general.global_ua = ua;
         }
+        general.etag_support = f.opt_bool("etag-support")?.unwrap_or(true);
         general.geo_auto_update = f.boolean("geo-auto-update")?;
         general.geo_update_interval =
             f.loose("geo-update-interval", general.geo_update_interval)?;

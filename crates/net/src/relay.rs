@@ -14,15 +14,23 @@ use tokio::task::coop::poll_proceed;
 use tokio::time::{Instant, Sleep, sleep};
 use tokio_util::sync::CancellationToken;
 
+mod stack;
+use stack::{Attach, attach};
+
 // Matches the kernel's UIO_FASTIOV: a bounded batch keeps imported iovecs on its stack.
 const TCP_BATCH_BUFFERS: usize = 8;
 const ATTACHED_REPORT: Duration = Duration::from_secs(1);
 
-/// Receives every chunk as it is written; the caller adds it to an atomic counter.
+/// Receives bytes as they are written or when an attached stack reports its totals.
 /// Upload is the first stream's bytes going to the second.
 pub trait Meter: Send + Sync {
     fn on_upload(&self, bytes: u64);
     fn on_download(&self, bytes: u64);
+
+    /// The increase in the stack's download total. The time of the first byte is unknown.
+    fn on_reported_download(&self, bytes: u64) {
+        self.on_download(bytes);
+    }
 }
 
 #[derive(Debug)]
@@ -30,6 +38,10 @@ pub enum RelayEnd {
     Eof,
     Cancelled,
     Error(io::Error),
+    /// Reading or writing the second stream failed while the first had not closed its side: a peer can
+    /// answer a close with a reset, so an error after that says nothing about the second stream. A
+    /// combined socket operation or an attached stack does not say which stream failed.
+    SecondFailed(io::Error),
 }
 
 #[derive(Debug)]
@@ -53,6 +65,47 @@ pub enum Direction {
 enum Step {
     Progress,
     Finished,
+}
+
+#[derive(Debug)]
+enum Fault {
+    Source(io::Error),
+    Sink(io::Error),
+    Unknown(io::Error),
+}
+
+impl From<io::Error> for Fault {
+    fn from(err: io::Error) -> Self {
+        Fault::Unknown(err)
+    }
+}
+
+impl From<io::ErrorKind> for Fault {
+    fn from(kind: io::ErrorKind) -> Self {
+        Fault::Unknown(kind.into())
+    }
+}
+
+impl Fault {
+    #[cfg(test)]
+    fn kind(&self) -> io::ErrorKind {
+        let (Fault::Source(err) | Fault::Sink(err) | Fault::Unknown(err)) = self;
+        err.kind()
+    }
+
+    fn end(self, direction: Direction, up: &Half) -> RelayEnd {
+        let (err, second) = match (self, direction) {
+            (Fault::Sink(err), Direction::Upload) | (Fault::Source(err), Direction::Download) => {
+                (err, true)
+            }
+            (Fault::Source(err) | Fault::Sink(err) | Fault::Unknown(err), _) => (err, false),
+        };
+        if second && matches!(up.phase, Phase::Reading) {
+            RelayEnd::SecondFailed(err)
+        } else {
+            RelayEnd::Error(err)
+        }
+    }
 }
 
 enum Bulk {
@@ -230,7 +283,7 @@ impl Half {
         &mut self,
         cx: &mut Context<'_>,
         writer: &mut W,
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<Result<(), Fault>> {
         while !self.queued.is_empty() {
             let result = {
                 let slices: [IoSlice<'_>; TCP_BATCH_BUFFERS] = std::array::from_fn(|index| {
@@ -244,10 +297,11 @@ impl Half {
                         .ok_or(io::ErrorKind::InvalidData)?,
                 )
             };
-            let mut written = ready!(result)?;
-            if written == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
+            let result = ready!(result).and_then(|written| match written {
+                0 => Err(io::ErrorKind::WriteZero.into()),
+                written => Ok(written),
+            });
+            let mut written = result.map_err(Fault::Sink)?;
             while written > 0 {
                 let front = self.queued.front_mut().ok_or(io::ErrorKind::InvalidData)?;
                 let consumed = front.len().min(written);
@@ -267,7 +321,7 @@ impl Half {
         src: &TcpStream,
         dst: &TcpStream,
         meter: &dyn Fn(u64),
-    ) -> Poll<io::Result<Moved>> {
+    ) -> Poll<Result<Moved, Fault>> {
         if matches!(self.bulk, Bulk::Unused) {
             self.bulk = match SplicePipe::new() {
                 Ok(pipe) => Bulk::Pipe(pipe),
@@ -279,19 +333,21 @@ impl Half {
         };
         loop {
             if pipe.queued() > 0 {
-                ready!(dst.poll_write_ready(cx))?;
+                ready!(dst.poll_write_ready(cx)).map_err(Fault::Sink)?;
                 match dst.try_io(Interest::WRITABLE, || pipe.drain(dst)) {
-                    Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                    Ok(0) => {
+                        return Poll::Ready(Err(Fault::Sink(io::ErrorKind::WriteZero.into())));
+                    }
                     Ok(moved) => {
                         self.total += moved as u64;
                         meter(moved as u64);
                         return Poll::Ready(Ok(Moved::Some));
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
-                    Err(err) => return Poll::Ready(Err(err)),
+                    Err(err) => return Poll::Ready(Err(Fault::Sink(err))),
                 }
             }
-            ready!(src.poll_read_ready(cx))?;
+            ready!(src.poll_read_ready(cx)).map_err(Fault::Source)?;
             match src.try_io(Interest::READABLE, || pipe.fill(src)) {
                 Ok(0) => {
                     self.phase = Phase::ReadDone;
@@ -303,7 +359,7 @@ impl Half {
                     self.bulk = Bulk::Off;
                     return Poll::Ready(Ok(Moved::Unavailable));
                 }
-                Err(err) => return Poll::Ready(Err(err)),
+                Err(err) => return Poll::Ready(Err(Fault::Source(err))),
             }
         }
     }
@@ -312,9 +368,9 @@ impl Half {
         &mut self,
         cx: &mut Context<'_>,
         writer: &mut W,
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<Result<(), Fault>> {
         ready!(self.drain(cx, writer))?;
-        ready!(Pin::new(&mut *writer).poll_flush(cx))?;
+        ready!(Pin::new(&mut *writer).poll_flush(cx)).map_err(Fault::Sink)?;
         self.need_flush = false;
         Poll::Ready(Ok(()))
     }
@@ -324,10 +380,10 @@ impl Half {
         &mut self,
         cx: &mut Context<'_>,
         writer: &mut W,
-    ) -> Poll<io::Result<Step>> {
+    ) -> Poll<Result<Step, Fault>> {
         ready!(self.poll_flush_queued(cx, writer))?;
         match std::mem::replace(&mut self.phase, Phase::Reading) {
-            Phase::ReadFailed(err) => Poll::Ready(Err(err)),
+            Phase::ReadFailed(err) => Poll::Ready(Err(Fault::Source(err))),
             _ => Poll::Ready(Err(io::ErrorKind::InvalidData.into())),
         }
     }
@@ -348,7 +404,7 @@ impl Half {
         reader: &mut R,
         writer: &mut W,
         meter: &dyn Fn(u64),
-    ) -> Poll<io::Result<DirectStep>>
+    ) -> Poll<Result<DirectStep, Fault>>
     where
         R: Stream + ?Sized,
         W: Stream + ?Sized,
@@ -389,7 +445,7 @@ impl Half {
         &mut self,
         cx: &mut Context<'_>,
         meter: &dyn Fn(u64),
-    ) -> Poll<io::Result<Step>> {
+    ) -> Poll<Result<Step, Fault>> {
         // An accepted buffered write does no socket I/O, so it must charge its own budget.
         let budget = ready!(poll_proceed(cx));
         let buffer = self.buffer.as_mut().ok_or(io::ErrorKind::InvalidData)?;
@@ -412,15 +468,17 @@ impl Half {
         cx: &mut Context<'_>,
         writer: &mut W,
         meter: &dyn Fn(u64),
-    ) -> Poll<io::Result<Option<Step>>> {
+    ) -> Poll<Result<Option<Step>, Fault>> {
         if !self.queued.is_empty() {
             ready!(self.drain(cx, writer))?;
         }
         let buffer = self.buffer.as_mut().ok_or(io::ErrorKind::InvalidData)?;
-        let written = ready!(writer.poll_write_buffer(cx, buffer))?;
-        if written == 0 {
-            return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-        }
+        let result =
+            ready!(writer.poll_write_buffer(cx, buffer)).and_then(|written| match written {
+                0 => Err(io::ErrorKind::WriteZero.into()),
+                written => Ok(written),
+            });
+        let written = result.map_err(Fault::Sink)?;
         self.remaining = self
             .remaining
             .checked_sub(written)
@@ -442,7 +500,7 @@ impl Half {
         &mut self,
         cx: &mut Context<'_>,
         writer: &mut W,
-    ) -> Poll<io::Result<Step>> {
+    ) -> Poll<Result<Step, Fault>> {
         ready!(self.poll_flush_queued(cx, writer))?;
         // A peer that is already gone cannot be told, and that is not an error.
         ready!(Pin::new(&mut *writer).poll_shutdown(cx)).ok();
@@ -455,7 +513,7 @@ impl Half {
         cx: &mut Context<'_>,
         reader: &mut R,
         writer: &mut W,
-    ) -> Poll<io::Result<()>>
+    ) -> Poll<Result<(), Fault>>
     where
         R: Stream + ?Sized,
         W: Stream + ?Sized,
@@ -491,7 +549,7 @@ impl Half {
             }
             Poll::Ready(Err(err)) => {
                 if self.queued.is_empty() && !self.need_flush {
-                    return Poll::Ready(Err(err));
+                    return Poll::Ready(Err(Fault::Source(err)));
                 }
                 self.phase = Phase::ReadFailed(err);
             }
@@ -513,7 +571,7 @@ impl Half {
         reader: &mut R,
         writer: &mut W,
         meter: &dyn Fn(u64),
-    ) -> Poll<io::Result<Step>>
+    ) -> Poll<Result<Step, Fault>>
     where
         R: Stream + ?Sized,
         W: Stream + ?Sized,
@@ -565,60 +623,6 @@ impl Half {
     }
 }
 
-enum Attach {
-    Taken(Box<dyn Attached>, bool),
-    NotNow,
-    Never,
-}
-
-/// Hands the bare socket on one side to the user-space stack on the other; the flag says
-/// whether the stack is `a`.
-fn attach(a: &mut Option<BoxStream>, b: &mut Option<BoxStream>) -> Attach {
-    let (stack, original, stack_first) = if b.as_deref().and_then(Stream::tcp).is_some() {
-        (a, b, true)
-    } else if a.as_deref().and_then(Stream::tcp).is_some() {
-        (b, a, false)
-    } else {
-        return Attach::NotNow;
-    };
-    let Some(stack) = stack.as_deref_mut() else {
-        return Attach::NotNow;
-    };
-    let Some(direct) = stack.direct() else {
-        return Attach::NotNow;
-    };
-    let Some(stream) = original.take() else {
-        return Attach::NotNow;
-    };
-    let socket = match stream.into_tcp() {
-        Ok(socket) => socket,
-        Err(stream) => {
-            *original = Some(stream);
-            return Attach::Never;
-        }
-    };
-    let copy = match duplicate(socket.stream()) {
-        Ok(copy) => copy,
-        Err(_) => {
-            *original = Some(Box::new(socket));
-            return Attach::Never;
-        }
-    };
-    let mut copy = Some(socket.share_guard(copy));
-    if let Some(handle) = direct.attach_owned(&mut copy) {
-        debug_assert!(copy.is_none(), "accepted attachments take the socket");
-        return Attach::Taken(handle, stack_first);
-    }
-    *original = Some(Box::new(socket));
-    Attach::Never
-}
-
-fn duplicate(socket: &tokio::net::TcpStream) -> io::Result<tokio::net::TcpStream> {
-    let copy = crate::duplicate_tcp_std(socket)?;
-    copy.set_nonblocking(true)?;
-    tokio::net::TcpStream::from_std(copy)
-}
-
 struct Handover {
     handle: Box<dyn Attached>,
     stack_first: bool,
@@ -643,7 +647,7 @@ fn report(handover: &Handover, up: &mut Half, down: &mut Half, meter: &dyn Meter
         meter.on_upload(new_up);
     }
     if new_down > 0 {
-        meter.on_download(new_down);
+        meter.on_reported_download(new_down);
     }
     up.total = upload;
     down.total = download;
@@ -720,7 +724,9 @@ pub async fn relay(
             let mut progressed = false;
             if !up.finished() {
                 match up.poll(cx, &mut *a, &mut *b, &on_upload) {
-                    Poll::Ready(Err(err)) => return Poll::Ready(RelayEnd::Error(err)),
+                    Poll::Ready(Err(fault)) => {
+                        return Poll::Ready(fault.end(Direction::Upload, &up));
+                    }
                     Poll::Ready(Ok(Step::Progress)) => progressed = true,
                     Poll::Ready(Ok(Step::Finished)) => {
                         first_finished.get_or_insert(Direction::Upload);
@@ -730,7 +736,9 @@ pub async fn relay(
             }
             if !down.finished() {
                 match down.poll(cx, &mut *b, &mut *a, &on_download) {
-                    Poll::Ready(Err(err)) => return Poll::Ready(RelayEnd::Error(err)),
+                    Poll::Ready(Err(fault)) => {
+                        return Poll::Ready(fault.end(Direction::Download, &up));
+                    }
                     Poll::Ready(Ok(Step::Progress)) => progressed = true,
                     Poll::Ready(Ok(Step::Finished)) => {
                         first_finished.get_or_insert(Direction::Download);

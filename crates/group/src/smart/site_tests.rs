@@ -26,6 +26,7 @@ fn answered(state: &Arc<SmartState>, node: &str, site: &str) {
         download: 1,
         remote_first: None,
         cancelled: false,
+        remote_failed: None,
     });
 }
 
@@ -110,6 +111,21 @@ fn a_target_refused_dial_demotes_the_node_for_that_site_only() {
 }
 
 #[test]
+fn a_target_refusal_without_a_site_asks_for_no_test_of_the_member() {
+    let asked = |kind| {
+        let state = state();
+        let t0 = base();
+        let members = cands(&names(&["a", "b"]), &[10, 20]);
+        pick(&state, t0, None, &members);
+        pair(&state.dial_failed(t0, "a", None, kind, Duration::from_secs(5), false))
+    };
+    for control in [FailKind::Other, FailKind::Timeout] {
+        assert!(asked(control).is_some_and(|(suspect, _)| &*suspect == "a"));
+    }
+    assert_eq!(asked(FailKind::TargetRefused), None);
+}
+
+#[test]
 fn a_node_failure_with_a_site_demotes_it_for_the_site_as_well() {
     let state = state();
     let t0 = base();
@@ -158,6 +174,7 @@ async fn a_tls_flow_the_remote_closed_first_without_a_download_demotes_the_node(
         download: 0,
         remote_first: Some(true),
         cancelled: false,
+        remote_failed: None,
     });
     assert_eq!(
         pair(&held),
@@ -182,6 +199,7 @@ async fn a_cancelled_or_locally_closed_flow_is_not_a_failure() {
             download: 0,
             remote_first,
             cancelled,
+            remote_failed: None,
         });
         assert_eq!(actions, Actions::default());
     }
@@ -232,6 +250,7 @@ async fn a_tls_flow_without_a_download_for_three_seconds_is_judged_once() {
         download: 0,
         remote_first: Some(true),
         cancelled: false,
+        remote_failed: None,
     });
     assert_eq!(ended, Actions::default());
 }
@@ -249,8 +268,45 @@ async fn a_slow_flow_that_ends_after_three_seconds_counts_even_when_cancelled() 
         download: 0,
         remote_first: None,
         cancelled: true,
+        remote_failed: None,
     });
     assert!(ended.arbitrate.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_download_total_answers_once_without_a_latency_sample() {
+    let state = state();
+    let t0 = base();
+    let names = names(&["a", "b"]);
+    let cands = cands(&names, &[10, 20]);
+    pick(&state, t0, Some("x"), &cands);
+    timeout(&state, t0, "a", true);
+    let tap = state.flow(names[A].clone(), Arc::from("x"), true);
+    tap.on_upload();
+    advance(Duration::from_secs(1)).await;
+    let now = base();
+    let before = penalty(&state, "a", now);
+    assert_eq!(tap.on_reported_download(), Some(booked()));
+    let after = penalty(&state, "a", now);
+    assert!(after < before);
+    assert_eq!(tap.on_reported_download(), None);
+    assert_eq!(tap.on_download(), None);
+    {
+        let book = lock(&state.book);
+        let site = book.sites.live("x", now).unwrap();
+        assert!(site.flows.is_empty());
+        assert_eq!(site.srtt("a"), None);
+    }
+    assert_eq!(
+        tap.finish(FlowEnd {
+            download: 7,
+            remote_first: None,
+            cancelled: true,
+            remote_failed: None,
+        }),
+        Actions::default()
+    );
+    assert_eq!(penalty(&state, "a", now), after);
 }
 
 #[tokio::test(start_paused = true)]
@@ -402,4 +458,152 @@ fn udp_uses_the_default_not_the_site_memory() {
     pick(&state, t0, Some("x"), &cands(&names, &[10, 20]));
     assert_eq!(pick(&state, t0, None, &cands(&names, &[90, 20])), B);
     assert_eq!(pick(&state, t0, Some("x"), &cands(&names, &[90, 20])), A);
+}
+
+mod failed_before_the_reply {
+    use std::time::Duration;
+
+    use super::super::flow::FlowRef;
+    use super::super::tests::{base, cands, names, pick, state};
+    use super::super::*;
+
+    struct Ended {
+        tls: bool,
+        uploaded: Option<Duration>,
+        end: FlowEnd,
+    }
+
+    fn reset_after(open: Duration) -> FlowEnd {
+        FlowEnd {
+            download: 0,
+            remote_first: None,
+            cancelled: false,
+            remote_failed: Some(open),
+        }
+    }
+
+    /// Ends one flow to `x.org` through `a` and returns what the group was asked to do.
+    fn end(ended: &Ended, before_end: impl FnOnce(&SmartState, Stamp)) -> Actions {
+        let state = state();
+        let members = cands(&names(&["a", "b"]), &[20, 60]);
+        let t0 = base();
+        pick(&state, t0, Some("x.org"), &members);
+        let (node, site): (Arc<str>, Arc<str>) = (Arc::from("a"), Arc::from("x.org"));
+        let id = state.flows.fetch_add(1, Ordering::Relaxed);
+        let upload_at = ended.uploaded.map(|_| t0);
+        let flow = FlowRef {
+            id,
+            node: &node,
+            site: &site,
+            tls: ended.tls,
+            upload_at,
+        };
+        if ended.tls && upload_at.is_some() {
+            state.flow_uploaded(&flow, t0);
+        }
+        before_end(&state, t0);
+        let now = t0.after(ended.uploaded.unwrap_or_default());
+        state.flow_ended(&flow, now, false, &ended.end)
+    }
+
+    fn suspects(ended: &Ended) -> bool {
+        let actions = end(ended, |_, _| {});
+        actions
+            .arbitrate
+            .is_some_and(|arbitration| &*arbitration.suspect == "a")
+    }
+
+    const SOON: Duration = Duration::from_millis(50);
+
+    fn case(tls: bool, uploaded: Option<Duration>, end: FlowEnd) -> Ended {
+        Ended { tls, uploaded, end }
+    }
+
+    #[test]
+    fn a_first_write_the_proxy_failed_is_arbitrated() {
+        assert!(suspects(&case(true, None, reset_after(SOON))));
+        assert!(suspects(&case(false, None, reset_after(SOON))));
+    }
+
+    #[test]
+    fn a_request_the_proxy_failed_before_replying_is_arbitrated() {
+        assert!(suspects(&case(true, Some(SOON), reset_after(SOON))));
+        assert!(suspects(&case(false, Some(SOON), reset_after(SOON))));
+    }
+
+    #[test]
+    fn an_end_with_no_proxy_error_is_not_a_failure() {
+        let quiet = FlowEnd {
+            remote_failed: None,
+            ..reset_after(SOON)
+        };
+        assert!(!suspects(&case(true, None, quiet)));
+        assert!(!suspects(&case(true, Some(SOON), quiet)));
+        assert!(!suspects(&case(false, Some(SOON), quiet)));
+    }
+
+    #[test]
+    fn an_idle_connection_reset_later_is_not_a_failure() {
+        assert!(!suspects(&case(true, None, reset_after(NO_RESPONSE))));
+        assert!(suspects(&case(
+            true,
+            None,
+            reset_after(NO_RESPONSE - Duration::from_millis(1))
+        )));
+    }
+
+    #[test]
+    fn a_plain_request_reset_after_a_long_wait_is_not_a_failure() {
+        assert!(!suspects(&case(
+            false,
+            Some(NO_RESPONSE),
+            reset_after(NO_RESPONSE)
+        )));
+    }
+
+    #[test]
+    fn a_request_already_judged_overdue_is_not_reported_again() {
+        let members = cands(&names(&["a", "b"]), &[20, 60]);
+        let actions = end(
+            &case(true, Some(NO_RESPONSE), reset_after(SOON)),
+            |state, t0| {
+                let judged = state
+                    .pick(t0.after(NO_RESPONSE), None, &members.view(), None, true)
+                    .1;
+                let token = judged.arbitrate.expect("the overdue request").token;
+                state.arbitrated(t0.after(NO_RESPONSE), token, false, false);
+            },
+        );
+        assert_eq!(actions.arbitrate, None);
+    }
+
+    #[test]
+    fn a_flow_from_before_the_network_changed_is_not_blamed() {
+        let actions = end(&case(false, None, reset_after(SOON)), |state, t0| {
+            state.reset_network(t0);
+        });
+        assert_eq!(actions.arbitrate, None);
+    }
+
+    #[test]
+    fn a_booked_reset_demotes_the_member_for_the_site_only() {
+        let state = state();
+        let members = cands(&names(&["a", "b"]), &[20, 60]);
+        let t0 = base();
+        assert_eq!(pick(&state, t0, Some("x.org"), &members), 0);
+        let (node, site): (Arc<str>, Arc<str>) = (Arc::from("a"), Arc::from("x.org"));
+        let flow = FlowRef {
+            id: state.flows.fetch_add(1, Ordering::Relaxed),
+            node: &node,
+            site: &site,
+            tls: true,
+            upload_at: None,
+        };
+        let actions = state.flow_ended(&flow, t0, false, &reset_after(SOON));
+        let token = actions.arbitrate.unwrap().token;
+        assert_eq!(pick(&state, t0, Some("x.org"), &members), 0);
+        state.arbitrated(t0, token, true, true);
+        assert_eq!(pick(&state, t0, Some("x.org"), &members), 1);
+        assert_eq!(pick(&state, t0, Some("y.org"), &members), 0);
+    }
 }

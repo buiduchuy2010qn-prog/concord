@@ -476,7 +476,11 @@ impl Engine {
             }
             self.warnings.store(Arc::new(warnings));
             self.selected_file.install(selected, &outbounds);
+            let refuses_all = applied.fell_back;
             self.install_committed_state(&mut state, &runtime, applied);
+            if refuses_all {
+                self.close_all_connections();
+            }
             self.watchdog.start(watchdog);
             self.publish_change(&mut seq, origin, Change::Applied);
             drop(seq);

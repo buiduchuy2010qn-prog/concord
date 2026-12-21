@@ -20,6 +20,7 @@
       "keep-alive-interval",
       "disable-keep-alive",
       "global-ua",
+      "etag-support",
       "proxies",
       "proxy-groups",
       "proxy-providers",
@@ -80,8 +81,7 @@
     "inert": [
       "geodata-mode",
       "geodata-loader",
-      "geosite-matcher",
-      "etag-support"
+      "geosite-matcher"
     ],
     "defaults": {
       "port": 0,
@@ -111,6 +111,7 @@
       "tcp-concurrent": false,
       "find-process-mode": "strict",
       "global-ua": "clash.meta/1.10.0",
+      "etag-support": true,
       "keep-alive-idle": 0,
       "keep-alive-interval": 0,
       "disable-keep-alive": false,
@@ -154,7 +155,6 @@
       "direct-nameserver-follow-policy",
       "use-hosts",
       "use-system-hosts",
-      "append-system",
       "respect-rules",
       "fake-ip-range",
       "fake-ip-filter",

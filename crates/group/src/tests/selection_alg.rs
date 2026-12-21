@@ -226,7 +226,7 @@ proxy-groups:
     let rig = Rig::new(&yaml);
     let chain_p0: Vec<Arc<str>> = vec![Arc::from("p0"), Arc::from("s"), Arc::from("o")];
     rig.out
-        .smart_dial_succeeded(&chain_p0, Duration::from_millis(200));
+        .smart_dial_succeeded(&chain_p0, None, Duration::from_millis(200));
 
     rig.out.group("s").unwrap().health_watch().notify();
     let _ = take_table_builds();
@@ -820,6 +820,7 @@ proxy-groups:
     let err = io::Error::new(io::ErrorKind::TimedOut, "timed out");
     for _ in 0..3 {
         rig.out.smart_dial_failed(
+            rig.out.network_epoch(),
             &chain_sa,
             Some("site-a.test"),
             &err,
@@ -827,6 +828,7 @@ proxy-groups:
             true,
         );
         rig.out.smart_dial_failed(
+            rig.out.network_epoch(),
             &chain_sa,
             Some("site-b.test"),
             &err,
@@ -1121,6 +1123,7 @@ proxy-groups:
     for rig in both {
         for _ in 0..3 {
             rig.out.smart_dial_failed(
+                rig.out.network_epoch(),
                 &chain_sa,
                 Some("site-a.test"),
                 &err,
@@ -1128,6 +1131,7 @@ proxy-groups:
                 true,
             );
             rig.out.smart_dial_failed(
+                rig.out.network_epoch(),
                 &chain_sa,
                 Some("site-b.test"),
                 &err,

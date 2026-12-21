@@ -4,8 +4,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use bytes::{Bytes, BytesMut};
 use concord_common::{
     Address, BoxStream, CoreError, DialCx, Outbound, OutboundInfo, OutboundKind, PacketSession,
+    PeekedStream,
 };
 use concord_config::proxy::{HttpProxyOpts, ProxyDef};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -15,9 +17,20 @@ use crate::link::simple_link;
 use crate::node::{Link, info_for};
 
 const MAX_HEAD: usize = 10 << 20;
+const READ_CHUNK: usize = 4096;
 
 fn fail(message: impl Into<String>) -> io::Error {
     io::Error::other(message.into())
+}
+
+fn head_end(buf: &[u8], from: usize) -> Option<usize> {
+    (from..buf.len())
+        .filter(|&at| buf.get(at) == Some(&b'\n'))
+        .map(|at| at + 1)
+        .find(|&end| {
+            let head = buf.get(..end).unwrap_or_default();
+            head.ends_with(b"\r\n\r\n") || head.ends_with(b"\n\n")
+        })
 }
 
 pub(crate) async fn connect_handshake<S: AsyncRead + AsyncWrite + Unpin>(
@@ -25,7 +38,7 @@ pub(crate) async fn connect_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     target: &Address,
     auth: Option<(&str, &str)>,
     extra: &[(String, String)],
-) -> io::Result<()> {
+) -> io::Result<Bytes> {
     let authority = target.to_string();
     let mut headers: Vec<(String, String)> = vec![
         ("Host".into(), authority.clone()),
@@ -54,16 +67,24 @@ pub(crate) async fn connect_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     io.write_all(request.as_bytes()).await?;
     io.flush().await?;
 
-    let mut head = Vec::with_capacity(256);
-    let mut byte = [0u8; 1];
-    while !head.ends_with(b"\r\n\r\n") && !head.ends_with(b"\n\n") {
-        if head.len() >= MAX_HEAD {
+    let mut buf = BytesMut::with_capacity(READ_CHUNK);
+    let mut scanned = 0;
+    let end = loop {
+        let window = buf.len().min(MAX_HEAD);
+        if let Some(end) = head_end(buf.get(..window).unwrap_or_default(), scanned) {
+            break end;
+        }
+        if window == MAX_HEAD {
             return Err(fail("http proxy response header too large"));
         }
-        io.read_exact(&mut byte).await?;
-        head.push(byte[0]);
-    }
-    let line = head
+        scanned = window;
+        buf.reserve(READ_CHUNK);
+        if io.read_buf(&mut buf).await? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+    };
+    let head = buf.split_to(end);
+    let line = head[..]
         .split(|b| *b == b'\n')
         .next()
         .map(String::from_utf8_lossy)
@@ -75,7 +96,7 @@ pub(crate) async fn connect_handshake<S: AsyncRead + AsyncWrite + Unpin>(
         .and_then(|code| code.parse().ok())
         .ok_or_else(|| fail("malformed HTTP response"))?;
     match code {
-        200 => Ok(()),
+        200 => Ok(buf.freeze()),
         407 => Err(fail("HTTP need auth")),
         405 => Err(fail("CONNECT method not allowed by proxy")),
         500.. => Err(CoreError::TargetRefused(line.trim_end().to_string()).into()),
@@ -101,8 +122,11 @@ impl Outbound for HttpProxy {
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         let mut stream = self.link.open(cx).await?;
         let auth = self.auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));
-        connect_handshake(&mut stream, dst, auth, &self.headers).await?;
-        Ok(stream)
+        let early = connect_handshake(&mut stream, dst, auth, &self.headers).await?;
+        if early.is_empty() {
+            return Ok(stream);
+        }
+        Ok(Box::new(PeekedStream::new(early, stream)))
     }
 
     async fn associate(
@@ -165,7 +189,7 @@ mod tests {
             ("X-Extra".to_string(), "1".to_string()),
             ("User-Agent".into(), "ua".into()),
         ];
-        connect_handshake(
+        let early = connect_handshake(
             &mut near,
             &Address::new("example.com", 443),
             Some(("u", "p")),
@@ -179,8 +203,9 @@ mod tests {
         assert!(request.contains("User-Agent: ua\r\n"));
         assert!(request.contains("X-Extra: 1\r\n"));
         assert!(request.contains("Proxy-Authorization: Basic dTpw\r\n"));
+        let mut tunnel = PeekedStream::new(early, near);
         let mut rest = [0u8; 6];
-        near.read_exact(&mut rest).await.unwrap();
+        tunnel.read_exact(&mut rest).await.unwrap();
         assert_eq!(&rest, b"tunnel");
     }
 

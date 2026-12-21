@@ -330,6 +330,7 @@ fn test_runtime_joined(
             factory: Arc::new(StaticFactory(outbound)),
             extra_builtins,
             tasks: Tasks::current(Default::default(), Default::default()),
+            etag_support: true,
         },
     )
     .unwrap();
@@ -353,6 +354,7 @@ fn test_runtime_joined(
             mode: TunnelMode::Direct,
             ..Default::default()
         },
+        refuse_all: false,
     });
     tunnel.install(runtime.clone());
     tunnel.set_status(TunnelStatus::Running);
@@ -3070,4 +3072,172 @@ async fn a_wire_is_closed_when_opening_the_reply_unwinds() {
     assert!(wire.closed.load(Ordering::Relaxed));
     assert!(inner.nat.slots.is_empty());
     assert!(inner.table.is_empty());
+}
+
+/// Fails each association once it is released. A test of the member is noted and never answered.
+struct Unassociable {
+    direct: Arc<GateOutbound>,
+    error: fn() -> io::Error,
+    entered: Notify,
+    release: Notify,
+    tested: Notify,
+}
+
+#[async_trait]
+impl Outbound for Unassociable {
+    fn info(&self) -> &OutboundInfo {
+        self.direct.info()
+    }
+
+    async fn connect(&self, _: &DialCx<'_>, _: &Address) -> io::Result<BoxStream> {
+        self.tested.notify_one();
+        std::future::pending().await
+    }
+
+    async fn associate(&self, _: &DialCx<'_>, _: &Address) -> io::Result<Arc<dyn PacketSession>> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        Err((self.error)())
+    }
+}
+
+#[derive(Default)]
+struct Associations {
+    count: usize,
+    options: &'static str,
+    network_changes: bool,
+    awaits_a_test: bool,
+}
+
+async fn choices_as_associations_fail(error: fn() -> io::Error) -> Vec<String> {
+    let five = Associations {
+        count: 5,
+        ..Default::default()
+    };
+    choices_as(error, five).await
+}
+
+async fn choices_as(error: fn() -> io::Error, run: Associations) -> Vec<String> {
+    let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
+    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
+    let inner = tunnel.inner().clone();
+    tunnel.set_status(TunnelStatus::Running);
+    let outbound = Arc::new(Unassociable {
+        direct: GateOutbound::direct(false),
+        error,
+        entered: Notify::new(),
+        release: Notify::new(),
+        tested: Notify::new(),
+    });
+    let runtime = test_runtime_with_profile(
+        &tunnel,
+        &inner,
+        outbound.clone(),
+        Dispatcher::new(DispatcherConfig::default()),
+        profile_of(&format!(
+            "proxy-groups:
+  - {{name: backup, type: select, proxies: [DIRECT]}}
+  - {{name: s, type: smart, proxies: [DIRECT, backup], url: 'http://probe.test/'{}}}
+rules: ['MATCH,s']",
+            run.options
+        )),
+    );
+    tunnel.set_live(Default::default());
+    let group = runtime.outbounds.group("s").unwrap();
+    let live = runtime.live();
+    let mut state = crate::tcp::inner_flow(&Address::new("203.0.113.8", 53), Network::Udp, None);
+    let mut decision = crate::tcp::route_traced(&runtime, &mut state, &live)
+        .await
+        .unwrap();
+    assert!(
+        runtime.outbounds.has_smart(&decision.chain),
+        "{:?}",
+        decision.chain
+    );
+    let (target, via) = crate::target::datagram_target(&runtime, &state, &mut decision, far_off())
+        .await
+        .unwrap();
+    let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
+    let spec = SessionSpec {
+        state: &state,
+        conn: 0,
+        decision: &decision,
+        live: &live,
+        reply: &reply,
+        scope: None,
+        target,
+        via,
+        closes: inner.table.closes(),
+        deadline: far_off(),
+    };
+    let mut choices = Vec::new();
+    for _ in 0..run.count {
+        let (result, ()) = tokio::join!(
+            super::session::session_for(&inner, &runtime, &spec),
+            async {
+                outbound.entered.notified().await;
+                if run.network_changes {
+                    runtime.outbounds.network_changed();
+                }
+                outbound.release.notify_one();
+            }
+        );
+        assert!(result.is_err());
+        choices.push(group.now(&state.meta));
+    }
+    if run.awaits_a_test {
+        timeout(Duration::from_secs(5), outbound.tested.notified())
+            .await
+            .expect("the failures asked for no test of the member");
+    }
+    choices
+}
+
+#[tokio::test]
+async fn refused_udp_associations_eject_the_smart_member() {
+    assert_eq!(
+        choices_as_associations_fail(|| io::ErrorKind::ConnectionRefused.into()).await,
+        ["DIRECT", "DIRECT", "DIRECT", "DIRECT", "backup"]
+    );
+}
+
+#[tokio::test]
+async fn an_uncorroborated_udp_association_failure_waits_for_a_test() {
+    let five = Associations {
+        count: 5,
+        awaits_a_test: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        choices_as(|| io::ErrorKind::TimedOut.into(), five).await,
+        ["DIRECT"; 5]
+    );
+}
+
+#[tokio::test]
+async fn a_udp_association_refused_after_the_network_changed_is_not_booked() {
+    for (network_changes, expected) in [(false, "backup"), (true, "DIRECT")] {
+        let once = Associations {
+            count: 1,
+            options: ", max-failed-times: 1",
+            network_changes,
+            ..Default::default()
+        };
+        assert_eq!(
+            choices_as(|| io::ErrorKind::ConnectionRefused.into(), once).await,
+            [expected],
+            "{network_changes}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_from_the_udp_target_is_not_the_members_failure() {
+    assert_eq!(
+        choices_as_associations_fail(|| {
+            io::Error::other(concord_common::CoreError::TargetRefused("refused".into()))
+        })
+        .await,
+        ["DIRECT"; 5]
+    );
 }

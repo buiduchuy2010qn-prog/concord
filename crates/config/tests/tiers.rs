@@ -48,6 +48,7 @@ const SAMPLES: &[(&str, &str)] = &[
     ("keep-alive-interval", "keep-alive-interval: 10"),
     ("disable-keep-alive", "disable-keep-alive: true"),
     ("global-ua", "global-ua: sample/1.0"),
+    ("etag-support", "etag-support: false"),
     ("geo-auto-update", "geo-auto-update: true"),
     ("geo-update-interval", "geo-update-interval: 48"),
     ("memory-watchdog", "memory-watchdog: true"),
@@ -110,7 +111,6 @@ const SAMPLES: &[(&str, &str)] = &[
     ),
     ("dns.use-hosts", "dns: {use-hosts: false}"),
     ("dns.use-system-hosts", "dns: {use-system-hosts: false}"),
-    ("dns.append-system", "dns: {append-system: true}"),
     (
         "dns.respect-rules",
         "dns: {respect-rules: true, proxy-server-nameserver: [\"8.8.8.8\"]}",

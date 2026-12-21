@@ -6,6 +6,7 @@ use dashmap::mapref::entry::Entry;
 use super::recv::start_receiving;
 use super::*;
 use crate::runtime::LiveOptions;
+use crate::smart::Before;
 use crate::target::Via;
 
 pub(super) struct SessionSpec<'a> {
@@ -86,11 +87,12 @@ pub(super) async fn session_for(
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?;
     };
+    let (started, before) = (Instant::now(), Before::now(inner, &runtime.outbounds));
     let associated = match associate(inner, runtime, spec).await {
         Ok(session) => session,
         Err(AssociateError::PreDial(err)) => return Err(err),
         Err(AssociateError::Dial(err)) => {
-            report_dial_failed(inner, runtime, spec, &err);
+            report_dial_failed(inner, runtime, spec, &err, started, before);
             return Err(err);
         }
     };
@@ -241,8 +243,22 @@ pub(super) async fn associate(
     Ok(session)
 }
 
-fn report_dial_failed(inner: &Inner, runtime: &Runtime, spec: &SessionSpec<'_>, err: &io::Error) {
+fn report_dial_failed(
+    inner: &Inner,
+    runtime: &Runtime,
+    spec: &SessionSpec<'_>,
+    err: &io::Error,
+    started: Instant,
+    before: Before,
+) {
     let (state, decision) = (spec.state, spec.decision);
+    before.report_to_smart(
+        inner,
+        &runtime.outbounds,
+        &decision.chain,
+        err,
+        started.elapsed(),
+    );
     runtime.outbounds.note_dial_failed(
         &decision.chain,
         decision.leaf.info().kind,

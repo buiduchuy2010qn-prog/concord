@@ -51,6 +51,8 @@ pub(crate) struct HelloParams<'a> {
     pub alpn: HelloAlpn<'a>,
     pub random: &'a [u8; 32],
     pub x25519_public: &'a [u8; 32],
+    /// The X25519 half of the hybrid share; `None` repeats `x25519_public`.
+    pub hybrid_x25519_public: Option<&'a [u8; 32]>,
     pub mlkem_encapsulation_key: Option<&'a [u8]>,
 }
 
@@ -202,14 +204,15 @@ fn encode_key_share(
                 put_u16(&mut shares, 1);
                 shares.push(0);
             }
-            KeyShareKind::X25519MlKem768 => {
+            KeyShareKind::X25519MlKem768 | KeyShareKind::X25519MlKem768OwnKey => {
                 let Some(encapsulation) = params.mlkem_encapsulation_key else {
                     continue;
                 };
                 put_u16(&mut shares, GROUP_X25519_MLKEM768);
                 put_len16(&mut shares, encapsulation.len() + 32)?;
                 shares.extend_from_slice(encapsulation);
-                shares.extend_from_slice(params.x25519_public);
+                shares
+                    .extend_from_slice(params.hybrid_x25519_public.unwrap_or(params.x25519_public));
             }
             KeyShareKind::X25519 => {
                 put_u16(&mut shares, GROUP_X25519);
@@ -487,6 +490,7 @@ mod tests {
                     alpn: HelloAlpn::Standard(&[]),
                     random: &random,
                     x25519_public: &x25519,
+                    hybrid_x25519_public: None,
                     mlkem_encapsulation_key: Some(&ek),
                 },
             ),
@@ -498,6 +502,7 @@ mod tests {
                     alpn: HelloAlpn::Standard(&[]),
                     random: &random,
                     x25519_public: &x25519,
+                    hybrid_x25519_public: None,
                     mlkem_encapsulation_key: None,
                 },
             ),
@@ -509,6 +514,7 @@ mod tests {
                     alpn: HelloAlpn::Standard(&custom_alpn),
                     random: &random,
                     x25519_public: &x25519,
+                    hybrid_x25519_public: None,
                     mlkem_encapsulation_key: None,
                 },
             ),
@@ -520,6 +526,7 @@ mod tests {
                     alpn: HelloAlpn::Jls(&h2_alpn),
                     random: &random,
                     x25519_public: &x25519,
+                    hybrid_x25519_public: None,
                     mlkem_encapsulation_key: Some(&ek),
                 },
             ),
@@ -531,6 +538,7 @@ mod tests {
                     alpn: HelloAlpn::Jls(&h1_alpn),
                     random: &random,
                     x25519_public: &x25519,
+                    hybrid_x25519_public: None,
                     mlkem_encapsulation_key: Some(&ek),
                 },
             ),
@@ -542,6 +550,7 @@ mod tests {
                     alpn: HelloAlpn::Jls(&[]),
                     random: &random,
                     x25519_public: &x25519,
+                    hybrid_x25519_public: None,
                     mlkem_encapsulation_key: Some(&ek),
                 },
             ),
@@ -553,28 +562,31 @@ mod tests {
                     alpn: HelloAlpn::Standard(&[]),
                     random: &random,
                     x25519_public: &x25519,
+                    hybrid_x25519_public: None,
                     mlkem_encapsulation_key: None,
                 },
             ),
             (
-                "firefox",
-                ClientFingerprint::Firefox.spec().unwrap(),
+                "firefox120",
+                ClientFingerprint::Firefox120.spec().unwrap(),
                 HelloParams {
                     server_name: Some("example.com"),
                     alpn: HelloAlpn::Standard(&[]),
                     random: &random,
                     x25519_public: &x25519,
+                    hybrid_x25519_public: None,
                     mlkem_encapsulation_key: None,
                 },
             ),
             (
-                "safari",
-                ClientFingerprint::Safari.spec().unwrap(),
+                "safari16",
+                ClientFingerprint::Safari16.spec().unwrap(),
                 HelloParams {
                     server_name: Some("example.com"),
                     alpn: HelloAlpn::Standard(&[]),
                     random: &random,
                     x25519_public: &x25519,
+                    hybrid_x25519_public: None,
                     mlkem_encapsulation_key: None,
                 },
             ),
@@ -586,6 +598,7 @@ mod tests {
                     alpn: HelloAlpn::Standard(&[]),
                     random: &random,
                     x25519_public: &x25519,
+                    hybrid_x25519_public: None,
                     mlkem_encapsulation_key: None,
                 },
             ),
@@ -597,6 +610,7 @@ mod tests {
                     alpn: HelloAlpn::Standard(&[]),
                     random: &random,
                     x25519_public: &x25519,
+                    hybrid_x25519_public: None,
                     mlkem_encapsulation_key: None,
                 },
             ),
@@ -608,6 +622,7 @@ mod tests {
                     alpn: HelloAlpn::Standard(&[]),
                     random: &random,
                     x25519_public: &x25519,
+                    hybrid_x25519_public: None,
                     mlkem_encapsulation_key: None,
                 },
             ),
@@ -619,6 +634,7 @@ mod tests {
                     alpn: HelloAlpn::Jls(&jls_alpn),
                     random: &random,
                     x25519_public: &x25519,
+                    hybrid_x25519_public: None,
                     mlkem_encapsulation_key: Some(&ek),
                 },
             ),
@@ -661,12 +677,12 @@ mod tests {
                 "77816ce6ea9269cf685675edabeb0935c9eaa817a6070cd59334df1a83eedae4",
             ),
             (
-                "firefox",
+                "firefox120",
                 654,
                 "e4857d8880a2603a442f05998415b41b8dc5cb052f479d747f1be572426fd726",
             ),
             (
-                "safari",
+                "safari16",
                 512,
                 "d682dc7f24dde59e506cd34c11ab3d8d1fecdbb95985369fed142b669b8a754f",
             ),
@@ -728,6 +744,7 @@ mod tests {
                     alpn: HelloAlpn::Standard(bad),
                     random: &random,
                     x25519_public: &x25519,
+                    hybrid_x25519_public: None,
                     mlkem_encapsulation_key: None,
                 },
                 &mut rng,

@@ -54,6 +54,7 @@ pub struct Runtime {
     /// routed by these.
     live: ArcSwap<LiveOptions>,
     pub(crate) owner_cache: OwnerCache,
+    refuse_all: bool,
 }
 
 pub struct Parts {
@@ -68,6 +69,8 @@ pub struct Parts {
     pub upstreams: DnsUpstreams,
     /// The options that come into force with the config.
     pub live: LiveOptions,
+    /// Whether every flow but the core's own is refused.
+    pub refuse_all: bool,
 }
 
 impl Runtime {
@@ -92,7 +95,13 @@ impl Runtime {
             upstreams: parts.upstreams,
             live: ArcSwap::from_pointee(parts.live),
             owner_cache: OwnerCache::default(),
+            refuse_all: parts.refuse_all,
         }
+    }
+
+    /// The core's own flows stay open: what the next config downloads goes through this one.
+    pub(crate) fn refuses(&self, kind: InboundKind) -> bool {
+        self.refuse_all && kind != InboundKind::Inner
     }
 
     pub(crate) fn live(&self) -> LiveOptions {

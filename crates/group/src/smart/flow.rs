@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use super::{Actions, SmartState, Stamp};
 
@@ -9,6 +10,9 @@ pub struct FlowEnd {
     /// The remote side reached EOF or an error first; `None` when unknown.
     pub remote_first: Option<bool>,
     pub cancelled: bool,
+    /// The flow ended on an error from the outbound's stream while the client's side was open, after being
+    /// relayed this long.
+    pub remote_failed: Option<Duration>,
 }
 
 /// One TCP flow through a smart group. After its first call each of `on_upload` and `on_download` is one
@@ -18,7 +22,7 @@ pub struct FlowTap {
     id: u64,
     node: Arc<str>,
     site: Arc<str>,
-    tls: bool,
+    pub(super) tls: bool,
     uploaded: AtomicBool,
     answered: AtomicBool,
     upload_at: OnceLock<Stamp>,
@@ -54,6 +58,11 @@ impl FlowTap {
         }
     }
 
+    pub(super) fn dial_succeeded(&self, now: Stamp, elapsed: Duration) -> bool {
+        self.state
+            .dial_succeeded(now, &self.node, Some((&self.site, self.id)), elapsed)
+    }
+
     pub fn on_upload(&self) {
         if self.uploaded.load(Ordering::Relaxed) {
             return;
@@ -66,7 +75,14 @@ impl FlowTap {
         if self.answered.load(Ordering::Relaxed) {
             return None;
         }
-        self.first_download()
+        self.first_download(self.upload_at.get())
+    }
+
+    pub(super) fn on_reported_download(&self) -> Option<Actions> {
+        if self.answered.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.first_download(None)
     }
 
     #[cold]
@@ -82,11 +98,13 @@ impl FlowTap {
     }
 
     #[cold]
-    fn first_download(&self) -> Option<Actions> {
+    fn first_download(&self, uploaded: Option<&Stamp>) -> Option<Actions> {
         if self.answered.swap(true, Ordering::Relaxed) {
             return None;
         }
-        Some(self.state.flow_answered(&self.flow(), Stamp::now()))
+        let now = Stamp::now();
+        let elapsed = uploaded.map(|at| now.since(at));
+        Some(self.state.flow_answered(&self.flow(), now, elapsed))
     }
 
     pub fn finish(mut self, end: FlowEnd) -> Actions {
@@ -113,13 +131,14 @@ impl FlowTap {
 
 impl Drop for FlowTap {
     fn drop(&mut self) {
-        if self.done {
+        if self.done || !*self.uploaded.get_mut() {
             return;
         }
         let actions = self.end(&FlowEnd {
             download: 0,
             remote_first: None,
             cancelled: true,
+            remote_failed: None,
         });
         self.state.stash(actions);
     }

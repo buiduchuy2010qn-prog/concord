@@ -31,6 +31,7 @@
   "tcp-concurrent": true,
   "find-process-mode": "always",
   "global-ua": "clash.meta/1.10.0",
+  "etag-support": true,
   "keep-alive-idle": 0,
   "keep-alive-interval": 15,
   "disable-keep-alive": false,

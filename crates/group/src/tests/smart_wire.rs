@@ -59,6 +59,7 @@ async fn a_refusing_target_moves_only_its_site() {
     assert_eq!(rig.leaf_at("s", "one.org"), "a");
     assert_eq!(rig.leaf_at("s", "two.org"), "a");
     rig.out.smart_dial_failed(
+        rig.out.network_epoch(),
         &chain(&["a", "s"]),
         Some("one.org"),
         &target_refused(),
@@ -77,6 +78,7 @@ async fn five_corroborated_timeouts_in_a_row_eject_the_node() {
     assert_eq!(rig.leaf_at("s", "one.org"), "a");
     for _ in 0..4 {
         rig.out.smart_dial_failed(
+            rig.out.network_epoch(),
             &chain(&["a", "s"]),
             None,
             &timed_out(),
@@ -86,6 +88,7 @@ async fn five_corroborated_timeouts_in_a_row_eject_the_node() {
     }
     assert_eq!(rig.leaf_at("s", "two.org"), "a");
     rig.out.smart_dial_failed(
+        rig.out.network_epoch(),
         &chain(&["a", "s"]),
         None,
         &timed_out(),
@@ -109,6 +112,7 @@ async fn refusals_behind_another_address_failure_are_booked_without_a_test() {
     );
     let fail = || {
         rig.out.smart_dial_failed(
+            rig.out.network_epoch(),
             &chain(&["a", "s"]),
             None,
             &joined,
@@ -144,8 +148,14 @@ async fn a_dial_error_that_says_nothing_about_the_node_counts_for_nothing() {
     ];
     for err in &ignored {
         for _ in 0..6 {
-            rig.out
-                .smart_dial_failed(&chain(&["a", "s"]), None, err, Duration::from_secs(5), true);
+            rig.out.smart_dial_failed(
+                rig.out.network_epoch(),
+                &chain(&["a", "s"]),
+                None,
+                err,
+                Duration::from_secs(5),
+                true,
+            );
         }
     }
     assert_eq!(rig.leaf_at("s", "two.org"), "a");
@@ -159,13 +169,15 @@ async fn a_tls_flow_the_remote_closed_first_without_a_byte_demotes_the_node_for_
     let site: Arc<str> = Arc::from("one.org");
     let flow = rig
         .out
-        .smart_flow(&chain(&["a", "s"]), &site, true)
-        .expect("the chain has a smart group");
+        .smart_flow(&chain(&["a", "s"]), &site)
+        .expect("the chain has a smart group")
+        .with_tls(true);
     flow.on_upload();
     flow.finish(FlowEnd {
         download: 0,
         remote_first: Some(true),
         cancelled: false,
+        remote_failed: None,
     });
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_ne!(rig.leaf_at("s", "one.org"), "a");
@@ -179,20 +191,22 @@ async fn a_flow_that_got_its_bytes_demotes_nothing() {
     let site: Arc<str> = Arc::from("one.org");
     let flow = rig
         .out
-        .smart_flow(&chain(&["a", "s"]), &site, true)
-        .expect("the chain has a smart group");
+        .smart_flow(&chain(&["a", "s"]), &site)
+        .expect("the chain has a smart group")
+        .with_tls(true);
     flow.on_upload();
     flow.on_download();
     flow.finish(FlowEnd {
         download: 100,
         remote_first: Some(true),
         cancelled: false,
+        remote_failed: None,
     });
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(rig.leaf_at("s", "one.org"), "a");
     assert!(
         rig.out
-            .smart_flow(&chain(&["a", "DIRECT"]), &site, true)
+            .smart_flow(&chain(&["a", "DIRECT"]), &site)
             .is_none()
     );
 }
@@ -271,10 +285,11 @@ async fn a_redial_budget_waits_for_a_connect_sample_and_is_at_least_a_second() {
     assert_eq!(budget(&rig, &on_a, &tried), None);
     assert_eq!(budget(&rig, &chain(&["a", "DIRECT"]), &tried), None);
     rig.out
-        .smart_dial_succeeded(&on_a, Duration::from_millis(200));
+        .smart_dial_succeeded(&on_a, None, Duration::from_millis(200));
     assert_eq!(budget(&rig, &on_a, &tried), Some(Duration::from_secs(1)));
     for _ in 0..3 {
-        rig.out.smart_dial_succeeded(&on_a, Duration::from_secs(4));
+        rig.out
+            .smart_dial_succeeded(&on_a, None, Duration::from_secs(4));
     }
     let slow = budget(&rig, &on_a, &tried).expect("a sample exists");
     assert!(slow > Duration::from_secs(4), "{slow:?}");
@@ -286,7 +301,7 @@ async fn the_last_member_left_and_a_pinned_group_get_no_budget() {
     let rig = Rig::new(&config());
     let on_a = chain(&["a", "s"]);
     rig.out
-        .smart_dial_succeeded(&on_a, Duration::from_millis(200));
+        .smart_dial_succeeded(&on_a, None, Duration::from_millis(200));
     assert!(budget(&rig, &on_a, &chain(&["a", "b"])).is_some());
     assert_eq!(
         budget(&rig, &on_a, &chain(&["c", "b", "a"])),
@@ -303,9 +318,10 @@ async fn an_ejected_member_left_untried_does_not_cut_an_attempt_short() {
     let rig = Rig::new(&config());
     let on_a = chain(&["a", "s"]);
     rig.out
-        .smart_dial_succeeded(&on_a, Duration::from_millis(200));
+        .smart_dial_succeeded(&on_a, None, Duration::from_millis(200));
     for _ in 0..5 {
         rig.out.smart_dial_failed(
+            rig.out.network_epoch(),
             &chain(&["b", "s"]),
             None,
             &timed_out(),
@@ -418,16 +434,16 @@ async fn a_test_round_begun_before_a_network_change_books_nothing() {
     assert_eq!(rig.leaf_at("s", "one.org"), "a");
     let [a, b, c] = ["a", "b", "c"].map(|name| rig.out.node(name).unwrap());
     let results = [(&a, false), (&b, true), (&c, true)];
-    let before = rig.out.smart_epochs();
+    let before = rig.out.shared.network.current();
     rig.out.network_changed();
     tokio::time::sleep(Duration::from_secs(1)).await;
     for _ in 0..5 {
-        rig.out.feed_smart(&key(TEST_URL), &results, &before);
+        rig.out.feed_smart(&key(TEST_URL), &results, before);
     }
     assert_eq!(rig.leaf_at("s", "two.org"), "a");
-    let now = rig.out.smart_epochs();
+    let now = rig.out.shared.network.current();
     for _ in 0..5 {
-        rig.out.feed_smart(&key(TEST_URL), &results, &now);
+        rig.out.feed_smart(&key(TEST_URL), &results, now);
     }
     assert_ne!(rig.leaf_at("s", "three.org"), "a");
 }

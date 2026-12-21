@@ -459,15 +459,18 @@ pub(crate) async fn build(
     let globals = Globals::of(&profile, options, &trust, mesh_claims);
 
     let store = Arc::new(RuleSetStore::new());
-    let rule_providers = Arc::new(RuleProviders::new(
-        &profile.rule_providers,
-        &store,
-        &shared.geo,
-        home.clone(),
-        shared.fetcher.clone(),
-        shared.events.clone(),
-        shared.route.clone(),
-    )?);
+    let rule_providers = Arc::new(
+        RuleProviders::new(
+            &profile.rule_providers,
+            &store,
+            &shared.geo,
+            home.clone(),
+            shared.fetcher.clone(),
+            shared.events.clone(),
+            shared.route.clone(),
+        )?
+        .with_etag_support(profile.general.etag_support),
+    );
     if let Some(previous) = shared.rule_providers.load().as_deref() {
         carry_rule_sets(&rule_providers, previous);
     }
@@ -517,6 +520,7 @@ pub(crate) async fn build(
             find_process_mode: profile.general.find_process_mode,
             ..LiveOptions::default()
         },
+        refuse_all: profile.refuse_all,
     });
     #[cfg(feature = "server")]
     let (inbounds, carried) =
@@ -535,7 +539,7 @@ pub(crate) async fn build(
         dns_listen_mark: profile.dns.listen_routing_mark,
         store_fake_ip: profile.store_fake_ip,
         sniffing: profile.sniffer.enable,
-        fell_back: false,
+        fell_back: profile.refuse_all,
         tun: profile.tun,
         ntp: profile.ntp,
         general: profile.general,
@@ -699,6 +703,7 @@ async fn build_outbounds(
         tasks: ctx.tasks.clone(),
         factory: Arc::new(ProxyFactory::new(ctx, capabilities())),
         extra_builtins,
+        etag_support: profile.general.etag_support,
     };
     tokio::task::spawn_blocking(move || {
         let outbounds = Outbounds::build(&mut profile, deps)?;

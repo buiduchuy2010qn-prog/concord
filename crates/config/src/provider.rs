@@ -221,7 +221,7 @@ fn parse_override(f: &mut Fields<'_>) -> Result<OverrideDef> {
         let pattern = e.req_string("pattern")?;
         let target = e.req_string("target")?;
         e.finish()?;
-        let matcher = filter::compile_pattern(&pattern, false)?;
+        let matcher = filter::compile_as_written(&pattern, false)?;
         let replacement = matcher.compile_replacement(&target);
         def.proxy_name.push(NameRewrite {
             pattern,
@@ -662,6 +662,18 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.message(), "'payload' is not a slice");
+    }
+
+    #[test]
+    fn name_rewrites_require_exact_match_spans() {
+        let rewrite = json!([{"pattern": r"[\d-.]$", "target": "x"}]);
+        assert!(
+            read_proxy_provider(
+                "p",
+                map(json!({"type": "file", "path": "a", "override": {"proxy-name": rewrite}})),
+            )
+            .is_err()
+        );
     }
 
     #[test]

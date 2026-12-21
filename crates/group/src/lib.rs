@@ -34,8 +34,9 @@ pub use deps::{
 };
 pub use error::{FetchError, FetchErrorKind, GroupError, ProviderError};
 pub use fetch::{
-    CacheGate, CacheGuard, FetchHead, FetchRequest, Fetcher, Payload, Spilled, SpilledReader,
-    commit_cache, download_spilled, is_stale, warn_unusable_cache, with_cache_gate,
+    CacheGate, CacheGuard, FetchHead, FetchRequest, Fetcher, Payload, Response, Revalidation,
+    Spilled, SpilledReader, commit_cache, confine_source, download_spilled, is_stale,
+    warn_unusable_cache, with_cache_gate,
 };
 pub use group::{Emptiness, Group, Members, Pick, Policy, Touch};
 pub use health::{DelayRecord, HealthSnapshot, NodeHealth, Outcome, StatusRanges, UrlHealth};

@@ -97,7 +97,7 @@ impl DelayTest {
                 }
             }
         }
-        let epochs = outbounds.smart_epochs();
+        let epoch = outbounds.shared.network.current();
         let outcome = outbounds
             .url_test_node(
                 &node,
@@ -107,15 +107,19 @@ impl DelayTest {
                 history,
             )
             .await;
-        let answer = answered(&node, &self.url, outcome);
-        outbounds.feed_smart(&self.url, &[(&node, answer)], &epochs);
-        outbounds.shared.request_refresh();
-        result.value = outcome.value();
+        if let Some(outcome) = outcome {
+            let answer = answered(&node, &self.url, outcome);
+            outbounds.feed_smart(&self.url, &[(&node, answer)], epoch);
+            outbounds.shared.request_refresh();
+            result.value = outcome.value();
+        }
         result
     }
 }
 
 impl Outbounds {
+    /// `None` when the network changed under the test: its result describes the network left
+    /// behind, so it is neither recorded nor announced.
     pub(crate) async fn url_test_node(
         &self,
         node: &Node,
@@ -123,25 +127,35 @@ impl Outbounds {
         expected: &StatusRanges,
         timeout: Duration,
         history: History,
-    ) -> Outcome {
+    ) -> Option<Outcome> {
+        let epoch = self.shared.network.current();
+        let deadline = Instant::now() + timeout;
         let (record, outcome) =
-            match tokio::time::timeout(timeout, self.probe(node, url, expected, timeout)).await {
+            match tokio::time::timeout_at(deadline, self.probe(node, url, expected, timeout)).await
+            {
                 Ok(Ok((delay, matched))) => (
                     ProbeResult::Completed { delay, matched },
                     Outcome::Millis(delay),
                 ),
-                Ok(Err(_)) => (ProbeResult::Failed, Outcome::Failed),
-                Err(_) => (ProbeResult::Failed, Outcome::TimedOut),
+                Ok(Err(_)) if Instant::now() < deadline => (ProbeResult::Failed, Outcome::Failed),
+                Ok(Err(_)) | Err(_) => (ProbeResult::Failed, Outcome::TimedOut),
             };
-        node.health().record(history, url, record);
-        self.shared.emit(|| {
+        let events = &self.shared.events;
+        let event = events.enabled().then(|| {
             CoreEvent::Delay(DelayResult {
                 url: url.to_string(),
                 name: node.name().to_string(),
                 value: outcome.value(),
             })
         });
-        outcome
+        let notify = self.shared.network.publish_on(epoch, || {
+            node.health().record(history, url, record);
+            event.map(|event| events.enqueue(event))
+        })?;
+        if let Some(notify) = notify {
+            notify();
+        }
+        Some(outcome)
     }
 
     async fn probe(
@@ -250,11 +264,12 @@ impl Outbounds {
         tracing::error!("delay test: {name:?} is not part of the applied config");
     }
 
-    pub(crate) async fn run_round(&self, check: &Check, version: u32, nodes: Vec<Node>) {
+    /// Returns the network epoch the round ran on.
+    pub(crate) async fn run_round(&self, check: &Check, version: u32, nodes: Vec<Node>) -> u64 {
         let timeout = check
             .timeout()
             .unwrap_or_else(|| self.shared.default_timeout());
-        let epochs = self.smart_epochs();
+        let epoch = self.shared.network.current();
         for row in check.plan() {
             let (url, expected) = (&row.url, &row.expected);
             let selected = nodes.iter().filter(|node| row.matches(node.name()));
@@ -267,14 +282,17 @@ impl Outbounds {
                             let outcome = self
                                 .url_test_node(node, url, expected, timeout, History::Configured)
                                 .await;
-                            lock(results).push((node, answered(node, url, outcome)));
+                            if let Some(outcome) = outcome {
+                                lock(results).push((node, answered(node, url, outcome)));
+                            }
                         }
                     }
                 })
                 .await;
             let results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
-            self.feed_smart(url, &results, &epochs);
+            self.feed_smart(url, &results, epoch);
         }
         self.shared.request_refresh();
+        epoch
     }
 }

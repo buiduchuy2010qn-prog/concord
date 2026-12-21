@@ -89,8 +89,14 @@ impl Outbounds {
         self.smart_on(chain).next().is_some()
     }
 
+    pub fn network_epoch(&self) -> u64 {
+        self.shared.network.current()
+    }
+
+    /// `epoch` is the network the dial began on; a failure that outlived it is dropped.
     pub fn smart_dial_failed(
         &self,
+        epoch: u64,
         chain: &[Arc<str>],
         site: Option<&str>,
         err: &io::Error,
@@ -101,53 +107,60 @@ impl Outbounds {
             return;
         };
         let now = Stamp::now();
-        for on in self.smart_on(chain) {
-            let actions =
-                on.owner
-                    .state()
-                    .dial_failed(now, on.member, site, kind, elapsed, corroborated);
-            run(on.group, actions);
+        let booked = self.shared.network.publish_on(epoch, || {
+            self.smart_on(chain)
+                .map(|on| {
+                    let state = on.owner.state();
+                    let actions =
+                        state.dial_failed(now, on.member, site, kind, elapsed, corroborated);
+                    (on.group, actions)
+                })
+                .collect::<Vec<_>>()
+        });
+        for (group, actions) in booked.into_iter().flatten() {
+            run(group, actions);
         }
     }
 
-    pub fn smart_dial_succeeded(&self, chain: &[Arc<str>], elapsed: Duration) {
+    pub fn smart_dial_succeeded(
+        &self,
+        chain: &[Arc<str>],
+        flow: Option<&SmartFlow>,
+        elapsed: Duration,
+    ) {
         let now = Stamp::now();
+        if let Some(flow) = flow {
+            flow.dial_succeeded(now, elapsed);
+            return;
+        }
         for on in self.smart_on(chain) {
-            on.owner.state().dial_succeeded(now, on.member, elapsed);
+            on.owner
+                .state()
+                .dial_succeeded(now, on.member, None, elapsed);
         }
     }
 
-    pub fn smart_flow(&self, chain: &[Arc<str>], site: &Arc<str>, tls: bool) -> Option<SmartFlow> {
+    /// Allocate the flow IDs before dialing so a new binding cannot claim a pending attempt.
+    pub fn smart_flow(&self, chain: &[Arc<str>], site: &Arc<str>) -> Option<SmartFlow> {
         let taps: Vec<_> = self
             .smart_on(chain)
             .map(|on| {
-                let tap = on.owner.state().flow(on.member.clone(), site.clone(), tls);
+                let tap = on
+                    .owner
+                    .state()
+                    .flow(on.member.clone(), site.clone(), false);
                 (on.group.clone(), tap)
             })
             .collect();
         (!taps.is_empty()).then(|| SmartFlow::new(taps))
     }
 
-    /// Which network each smart group was on, in `self.groups` order, for `feed_smart` to pass back.
-    pub(crate) fn smart_epochs(&self) -> Vec<Option<u64>> {
-        self.groups
-            .iter()
-            .map(|group| group.smart().map(|owner| owner.state().epoch()))
-            .collect()
-    }
-
     /// A round of tests that reached `url` hands each smart group on that URL the results for its own members.
-    /// `epochs` is `smart_epochs` from before the round; a group whose network changed since drops them.
-    pub(crate) fn feed_smart(
-        &self,
-        url: &crate::TestUrl,
-        results: &[(&Node, bool)],
-        epochs: &[Option<u64>],
-    ) {
+    /// `epoch` is the network the round began on; nothing is handed over once it changed.
+    pub(crate) fn feed_smart(&self, url: &crate::TestUrl, results: &[(&Node, bool)], epoch: u64) {
         let now = Stamp::now();
-        for (group, epoch) in self.groups.iter().zip(epochs) {
-            let (Some(owner), Some(epoch)) = (group.smart().filter(|_| group.url() == url), epoch)
-            else {
+        for group in &self.groups {
+            let Some(owner) = group.smart().filter(|_| group.url() == url) else {
                 continue;
             };
             let members = group.members();
@@ -161,17 +174,27 @@ impl Outbounds {
                 .map(|(node, answered)| (node.name().clone(), *answered))
                 .collect();
             if !own.is_empty() {
-                run(group, owner.state().probed(*epoch, now, &own));
+                let probed = self
+                    .shared
+                    .network
+                    .publish_on(epoch, || owner.state().probe_round(now, &own));
+                if let Some(actions) = probed {
+                    run(group, actions);
+                }
             }
         }
     }
 
     pub fn network_changed(&self) {
         let now = Stamp::now();
-        for group in &self.groups {
-            if let Some(owner) = group.smart() {
-                run(group, owner.state().reset_network(now));
-            }
+        let resets: Vec<_> = self.shared.network.advance(|| {
+            self.groups
+                .iter()
+                .filter_map(|group| Some((group, group.smart()?.state().reset_network(now))))
+                .collect()
+        });
+        for (group, actions) in resets {
+            run(group, actions);
         }
     }
 

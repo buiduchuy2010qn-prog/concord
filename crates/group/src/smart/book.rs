@@ -5,7 +5,9 @@ use indexmap::IndexMap;
 use indexmap::map::Entry;
 
 use super::flow::{FlowEnd, FlowRef};
-use super::node::NodeState;
+use super::node::{NodeState, Rtt};
+use super::owner::Probe;
+use super::select::Summary;
 use super::site::SiteBook;
 use super::{Actions, Arbitrate, CandidateView, NO_RESPONSE, SITE_LIMIT, Settings, Stamp};
 
@@ -44,15 +46,18 @@ pub(super) struct Book {
     /// In member order once a touching pick synced it, so a pick reads each member's state by position.
     pub nodes: IndexMap<Arc<str>, NodeState>,
     synced_members: Option<u64>,
+    /// The same probe table fixes both membership and delays. Only time-invariant scores qualify.
+    cached: Option<(Arc<[Probe]>, Summary)>,
     pub sites: SiteBook,
     pub default: Option<Arc<str>>,
     runner_up: Option<Arc<str>>,
     pending: IndexMap<Failure, Held>,
     running: Option<Running>,
     tokens: u64,
+    /// Flows below this id started on an earlier network.
+    first_flow: u64,
     /// Witnesses that failed alongside their suspect, passed over until a test of theirs passes.
     failed_witnesses: Vec<Arc<str>>,
-    pub epoch: u64,
     outbox: Actions,
 }
 
@@ -62,6 +67,7 @@ impl Book {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 self.synced_members = None;
+                self.cached = None;
                 entry.insert(NodeState::new(now))
             }
         }
@@ -85,9 +91,17 @@ impl Book {
     }
 
     pub fn is_synced(&self, candidates: &CandidateView<'_>) -> bool {
-        candidates
-            .synced_id()
-            .is_some_and(|id| self.synced_members == Some(id))
+        self.synced_members == Some(candidates.id()) && self.nodes.len() == candidates.len()
+    }
+
+    pub fn cached(&self, candidates: &CandidateView<'_>) -> Option<Summary> {
+        let (scores, summary) = self.cached.as_ref()?;
+        Arc::ptr_eq(scores, &candidates.base_scores).then_some(*summary)
+    }
+
+    pub fn remember(&mut self, candidates: &CandidateView<'_>, summary: Summary) {
+        self.cached = (summary.stable && self.is_synced(candidates))
+            .then(|| (candidates.base_scores.clone(), summary));
     }
 
     /// Ensures the book holds a state for each member in `candidates`, in order, and claims the
@@ -96,6 +110,7 @@ impl Book {
         if self.is_synced(candidates) {
             return true;
         }
+        self.cached = None;
         #[cfg(test)]
         ALIGN_SCANS.with(|scans| scans.set(scans.get() + 1));
         let matches = self.nodes.len() == candidates.len()
@@ -106,7 +121,7 @@ impl Book {
                     .is_some_and(|((held, _), name)| Arc::ptr_eq(held, name) || held == name)
             });
         if matches {
-            self.synced_members = candidates.synced_id();
+            self.synced_members = Some(candidates.id());
             return true;
         }
         self.sync_members(candidates, now);
@@ -115,6 +130,7 @@ impl Book {
 
     /// Keeps a state for exactly the current members, in their order, so any of them can witness.
     pub fn sync_members(&mut self, candidates: &CandidateView<'_>, now: Stamp) {
+        self.cached = None;
         let mut old = std::mem::take(&mut self.nodes);
         self.nodes = (0..candidates.len())
             .filter_map(|index| {
@@ -126,9 +142,7 @@ impl Book {
             })
             .collect();
         self.retain_failed_witnesses();
-        self.synced_members = candidates
-            .synced_id()
-            .filter(|_| self.nodes.len() == candidates.len());
+        self.synced_members = Some(candidates.id());
     }
 
     #[cfg(test)]
@@ -157,14 +171,15 @@ impl Book {
         }
     }
 
-    pub fn reset(&mut self) {
+    pub fn reset(&mut self, first_flow: u64) {
+        self.first_flow = first_flow;
         self.nodes.clear();
         self.synced_members = None;
+        self.cached = None;
         self.sites.clear();
         self.pending.clear();
         self.running = None;
         self.failed_witnesses.clear();
-        self.epoch += 1;
         self.outbox = Actions::default();
     }
 
@@ -371,10 +386,46 @@ impl Book {
         settings: &Settings,
         actions: &mut Actions,
     ) {
+        self.cached = None;
         actions.refresh = true;
         if self.node_mut(node, now).failure(now, elapsed, settings) {
             actions.add_probe(node);
         }
+    }
+
+    pub fn dial_succeeded(
+        &mut self,
+        now: Stamp,
+        node: &Arc<str>,
+        site: Option<(&Arc<str>, u64)>,
+        elapsed: Duration,
+        settings: &Settings,
+    ) -> bool {
+        let mut refresh = false;
+        let state = if let Some(state) = self.nodes.get_mut(node) {
+            if site.is_none_or(|(_, id)| id >= self.first_flow) {
+                let members = self.synced_members;
+                let learning = site.filter(|_| !state.ejected(now)).and_then(|(site, id)| {
+                    let entry = self.sites.live_mut(site, now)?;
+                    Some((site, entry.learning(node, members, id, now)?))
+                });
+                let sample = learning.map(|(site, latency)| {
+                    let (evidence, floor_changed) =
+                        latency.dial(now, site, elapsed, &mut state.slow_dials, settings);
+                    refresh = floor_changed;
+                    (site, evidence)
+                });
+                refresh |= state.tails.dialed(members, now, sample);
+            }
+            state
+        } else {
+            self.node_mut(node, now)
+        };
+        Rtt::observe(&mut state.connect, elapsed);
+        if refresh {
+            self.cached = None;
+        }
+        refresh
     }
 
     pub fn judge_overdue(&mut self, now: Stamp, settings: &Settings) -> Actions {
@@ -400,14 +451,35 @@ impl Book {
         flow: &FlowRef<'_>,
         now: Stamp,
         settings: &Settings,
+        elapsed: Option<Duration>,
     ) -> Actions {
         let node = self.node_mut(flow.node, now);
-        let refresh = node.penalized();
+        let mut refresh = node.penalized();
         node.success(now, settings.half_life, true);
-        self.sites.unregister(flow.site, flow.id, now);
-        if let Some(upload) = flow.upload_at {
-            self.sites
-                .observe(flow.site, flow.node, now.since(&upload), now);
+        let ejected = node.ejected(now);
+        let mut sample = None;
+        if let Some(entry) = self.sites.live_mut(flow.site, now) {
+            let judged = entry.unregister(flow.id);
+            if let Some(elapsed) = elapsed {
+                entry.observe(flow.node, elapsed);
+                if flow.tls
+                    && judged == Some(false)
+                    && !ejected
+                    && let Some(latency) =
+                        entry.learning(flow.node, self.synced_members, flow.id, now)
+                {
+                    sample = Some((flow.site, latency.reply(elapsed, settings.tolerance_ms)));
+                }
+            }
+        }
+        if elapsed.is_some()
+            && flow.tls
+            && flow.id >= self.first_flow
+            && let Some(state) = self.nodes.get_mut(flow.node)
+            && state.tails.replied(self.synced_members, now, sample)
+        {
+            self.cached = None;
+            refresh = true;
         }
         Actions {
             refresh,
@@ -427,21 +499,46 @@ impl Book {
             return Actions::default();
         }
         if end.download > 0 {
-            return self.flow_answered(flow, now, settings);
+            return self.flow_answered(flow, now, settings, None);
         }
-        let judged = self.sites.unregister(flow.site, flow.id, now);
-        let (true, Some(false), Some(upload)) = (flow.tls, judged, flow.upload_at) else {
+        let judged = self
+            .sites
+            .live_mut(flow.site, now)
+            .and_then(|entry| entry.unregister(flow.id));
+        let Some(waited) = self.unanswered_for(flow, now, judged, end) else {
             return Actions::default();
         };
-        let waited = now.since(&upload);
-        if waited < NO_RESPONSE && !(end.remote_first == Some(true) && !end.cancelled) {
-            return Actions::default();
-        }
         let failure = Failure {
             node: flow.node.clone(),
             site: Some(flow.site.clone()),
             site_level: true,
         };
         self.report(now, failure, waited, false, settings)
+    }
+
+    /// How long a flow that ended without a reply waited, when its end speaks against its member. `judged`
+    /// is `Some` while the flow is registered as an unanswered TLS request.
+    fn unanswered_for(
+        &self,
+        flow: &FlowRef<'_>,
+        now: Stamp,
+        judged: Option<bool>,
+        end: &FlowEnd,
+    ) -> Option<Duration> {
+        if judged == Some(true) || flow.id < self.first_flow {
+            return None;
+        }
+        let failed = end.remote_failed;
+        let waited = match flow.upload_at {
+            Some(upload) => now.since(&upload),
+            None => failed?,
+        };
+        let registered = flow.tls && judged.is_some();
+        if waited < NO_RESPONSE {
+            (failed.is_some() || registered && end.remote_first == Some(true) && !end.cancelled)
+                .then_some(waited)
+        } else {
+            registered.then_some(waited)
+        }
     }
 }
