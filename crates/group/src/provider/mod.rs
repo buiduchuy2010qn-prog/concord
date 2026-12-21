@@ -620,7 +620,9 @@ impl ProxyProvider {
         let limit = self.limit();
         self.reported(async {
             ByteBudget::ensure_len(data.as_ref().len(), limit)?;
-            self.load_source(Payload::SideLoad(data.into(), dest)).await
+            let gate = self.gate.clone().lock_owned().await;
+            self.load_source_locked(gate, Payload::SideLoad(data.into(), dest), None)
+                .await
         })
         .await
         .map(|_| ())
