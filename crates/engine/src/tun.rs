@@ -98,13 +98,17 @@ fn device_set(prefixes: impl IntoIterator<Item = Prefix>) -> IpCidrSet {
         .collect()
 }
 
+fn should_drop_quic(block_quic: bool, port: u16) -> bool {
+    block_quic && matches!(port, 443 | 853)
+}
+
 impl FlowHandler for TunFlows {
     fn handle_tcp(&self, meta: FlowMeta, stream: BoxStream) {
         self.tunnel.handle_tcp(meta, stream);
     }
 
     fn handle_udp(&self, flow: UdpFlow<'_>, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>) {
-        if self.block_quic && flow.dst.port() == 443 {
+        if should_drop_quic(self.block_quic, flow.dst.port()) {
             return;
         }
         self.tunnel.handle_udp(flow, payload, reply);
@@ -617,5 +621,15 @@ mod tests {
         assert_eq!(tether_options(0, &[], &[]).unwrap().mtu, DEFAULT_TETHER_MTU);
         assert!(tether_options(1400, &["bad".to_string()], &[]).is_err());
         assert!(tether_options(1400, &[], &["bad".to_string()]).is_err());
+    }
+
+    #[test]
+    fn should_drop_quic_blocks_443_and_853_when_enabled() {
+        assert!(should_drop_quic(true, 443));
+        assert!(should_drop_quic(true, 853));
+        assert!(!should_drop_quic(true, 53));
+        assert!(!should_drop_quic(true, 8443));
+        assert!(!should_drop_quic(false, 443));
+        assert!(!should_drop_quic(false, 853));
     }
 }
