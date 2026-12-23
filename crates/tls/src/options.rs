@@ -68,6 +68,12 @@ pub struct TlsOptions {
     pub ech_lookup: Option<Arc<dyn EchLookup>>,
     /// Where a failed REALITY handshake browses the cover site.
     pub tasks: Option<concord_common::Tasks>,
+    /// Non-root TLS SNI decoy (`decoy222`) applied on bare TCP sockets before the handshake.
+    pub decoy: Option<crate::DecoyOptions>,
+    /// Active per-dial socket factory lookup for `decoy222` hop-count probes.
+    pub decoy_env: Option<Arc<dyn crate::DecoyEnvLookup>>,
+    /// TLS ClientHello fragmentation applied when `decoy` is absent.
+    pub fragment: Option<crate::TlsFragmentOptions>,
 }
 
 #[cfg(test)]

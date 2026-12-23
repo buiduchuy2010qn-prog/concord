@@ -285,6 +285,19 @@ fn vless(f: Fields<'_>) -> String {
     )
 }
 
+fn write_decoy_query(query: &mut Query, decoy: Fields<'_>) {
+    let sni = decoy.str("sni");
+    if sni.is_empty() {
+        return;
+    }
+    set(query, "spoof", &sni);
+    set(query, "spoofMethod", "decoy222");
+    let ttl = decoy.str("ttl");
+    if !ttl.is_empty() && ttl != "0" {
+        set(query, "spoofTTL", &ttl);
+    }
+}
+
 fn v_share_query(f: Fields<'_>) -> Query {
     let mut query = Query::new();
     if f.flag("tls") {
@@ -305,6 +318,7 @@ fn v_share_query(f: Fields<'_>) -> Query {
         set_if(&mut query, "fp", f.str("client-fingerprint"));
         set_if(&mut query, "alpn", f.list("alpn").join(","));
         set_if(&mut query, "pcs", f.str("fingerprint"));
+        write_decoy_query(&mut query, f.sub("decoy-opts"));
     }
     set_if(&mut query, "sni", f.str("servername"));
     if f.flag("packet-addr") {
@@ -398,6 +412,7 @@ fn trojan(f: Fields<'_>) -> String {
     }
     set_if(&mut query, "fp", f.str("client-fingerprint"));
     set_if(&mut query, "pcs", f.str("fingerprint"));
+    write_decoy_query(&mut query, f.sub("decoy-opts"));
     share_url(
         "trojan",
         Some(user_text(&f.str("password"), None)),

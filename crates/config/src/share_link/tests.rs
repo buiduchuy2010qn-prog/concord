@@ -757,3 +757,68 @@ fn a_bad_query_pair_is_skipped_or_refuses_the_link_as_mihomo_reads_that_query() 
     assert_eq!(ssr("remarks=bm9kZQ")[0]["name"], "node");
     assert!(ssr("remarks=bm9kZQ&bad=%zz").is_empty());
 }
+
+#[test]
+fn spoof_params_round_trip_on_vless_trojan_and_vmess() {
+    use base64::Engine as _;
+
+    let vless_uri = "vless://b831381d-6324-4d53-ad4f-8cda48b30811@free.example.com:443?security=tls&sni=cdn.example.net&type=ws&spoof=free.example.com&spoofMethod=decoy222&spoofTTL=7#vt";
+    let vless = decode_link(vless_uri);
+    assert_eq!(
+        vless[0]["decoy-opts"],
+        json!({"sni": "free.example.com", "method": "hello", "ttl": 7})
+    );
+    let encoded_vless = encode_link(&vless[0]);
+    assert!(
+        encoded_vless.contains("spoof=free.example.com"),
+        "{encoded_vless}"
+    );
+    assert!(
+        encoded_vless.contains("spoofMethod=decoy222"),
+        "{encoded_vless}"
+    );
+    assert!(encoded_vless.contains("spoofTTL=7"), "{encoded_vless}");
+
+    let trojan_uri = "trojan://secret@free.example.com:443?sni=cdn.example.net&spoof=free.example.com&spoofTTL=0#tr";
+    let trojan = decode_link(trojan_uri);
+    assert_eq!(
+        trojan[0]["decoy-opts"],
+        json!({"sni": "free.example.com", "method": "hello"})
+    );
+    let encoded_trojan = encode_link(&trojan[0]);
+    assert!(
+        encoded_trojan.contains("spoof=free.example.com"),
+        "{encoded_trojan}"
+    );
+    assert!(
+        encoded_trojan.contains("spoofMethod=decoy222"),
+        "{encoded_trojan}"
+    );
+    assert!(!encoded_trojan.contains("spoofTTL="), "{encoded_trojan}");
+
+    let vmess_payload = json!({
+        "v": "2",
+        "ps": "vm",
+        "add": "free.example.com",
+        "port": "443",
+        "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+        "aid": "0",
+        "net": "ws",
+        "tls": "tls",
+        "sni": "cdn.example.net",
+        "spoof": "free.example.com",
+        "spoofTTL": "5",
+    });
+    let vmess_b64 = base64::engine::general_purpose::STANDARD.encode(vmess_payload.to_string());
+    let vmess = decode_link(&format!("vmess://{vmess_b64}"));
+    assert_eq!(
+        vmess[0]["decoy-opts"],
+        json!({"sni": "free.example.com", "method": "hello", "ttl": 5})
+    );
+    let encoded_vmess = encode_link(&vmess[0]);
+    let decoded_vmess = decode_subscription(&encoded_vmess).unwrap_or_default();
+    assert_eq!(
+        decoded_vmess[0]["decoy-opts"],
+        json!({"sni": "free.example.com", "method": "hello", "ttl": 5})
+    );
+}

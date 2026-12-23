@@ -70,6 +70,11 @@ impl Egress {
         self.via.is_some()
     }
 
+    pub(crate) fn disable_tfo_and_mptcp(&mut self) {
+        self.tfo = false;
+        self.mptcp = false;
+    }
+
     pub(crate) fn via(&self) -> Option<&str> {
         self.via.as_deref()
     }

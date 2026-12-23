@@ -109,6 +109,8 @@ fn xhttp_download(mut d: Fields<'_>, caps: &Capabilities) -> R<XhttpDownload> {
         client_fingerprint: opt_text(&mut d, "client-fingerprint")?,
         ech: ech_opts(&mut d, caps)?,
         shadow_tls: shadow_tls_layer(&mut d)?,
+        decoy: decoy_opts(&mut d)?,
+        fragment: tls_fragment_opts(&mut d)?,
     })
 }
 

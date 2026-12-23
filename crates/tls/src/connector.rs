@@ -57,6 +57,43 @@ pub struct TlsConnector {
     fingerprint: Option<ClientFingerprint>,
     ech: Option<Box<LazyEch>>,
     retry: EchRetry,
+    evasion: TlsEvasion,
+}
+
+#[derive(Clone, Default)]
+struct TlsEvasion {
+    decoy: Option<crate::DecoyOptions>,
+    decoy_env: Option<Arc<dyn crate::DecoyEnvLookup>>,
+    fragment: Option<crate::TlsFragmentOptions>,
+    tasks: Option<concord_common::Tasks>,
+}
+
+impl TlsEvasion {
+    fn from_options(options: &TlsOptions) -> Self {
+        Self {
+            decoy: options.decoy.clone(),
+            decoy_env: options.decoy_env.clone(),
+            fragment: options.fragment.clone(),
+            tasks: options.tasks.clone(),
+        }
+    }
+
+    fn wrap(&self, io: BoxStream) -> BoxStream {
+        if let Some(decoy) = &self.decoy
+            && let Some(tasks) = &self.tasks
+        {
+            return crate::decoy::DecoyStream::wrap(
+                io,
+                decoy.clone(),
+                self.decoy_env.clone(),
+                tasks.clone(),
+            );
+        }
+        if let Some(fragment) = &self.fragment {
+            return crate::fragment::FragmentStream::new(io, fragment.clone());
+        }
+        io
+    }
 }
 
 /// What a connector with an `ECHConfigList` needs to be rebuilt with the list a server answers
@@ -118,6 +155,10 @@ impl TlsConnector {
     }
 
     fn fixed(options: TlsOptions, trust: Arc<TrustStore>) -> Result<Self, TlsError> {
+        if let Some(decoy) = &options.decoy {
+            decoy.validate()?;
+        }
+        let evasion = TlsEvasion::from_options(&options);
         let retry = EchRetry {
             source: options
                 .ech_config_list
@@ -139,6 +180,7 @@ impl TlsConnector {
                 fingerprint: options.client_fingerprint,
                 ech: None,
                 retry: EchRetry::default(),
+                evasion,
             });
         }
 
@@ -166,6 +208,7 @@ impl TlsConnector {
                 fingerprint: options.client_fingerprint,
                 ech: None,
                 retry: EchRetry::default(),
+                evasion,
             });
         }
 
@@ -194,6 +237,7 @@ impl TlsConnector {
                 fingerprint: Some(used),
                 ech: None,
                 retry,
+                evasion,
             });
         }
 
@@ -215,6 +259,7 @@ impl TlsConnector {
             fingerprint: None,
             ech: None,
             retry,
+            evasion,
         })
     }
 
@@ -239,6 +284,7 @@ impl TlsConnector {
             fingerprint: None,
             ech: None,
             retry: EchRetry::default(),
+            evasion: TlsEvasion::default(),
         })
     }
 
@@ -399,6 +445,7 @@ impl TlsConnector {
         name: ServerName<'static>,
         reads: Reads,
     ) -> io::Result<TlsConn> {
+        let io = self.evasion.wrap(io);
         let aligned = reads == Reads::Aligned;
         let mut conn = match &self.engine {
             Engine::Rustls(config) if reads != Reads::Buffered => TlsConn::Record(Box::new(

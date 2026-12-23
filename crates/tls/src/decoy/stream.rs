@@ -1,0 +1,519 @@
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, ready};
+use std::time::{Duration, Instant};
+
+use concord_common::sync::lock;
+use concord_common::{
+    BoxRead, BoxStream, BoxWrite, RawSocket, SockOpts, SocketFactory, Stream, Tasks,
+    split_with_lock, stream_policy,
+};
+use concord_platform::decoy::{
+    DECOY_SUPPORTED, DecoyCleanup, DecoyDrop, TcpSnapshot, clone_borrowed_tcp, drop_usable,
+    measure_hop, send_decoy_blocking, tcp_is_eligible_for_decoy, tcp_snapshot,
+};
+use concord_platform::raw_socket_of;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::task::JoinHandle;
+
+use super::hops::{GLOBAL_TTLS, ttl_key};
+use super::plan::{build_decoy_plan, hello_session_id, is_change_cipher_spec, second_hello_at};
+use super::{DecoyDropMode, DecoyEnvLookup, DecoyOptions};
+
+const ACK_WAIT: Duration = Duration::from_secs(5);
+const VERDICT_WAIT: Duration = Duration::from_secs(3);
+
+struct DecoyOutcome {
+    original_len: usize,
+    cleanup: Option<DecoyCleanup>,
+    watch: Option<WatchSpec>,
+    advance_after_first: bool,
+}
+
+struct WatchSpec {
+    sock: std::net::TcpStream,
+    before: TcpSnapshot,
+    drop: DecoyDrop,
+    end: usize,
+    sent: Instant,
+    key: String,
+    sid: Option<Arc<SharedSid>>,
+}
+
+struct SharedSid {
+    sid: std::sync::Mutex<Option<Vec<u8>>>,
+    reported: AtomicBool,
+    key: String,
+    drop: DecoyDrop,
+}
+
+impl SharedSid {
+    fn report_reached(&self) {
+        if self.reported.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        tracing::warn!("decoy222: decoy with {:?} reached remote", self.drop);
+        if !self.key.is_empty() {
+            GLOBAL_TTLS.reached(&self.key, self.drop);
+        }
+    }
+
+    fn check_server_reply(&self, bytes: &[u8]) {
+        let mut slot = lock(&self.sid);
+        let Some(expected) = slot.take() else {
+            return;
+        };
+        if hello_session_id(bytes) == Some(expected.as_slice()) {
+            drop(slot);
+            self.report_reached();
+        }
+    }
+}
+
+enum Phase {
+    First,
+    AfterFirst,
+    Passthrough,
+}
+
+struct PendingDecoy {
+    handle: JoinHandle<io::Result<DecoyOutcome>>,
+}
+
+struct JobArgs {
+    data: Vec<u8>,
+    skip: usize,
+    first: bool,
+    sock: std::net::TcpStream,
+    local: SocketAddr,
+    remote: SocketAddr,
+    opt: DecoyOptions,
+    env: Option<(Arc<dyn SocketFactory>, SockOpts)>,
+}
+
+pub(crate) struct DecoyStream {
+    inner: BoxStream,
+    sock: std::net::TcpStream,
+    local: SocketAddr,
+    remote: SocketAddr,
+    opt: DecoyOptions,
+    env: Option<Arc<dyn DecoyEnvLookup>>,
+    tasks: Tasks,
+    phase: Phase,
+    pending: Option<PendingDecoy>,
+    sid: Option<Arc<SharedSid>>,
+}
+
+impl DecoyStream {
+    /// Wraps `io` when it is a bare eligible TCP socket on a supported OS; otherwise returns `io`
+    /// unchanged so chained/non-TCP transports continue to work cleanly.
+    pub(crate) fn wrap(
+        io: BoxStream,
+        opt: DecoyOptions,
+        env: Option<Arc<dyn DecoyEnvLookup>>,
+        tasks: Tasks,
+    ) -> BoxStream {
+        if !DECOY_SUPPORTED {
+            return io;
+        }
+        let Some(tcp) = io.tcp() else {
+            tracing::debug!("decoy222: skipping non-TCP stream");
+            return io;
+        };
+        let Ok(sock) = clone_borrowed_tcp(raw_socket_of(tcp)) else {
+            return io;
+        };
+        if let Err(err) = tcp_is_eligible_for_decoy(&sock) {
+            tracing::debug!("decoy222: skipping ineligible TCP socket: {err}");
+            return io;
+        }
+        let (Ok(local), Ok(remote)) = (sock.local_addr(), sock.peer_addr()) else {
+            return io;
+        };
+        Box::new(Self {
+            inner: io,
+            sock,
+            local,
+            remote,
+            opt,
+            env,
+            tasks,
+            phase: Phase::First,
+            pending: None,
+            sid: None,
+        })
+    }
+
+    fn start_job(&mut self, data: Vec<u8>, skip: usize, first: bool) -> io::Result<()> {
+        let sock = self.sock.try_clone()?;
+        let env = self.env.as_ref().and_then(|e| e.current_sockets());
+        let args = JobArgs {
+            data,
+            skip,
+            first,
+            sock,
+            local: self.local,
+            remote: self.remote,
+            opt: self.opt.clone(),
+            env,
+        };
+        let handle = self.tasks.spawn_blocking(move || run_decoy_job(args));
+        self.pending = Some(PendingDecoy { handle });
+        Ok(())
+    }
+
+    fn poll_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        let Some(pending) = self.pending.as_mut() else {
+            return Poll::Ready(Ok(0));
+        };
+        let joined = ready!(Pin::new(&mut pending.handle).poll(cx));
+        self.pending = None;
+        let outcome = joined.map_err(io::Error::other)??;
+        if let Some(cleanup) = outcome.cleanup {
+            let _ = self.tasks.spawn_blocking(move || cleanup.run());
+        }
+        if let Some(watch) = outcome.watch {
+            if let Some(sid) = &watch.sid {
+                self.sid = Some(Arc::clone(sid));
+            }
+            self.tasks.spawn(watch_decoy(watch));
+        }
+        if outcome.advance_after_first {
+            self.phase = Phase::AfterFirst;
+        } else {
+            self.phase = Phase::Passthrough;
+        }
+        Poll::Ready(Ok(outcome.original_len))
+    }
+}
+
+fn pick_drop(args: &JobArgs, key: &str) -> Option<DecoyDrop> {
+    let ipv6 = args.remote.is_ipv6();
+    match args.opt.drop {
+        DecoyDropMode::Ttl(t) => {
+            let d = DecoyDrop::Ttl(t);
+            drop_usable(d, ipv6).then_some(d)
+        }
+        DecoyDropMode::IpOptions => {
+            drop_usable(DecoyDrop::IpOptions, ipv6).then_some(DecoyDrop::IpOptions)
+        }
+        DecoyDropMode::TcpMd5 => drop_usable(DecoyDrop::TcpMd5, ipv6).then_some(DecoyDrop::TcpMd5),
+        DecoyDropMode::Auto => {
+            let prepare = |raw: RawSocket, is_v6: bool, dst: IpAddr| -> io::Result<()> {
+                let Some((factory, opts)) = &args.env else {
+                    return Ok(());
+                };
+                factory.prepare_foreign(raw, is_v6, Some(dst), opts)
+            };
+            let ttl = GLOBAL_TTLS.decoy_ttl(key, Instant::now(), || {
+                measure_hop(&args.sock, args.remote, &prepare)
+            });
+            for _ in 0..2 {
+                if ttl > 0 && GLOBAL_TTLS.works(key, DecoyDrop::KIND_TTL) {
+                    return Some(DecoyDrop::Ttl(ttl));
+                }
+                for candidate in [DecoyDrop::IpOptions, DecoyDrop::TcpMd5] {
+                    if drop_usable(candidate, ipv6)
+                        && GLOBAL_TTLS.works(key, candidate.kind_index())
+                    {
+                        return Some(candidate);
+                    }
+                }
+                GLOBAL_TTLS.forgive(key);
+            }
+            None
+        }
+    }
+}
+
+fn write_all_std(sock: &mut std::net::TcpStream, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let mut off = 0;
+    while let Some(rem) = bytes.get(off..) {
+        if rem.is_empty() {
+            return Ok(());
+        }
+        match sock.write(rem) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+            Ok(n) => off += n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn unchanged(
+    mut sock: std::net::TcpStream,
+    data: &[u8],
+    strict: bool,
+    why: &str,
+) -> io::Result<DecoyOutcome> {
+    if strict {
+        return Err(io::Error::other(format!("decoy222 strict: {why}")));
+    }
+    tracing::warn!("decoy222: sent unchanged, {why}");
+    write_all_std(&mut sock, data)?;
+    Ok(DecoyOutcome {
+        original_len: data.len(),
+        cleanup: None,
+        watch: None,
+        advance_after_first: false,
+    })
+}
+
+fn run_decoy_job(mut args: JobArgs) -> io::Result<DecoyOutcome> {
+    let original_len = args.data.len();
+    let payload = args.data.get(args.skip..).unwrap_or_default();
+    let plan = match build_decoy_plan(payload, &args.opt) {
+        Ok(p) => p,
+        Err(why) => return unchanged(args.sock, &args.data, args.opt.strict, why),
+    };
+    if let Some(why) = plan.fallback_why
+        && args.opt.strict
+    {
+        return unchanged(args.sock, &args.data, true, why);
+    }
+    let key = if args.opt.drop == DecoyDropMode::Auto {
+        ttl_key(args.local, args.remote)
+    } else {
+        String::new()
+    };
+    let Some(drop) = pick_drop(&args, &key) else {
+        return unchanged(
+            args.sock,
+            &args.data,
+            args.opt.strict,
+            "no usable drop mode",
+        );
+    };
+    let before = tcp_snapshot(&args.sock);
+    let pre = args.data.get(..args.skip).unwrap_or_default();
+    if !pre.is_empty() {
+        write_all_std(&mut args.sock, pre)?;
+    }
+    let sent = Instant::now();
+    let sid = if args.first
+        && matches!(drop, DecoyDrop::Ttl(_))
+        && let Some(decoy_sid) = hello_session_id(&plan.decoy)
+        && hello_session_id(&args.data) != Some(decoy_sid)
+    {
+        Some(Arc::new(SharedSid {
+            sid: std::sync::Mutex::new(Some(decoy_sid.to_vec())),
+            reported: AtomicBool::new(false),
+            key: key.clone(),
+            drop,
+        }))
+    } else {
+        None
+    };
+    match send_decoy_blocking(&args.sock, args.remote, &plan.real, &plan.decoy, drop) {
+        Ok(cleanup) => {
+            if !plan.tail.is_empty()
+                && let Err(err) = write_all_std(&mut args.sock, &plan.tail)
+            {
+                if let Some(c) = cleanup {
+                    c.run();
+                }
+                return Err(err);
+            }
+            let watch = if args.first
+                && let Some(before_snap) = before
+            {
+                Some(WatchSpec {
+                    sock: args.sock,
+                    before: before_snap,
+                    drop,
+                    end: args.skip.saturating_add(plan.real.len()),
+                    sent,
+                    key,
+                    sid: sid.clone(),
+                })
+            } else {
+                None
+            };
+            tracing::debug!("decoy222: {} decoy sent with {drop:?}", plan.how);
+            Ok(DecoyOutcome {
+                original_len,
+                cleanup,
+                watch,
+                advance_after_first: args.first,
+            })
+        }
+        Err(err) if !err.queued => {
+            let rest = args.data.get(args.skip..).unwrap_or_default();
+            unchanged(args.sock, rest, args.opt.strict, &err.source.to_string())
+        }
+        Err(err) => Err(err.source),
+    }
+}
+
+async fn watch_decoy(spec: WatchSpec) {
+    let mut last = spec.before;
+    let ack_deadline = Instant::now() + ACK_WAIT;
+    let mut wait = Duration::from_millis(5);
+    while Instant::now() < ack_deadline {
+        let Some(info) = tcp_snapshot(&spec.sock) else {
+            return;
+        };
+        last = info;
+        if info.bytes_acked.saturating_sub(spec.before.bytes_acked) >= spec.end as u64 {
+            let clean_ack = info.bytes_retrans == spec.before.bytes_retrans
+                && info.total_retrans == spec.before.total_retrans;
+            if clean_ack {
+                if let Some(sid) = &spec.sid {
+                    sid.report_reached();
+                } else if !spec.key.is_empty() {
+                    GLOBAL_TTLS.reached(&spec.key, spec.drop);
+                }
+            }
+            break;
+        }
+        if info.closed {
+            break;
+        }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(Duration::from_millis(100));
+    }
+    if spec.key.is_empty() {
+        return;
+    }
+    let verdict_deadline = Instant::now() + VERDICT_WAIT;
+    let mut info = last;
+    loop {
+        let got = info
+            .bytes_received
+            .saturating_sub(spec.before.bytes_received);
+        let closed = info.closed || info.close_wait;
+        if got > 1 || (got == 1 && !closed) {
+            GLOBAL_TTLS.worked(&spec.key);
+            return;
+        }
+        if closed || Instant::now() >= verdict_deadline {
+            if spec
+                .sid
+                .as_ref()
+                .is_some_and(|s| s.reported.load(Ordering::Relaxed))
+            {
+                return;
+            }
+            if spec.sent.elapsed() >= Duration::from_secs(1) {
+                GLOBAL_TTLS.failed(&spec.key, spec.drop);
+            }
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let Some(next) = tcp_snapshot(&spec.sock) else {
+            return;
+        };
+        info = next;
+    }
+}
+
+impl AsyncRead for DecoyStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?;
+        let newly = buf.filled().get(before..).unwrap_or_default();
+        if !newly.is_empty()
+            && let Some(sid) = this.sid.take()
+        {
+            sid.check_server_reply(newly);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for DecoyStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if this.pending.is_some() {
+            return this.poll_pending(cx);
+        }
+        match this.phase {
+            Phase::First => {
+                this.start_job(buf.to_vec(), 0, true)?;
+                this.poll_pending(cx)
+            }
+            Phase::AfterFirst => {
+                if is_change_cipher_spec(buf) {
+                    return Pin::new(&mut this.inner).poll_write(cx, buf);
+                }
+                if let Some(at) = second_hello_at(buf) {
+                    this.start_job(buf.to_vec(), at, false)?;
+                    this.poll_pending(cx)
+                } else {
+                    this.phase = Phase::Passthrough;
+                    Pin::new(&mut this.inner).poll_write(cx, buf)
+                }
+            }
+            Phase::Passthrough => Pin::new(&mut this.inner).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.pending.is_some() {
+            let _ = ready!(this.poll_pending(cx))?;
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.pending.is_some() {
+            let _ = ready!(this.poll_pending(cx))?;
+        }
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+impl Stream for DecoyStream {
+    stream_policy!(inner;
+        forward: read_requirements, write_requirements, peer_addr, needs_handshake, direct;
+        default: poll_read_buffer, poll_write_buffer;
+        own: tcp, into_tcp, into_split);
+
+    fn tcp(&self) -> Option<&tokio::net::TcpStream> {
+        if matches!(self.phase, Phase::Passthrough) && self.pending.is_none() && self.sid.is_none()
+        {
+            self.inner.tcp()
+        } else {
+            None
+        }
+    }
+
+    fn into_tcp(self: Box<Self>) -> Result<concord_common::OwnedTcp, BoxStream> {
+        if matches!(self.phase, Phase::Passthrough) && self.pending.is_none() && self.sid.is_none()
+        {
+            self.inner.into_tcp()
+        } else {
+            Err(self)
+        }
+    }
+
+    fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
+        if matches!(self.phase, Phase::Passthrough) && self.pending.is_none() && self.sid.is_none()
+        {
+            self.inner.into_split()
+        } else {
+            split_with_lock(self)
+        }
+    }
+}

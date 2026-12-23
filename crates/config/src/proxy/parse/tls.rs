@@ -162,6 +162,138 @@ pub(super) fn ignore_ws_reality(f: &mut Fields<'_>, tls: &TlsOpts, transport: &T
     }
 }
 
+pub(super) fn decoy_opts(f: &mut Fields<'_>) -> R<Option<DecoyOpts>> {
+    let Some(mut d) = f.sub("decoy-opts")? else {
+        return Ok(None);
+    };
+    let sni = d.string("sni")?.trim().to_ascii_lowercase();
+    let method = d.string("method")?.trim().to_ascii_lowercase();
+    let drop = d.string("drop")?.trim().to_ascii_lowercase();
+    let ttl_raw = d.i64("ttl")?;
+    let strict = d.boolean("strict")?;
+    let hex = d.string("hex")?.trim().to_string();
+    d.finish()?;
+    if ttl_raw < 0 || ttl_raw > 255 {
+        return Err(Fail::Hard(ConfigError::new(
+            "decoy-opts.ttl must be between 0 and 255",
+        )));
+    }
+    let ttl = ttl_raw as u8;
+    if !matches!(
+        method.as_str(),
+        "" | "hello" | "clienthello" | "swap" | "fullhello" | "get" | "post" | "hex"
+    ) {
+        return Err(Fail::Hard(ConfigError::new(
+            "decoy-opts.method: unknown method",
+        )));
+    }
+    let valid_drop = matches!(drop.as_str(), "" | "auto" | "ipopt" | "md5")
+        || drop
+            .parse::<u8>()
+            .is_ok_and(|v| v >= 1 && v.to_string() == drop);
+    if !valid_drop {
+        return Err(Fail::Hard(ConfigError::new(
+            "decoy-opts.drop: invalid drop mode",
+        )));
+    }
+    if method == "hex" {
+        let stripped = hex.strip_prefix("0x").unwrap_or(&hex);
+        let decoded = hex_decode_bytes(stripped)
+            .ok_or_else(|| Fail::Hard(ConfigError::new("decoy-opts.hex must be valid hex")))?;
+        if decoded.len() <= 5 {
+            return Err(Fail::Hard(ConfigError::new(
+                "decoy-opts.hex must decode to more than 5 bytes",
+            )));
+        }
+    } else if sni.is_empty() {
+        return Ok(None);
+    } else if !is_valid_decoy_host(&sni) {
+        return Err(Fail::Hard(ConfigError::new(
+            "decoy-opts.sni must be a domain name",
+        )));
+    }
+    Ok(Some(DecoyOpts {
+        sni,
+        method,
+        drop,
+        ttl,
+        strict,
+        hex,
+    }))
+}
+
+fn is_valid_decoy_host(name: &str) -> bool {
+    if name.len() > 253 || name.parse::<std::net::IpAddr>().is_ok() || !name.contains('.') {
+        return false;
+    }
+    name.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+fn hex_decode_bytes(raw: &str) -> Option<Vec<u8>> {
+    if !raw.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    let bytes = raw.as_bytes();
+    for pair in bytes.chunks_exact(2) {
+        let &[b0, b1] = pair else {
+            return None;
+        };
+        let hi = hex_nibble(b0)?;
+        let lo = hex_nibble(b1)?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub(super) fn tls_fragment_opts(f: &mut Fields<'_>) -> R<Option<TlsFragmentOpts>> {
+    let Some(mut frag) = f.sub("tls-fragment")? else {
+        return Ok(None);
+    };
+    let enable = if frag.has("enable") {
+        frag.boolean("enable")?
+    } else {
+        true
+    };
+    let length = frag.string("length")?;
+    let interval = frag.string("interval")?;
+    let max_split_raw = frag.i64("max-split")?;
+    frag.finish()?;
+    if !enable {
+        return Ok(None);
+    }
+    let max_split = u16::try_from(max_split_raw.clamp(0, i64::from(u16::MAX))).unwrap_or(0);
+    Ok(Some(TlsFragmentOpts {
+        enable: true,
+        length: if length.trim().is_empty() {
+            "50-100".to_string()
+        } else {
+            length
+        },
+        interval: if interval.trim().is_empty() {
+            "10-20".to_string()
+        } else {
+            interval
+        },
+        max_split,
+    }))
+}
+
 fn tls_fields(f: &mut Fields<'_>, name_key: &str, caps: &Capabilities) -> R<TlsOpts> {
     Ok(TlsOpts {
         enabled: false,
@@ -178,6 +310,8 @@ fn tls_fields(f: &mut Fields<'_>, name_key: &str, caps: &Capabilities) -> R<TlsO
         jls: None,
         ech: ech_opts(f, caps)?,
         shadow_tls: None,
+        decoy: decoy_opts(f)?,
+        fragment: tls_fragment_opts(f)?,
     })
 }
 
@@ -194,6 +328,8 @@ pub(super) fn plain_tls(f: &mut Fields<'_>) -> R<TlsOpts> {
         certificate: f.string("certificate")?,
         private_key: f.string("private-key")?,
         name_cert_verify: f.string("name-cert-verify")?,
+        decoy: decoy_opts(f)?,
+        fragment: tls_fragment_opts(f)?,
         ..TlsOpts::default()
     })
 }

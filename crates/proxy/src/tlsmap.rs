@@ -11,6 +11,7 @@ use concord_tls::{ClientFingerprint, EchLookup, RealityOptions, TlsConnector, Tl
 use concord_transport::current_dial_scope;
 
 use crate::ctx::{BuildCtx, BuildError};
+use crate::tlsmap_evasion::{map_decoy, map_fragment};
 
 /// Asks the resolver of the active per-dial [`concord_transport::DialScope`] for the proxy-server path.
 struct EnvEch {
@@ -139,6 +140,10 @@ pub(crate) fn tls_options(
         }
         _ => None,
     };
+    let (mapped_decoy, mapped_decoy_env) = map_decoy(
+        tls.decoy.as_ref(),
+        allow_ech_lookup && tls.shadow_tls.is_none() && tls.jls.is_none(),
+    )?;
     Ok(TlsOptions {
         server_name: non_empty(&spec.sni),
         alpn: spec.alpn,
@@ -163,6 +168,9 @@ pub(crate) fn tls_options(
         jls: None,
         ech_config_list,
         ech_lookup,
+        decoy: mapped_decoy,
+        decoy_env: mapped_decoy_env,
+        fragment: map_fragment(tls.fragment.as_ref()),
     })
 }
 

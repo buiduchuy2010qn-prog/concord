@@ -7,6 +7,7 @@ mod accept;
 mod certs;
 mod clock;
 mod cpus;
+pub mod decoy;
 mod exhaustion;
 mod home;
 mod icmp;

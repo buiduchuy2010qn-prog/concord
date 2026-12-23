@@ -1,0 +1,332 @@
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll, ready};
+use std::time::Duration;
+
+use concord_common::{BoxRead, BoxStream, BoxWrite, Stream, split_with_lock, stream_policy};
+use rand::Rng as _;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::time::Sleep;
+
+const TLS_HANDSHAKE_RECORD: u8 = 0x16;
+const TLS_CLIENT_HELLO: u8 = 0x01;
+const TLS_RECORD_HEADER: usize = 5;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TlsFragmentOptions {
+    pub lengths: Vec<(u16, u16)>,
+    pub intervals_ms: Vec<(u16, u16)>,
+    pub max_split: u16,
+}
+
+impl Default for TlsFragmentOptions {
+    fn default() -> Self {
+        Self {
+            lengths: vec![(50, 100)],
+            intervals_ms: vec![(10, 20)],
+            max_split: 0,
+        }
+    }
+}
+
+pub fn parse_range_list(raw: &str, default: (u16, u16)) -> Vec<(u16, u16)> {
+    let mut out = Vec::new();
+    for item in raw.split(',') {
+        let s = item.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let pair = if let Some((a, b)) = s.split_once('-') {
+            let (Ok(lo), Ok(hi)) = (a.trim().parse::<u16>(), b.trim().parse::<u16>()) else {
+                continue;
+            };
+            if lo <= hi { (lo, hi) } else { (hi, lo) }
+        } else if let Ok(v) = s.parse::<u16>() {
+            (v, v)
+        } else {
+            continue;
+        };
+        out.push(pair);
+    }
+    if out.is_empty() {
+        out.push(default);
+    }
+    out
+}
+
+fn pick_range(ranges: &[(u16, u16)], idx: usize, default: (u16, u16)) -> u16 {
+    let (lo, hi) = ranges
+        .get(idx)
+        .or_else(|| ranges.last())
+        .copied()
+        .unwrap_or(default);
+    if lo >= hi {
+        lo
+    } else {
+        rand::rng().random_range(lo..=hi)
+    }
+}
+
+fn split_client_hello(data: &[u8], opts: &TlsFragmentOptions) -> Option<(Vec<Vec<u8>>, Vec<u8>)> {
+    if data.len() <= TLS_RECORD_HEADER
+        || data.first() != Some(&TLS_HANDSHAKE_RECORD)
+        || data.get(TLS_RECORD_HEADER) != Some(&TLS_CLIENT_HELLO)
+    {
+        return None;
+    }
+    let h0 = *data.first()?;
+    let h1 = *data.get(1)?;
+    let h2 = *data.get(2)?;
+    let rec_len = (usize::from(*data.get(3)?) << 8) | usize::from(*data.get(4)?);
+    let rec_end = TLS_RECORD_HEADER.checked_add(rec_len)?;
+    let body = data.get(TLS_RECORD_HEADER..rec_end)?;
+    if body.len() <= 2 {
+        return None;
+    }
+
+    let mut records = Vec::new();
+    let mut off = 0;
+    let mut step = 0usize;
+    while off < body.len() {
+        if opts.max_split > 0 && records.len().saturating_add(1) >= usize::from(opts.max_split) {
+            let chunk = body.get(off..)?;
+            let [l0, l1] = u16::try_from(chunk.len()).ok()?.to_be_bytes();
+            let mut rec = Vec::with_capacity(TLS_RECORD_HEADER + chunk.len());
+            rec.extend_from_slice(&[h0, h1, h2, l0, l1]);
+            rec.extend_from_slice(chunk);
+            records.push(rec);
+            break;
+        }
+        let target = usize::from(pick_range(&opts.lengths, step, (50, 100))).max(1);
+        let end = off.saturating_add(target).min(body.len());
+        let chunk = body.get(off..end)?;
+        let [l0, l1] = u16::try_from(chunk.len()).ok()?.to_be_bytes();
+        let mut rec = Vec::with_capacity(TLS_RECORD_HEADER + chunk.len());
+        rec.extend_from_slice(&[h0, h1, h2, l0, l1]);
+        rec.extend_from_slice(chunk);
+        records.push(rec);
+        off = end;
+        step = step.saturating_add(1);
+    }
+    if records.len() < 2 {
+        return None;
+    }
+    let tail = data.get(rec_end..).unwrap_or_default().to_vec();
+    Some((records, tail))
+}
+
+struct PendingFragments {
+    records: Vec<Vec<u8>>,
+    index: usize,
+    offset: usize,
+    original_len: usize,
+    tail: Vec<u8>,
+    tail_off: usize,
+    delay: Option<Pin<Box<Sleep>>>,
+}
+
+pub(crate) struct FragmentStream {
+    inner: BoxStream,
+    opts: TlsFragmentOptions,
+    done: bool,
+    pending: Option<PendingFragments>,
+}
+
+impl FragmentStream {
+    pub(crate) fn new(io: BoxStream, opts: TlsFragmentOptions) -> BoxStream {
+        Box::new(Self {
+            inner: io,
+            opts,
+            done: false,
+            pending: None,
+        })
+    }
+
+    fn poll_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        let Some(p) = self.pending.as_mut() else {
+            return Poll::Ready(Ok(0));
+        };
+        while let Some(rec) = p.records.get(p.index) {
+            if let Some(sleep) = p.delay.as_mut() {
+                ready!(sleep.as_mut().poll(cx));
+                p.delay = None;
+            }
+            while let Some(rem) = rec.get(p.offset..) {
+                if rem.is_empty() {
+                    break;
+                }
+                let n = ready!(Pin::new(&mut self.inner).poll_write(cx, rem))?;
+                if n == 0 {
+                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
+                }
+                p.offset += n;
+            }
+            p.index += 1;
+            p.offset = 0;
+            if p.index < p.records.len() {
+                let delay_ms = pick_range(&self.opts.intervals_ms, p.index - 1, (10, 20));
+                if delay_ms > 0 {
+                    p.delay = Some(Box::pin(tokio::time::sleep(Duration::from_millis(
+                        u64::from(delay_ms),
+                    ))));
+                }
+            }
+        }
+        while let Some(rem) = p.tail.get(p.tail_off..) {
+            if rem.is_empty() {
+                break;
+            }
+            let n = ready!(Pin::new(&mut self.inner).poll_write(cx, rem))?;
+            if n == 0 {
+                return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
+            }
+            p.tail_off += n;
+        }
+        let orig = p.original_len;
+        self.pending = None;
+        self.done = true;
+        Poll::Ready(Ok(orig))
+    }
+}
+
+impl AsyncRead for FragmentStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for FragmentStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if this.pending.is_some() {
+            return this.poll_pending(cx);
+        }
+        if !this.done {
+            if let Some((records, tail)) = split_client_hello(buf, &this.opts) {
+                this.pending = Some(PendingFragments {
+                    records,
+                    index: 0,
+                    offset: 0,
+                    original_len: buf.len(),
+                    tail,
+                    tail_off: 0,
+                    delay: None,
+                });
+                return this.poll_pending(cx);
+            }
+            this.done = true;
+        }
+        Pin::new(&mut this.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.pending.is_some() {
+            let _ = ready!(this.poll_pending(cx))?;
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.pending.is_some() {
+            let _ = ready!(this.poll_pending(cx))?;
+        }
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+impl Stream for FragmentStream {
+    stream_policy!(inner;
+        forward: read_requirements, write_requirements, peer_addr, needs_handshake, direct;
+        default: poll_read_buffer, poll_write_buffer;
+        own: tcp, into_tcp, into_split);
+
+    fn tcp(&self) -> Option<&tokio::net::TcpStream> {
+        if self.done && self.pending.is_none() {
+            self.inner.tcp()
+        } else {
+            None
+        }
+    }
+
+    fn into_tcp(self: Box<Self>) -> Result<concord_common::OwnedTcp, BoxStream> {
+        if self.done && self.pending.is_none() {
+            self.inner.into_tcp()
+        } else {
+            Err(self)
+        }
+    }
+
+    fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
+        if self.done && self.pending.is_none() {
+            self.inner.into_split()
+        } else {
+            split_with_lock(self)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn fragment_stream_splits_client_hello_into_valid_tls_records() {
+        let hello =
+            crate::decoy::plan::build_compact_client_hello("example.com").unwrap_or_default();
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let opts = TlsFragmentOptions {
+            lengths: vec![(20, 30)],
+            intervals_ms: vec![(0, 0)],
+            max_split: 0,
+        };
+        let mut frag = FragmentStream::new(Box::new(client_io), opts);
+        let writer = tokio::spawn(async move {
+            frag.write_all(&hello).await.ok();
+            frag.flush().await.ok();
+            frag.shutdown().await.ok();
+        });
+        let mut got = Vec::new();
+        server_io.read_to_end(&mut got).await.ok();
+        let _ = writer.await;
+
+        let mut records = 0usize;
+        let mut body = Vec::new();
+        let mut i = 0usize;
+        while i + 5 <= got.len() {
+            assert_eq!(got.get(i), Some(&TLS_HANDSHAKE_RECORD));
+            let len = (usize::from(got.get(i + 3).copied().unwrap_or(0)) << 8)
+                | usize::from(got.get(i + 4).copied().unwrap_or(0));
+            body.extend_from_slice(got.get(i + 5..i + 5 + len).unwrap_or_default());
+            records += 1;
+            i += 5 + len;
+        }
+        assert!(records >= 2, "expected >=2 TLS records, got {records}");
+        assert_eq!(
+            concord_common::tls_wire::parse_client_hello_sni(&body)
+                .ok()
+                .flatten(),
+            Some("example.com".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_range_list_handles_single_range_and_fallback() {
+        assert_eq!(
+            parse_range_list("50-100, 10", (1, 2)),
+            vec![(50, 100), (10, 10)]
+        );
+        assert_eq!(parse_range_list("invalid", (50, 100)), vec![(50, 100)]);
+    }
+}

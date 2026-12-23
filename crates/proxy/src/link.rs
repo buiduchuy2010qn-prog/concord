@@ -322,7 +322,10 @@ pub(crate) fn build_link(spec: LinkSpec<'_>, ctx: &BuildCtx) -> Result<Link, Bui
     } = spec;
     let trojan = flavor == Flavor::Trojan;
     let tls_on = tls.enabled || trojan;
-    let egress = Egress::new(&def.name, &def.common);
+    let mut egress = Egress::new(&def.name, &def.common);
+    if tls.decoy.is_some() && !egress.is_via() {
+        egress.disable_tfo_and_mptcp();
+    }
     let server_addr = Address::new(server, port);
     check_security(tls, tls_on, false)?;
 
@@ -431,12 +434,16 @@ pub(crate) fn simple_link(
     };
     let stack = TransportStack::new(Vec::new(), ctx.tasks.clone());
     let (secured, stack) = Secure::place(secured, stack);
-    Ok(Link {
+    let mut link = Link {
         tls: secured,
         sni_fallback: sni,
         stack,
         ..Link::plain(def, server, port, &ctx.tasks)
-    })
+    };
+    if tls.decoy.is_some() && !link.egress.is_via() {
+        link.egress.disable_tfo_and_mptcp();
+    }
+    Ok(link)
 }
 
 fn grpc_layer(
@@ -528,7 +535,11 @@ fn xhttp_dial(
         ));
     }
     let http1 = tls.alpn.len() == 1 && tls.alpn.first().is_some_and(|alpn| alpn == "http/1.1");
-    let raw = dial_server(egress.clone(), Address::new(server, port));
+    let mut egress = egress.clone();
+    if tls.decoy.is_some() && !egress.is_via() {
+        egress.disable_tfo_and_mptcp();
+    }
+    let raw = dial_server(egress, Address::new(server, port));
     if !tls.enabled {
         return Ok((XhttpDial::Tcp(raw), http1));
     }
@@ -608,6 +619,12 @@ fn xhttp_download_tls(tls: &TlsOpts, ds: &XhttpDownloadOpts) -> TlsOpts {
     }
     if let Some(shadow_tls) = &ds.shadow_tls {
         side.shadow_tls = shadow_tls.clone();
+    }
+    if let Some(decoy) = &ds.decoy {
+        side.decoy = Some(decoy.clone());
+    }
+    if let Some(fragment) = &ds.fragment {
+        side.fragment = Some(fragment.clone());
     }
     side
 }

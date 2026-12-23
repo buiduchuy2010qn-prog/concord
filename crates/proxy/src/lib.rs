@@ -35,6 +35,7 @@ mod ssh;
 mod ssr;
 pub mod stack;
 mod tlsmap;
+mod tlsmap_evasion;
 mod trojan;
 mod tuic;
 mod uot;

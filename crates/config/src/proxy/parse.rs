@@ -5,8 +5,8 @@ use self::ss::parse_ss;
 mod tls;
 pub use self::tls::decode_ech_config;
 use self::tls::{
-    ech_opts, ignore_ws_reality, jls_auth, jls_opts, jls_plugin, plain_tls, reality_opts,
-    shadow_tls_layer, tls_opts, tls_without_reality,
+    decoy_opts, ech_opts, ignore_ws_reality, jls_auth, jls_opts, jls_plugin, plain_tls,
+    reality_opts, shadow_tls_layer, tls_fragment_opts, tls_opts, tls_without_reality,
 };
 mod masque;
 mod naive;
@@ -1367,5 +1367,115 @@ mod jls_tests {
                 "{config:?}"
             );
         }
+    }
+
+    #[test]
+    fn decoy_opts_and_tls_fragment_parse_and_validate() {
+        let valid = json!({
+            "name": "d1",
+            "type": "vless",
+            "server": "free.example.com",
+            "port": 443,
+            "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811",
+            "tls": true,
+            "servername": "cdn.example.net",
+            "decoy-opts": {
+                "sni": "free.example.com",
+                "method": "hello",
+                "ttl": 9,
+                "drop": "auto",
+                "strict": true
+            },
+            "tls-fragment": {
+                "enable": true,
+                "length": "40-80",
+                "interval": "5-15",
+                "max-split": 4
+            }
+        });
+        let ProxyParse::Ok(def) =
+            parse_proxy(valid.as_object().unwrap(), &Capabilities::full()).unwrap()
+        else {
+            panic!("expected ok");
+        };
+        let ProxyKind::Vless(opts) = &def.kind else {
+            panic!("expected vless");
+        };
+        let decoy = opts.tls.decoy.as_ref().unwrap();
+        assert_eq!(decoy.sni, "free.example.com");
+        assert_eq!(decoy.method, "hello");
+        assert_eq!(decoy.ttl, 9);
+        assert_eq!(decoy.drop, "auto");
+        assert!(decoy.strict);
+        let frag = opts.tls.fragment.as_ref().unwrap();
+        assert!(frag.enable);
+        assert_eq!(frag.length, "40-80");
+        assert_eq!(frag.interval, "5-15");
+        assert_eq!(frag.max_split, 4);
+
+        let hex_ok = json!({
+            "name": "dhex",
+            "type": "trojan",
+            "server": "a.test",
+            "port": 443,
+            "password": "pw",
+            "decoy-opts": {"method": "hex", "hex": "160301000401020304"}
+        });
+        assert!(matches!(
+            parse_proxy(hex_ok.as_object().unwrap(), &Capabilities::full()).unwrap(),
+            ProxyParse::Ok(_)
+        ));
+
+        let bad_sni = json!({
+            "name": "dbad",
+            "type": "trojan",
+            "server": "a.test",
+            "port": 443,
+            "password": "pw",
+            "decoy-opts": {"sni": "1.1.1.1"}
+        });
+        assert!(parse_proxy(bad_sni.as_object().unwrap(), &Capabilities::full()).is_err());
+
+        let bad_ttl = json!({
+            "name": "dbad2",
+            "type": "trojan",
+            "server": "a.test",
+            "port": 443,
+            "password": "pw",
+            "decoy-opts": {"sni": "free.example.com", "ttl": 300}
+        });
+        assert!(parse_proxy(bad_ttl.as_object().unwrap(), &Capabilities::full()).is_err());
+
+        let xhttp = json!({
+            "name": "dx",
+            "type": "vless",
+            "server": "up.example.com",
+            "port": 443,
+            "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811",
+            "tls": true,
+            "network": "xhttp",
+            "xhttp-opts": {
+                "path": "/x",
+                "download-settings": {
+                    "server": "dl.example.com",
+                    "port": 443,
+                    "tls": true,
+                    "decoy-opts": {"sni": "dl.example.com", "ttl": 6},
+                    "tls-fragment": {"enable": true, "length": "30-60"}
+                }
+            }
+        });
+        let ProxyParse::Ok(xdef) =
+            parse_proxy(xhttp.as_object().unwrap(), &Capabilities::full()).unwrap()
+        else {
+            panic!("expected xhttp ok");
+        };
+        let ProxyKind::Vless(xopts) = &xdef.kind else {
+            panic!("expected vless");
+        };
+        let dl = xopts.xhttp.as_ref().unwrap().download.as_ref().unwrap();
+        assert_eq!(dl.decoy.as_ref().unwrap().sni, "dl.example.com");
+        assert_eq!(dl.decoy.as_ref().unwrap().ttl, 6);
+        assert!(dl.fragment.as_ref().unwrap().enable);
     }
 }

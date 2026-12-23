@@ -71,6 +71,24 @@ pub struct JlsPlugin {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DecoyOpts {
+    pub sni: String,
+    pub method: String,
+    pub drop: String,
+    pub ttl: u8,
+    pub strict: bool,
+    pub hex: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TlsFragmentOpts {
+    pub enable: bool,
+    pub length: String,
+    pub interval: String,
+    pub max_split: u16,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TlsOpts {
     pub enabled: bool,
     pub server_name: String,
@@ -87,6 +105,8 @@ pub struct TlsOpts {
     pub jls: Option<JlsOpts>,
     pub ech: Option<EchOpts>,
     pub shadow_tls: Option<ShadowTlsLayer>,
+    pub decoy: Option<DecoyOpts>,
+    pub fragment: Option<TlsFragmentOpts>,
 }
 
 /// `shadow-tls-opts`: the ShadowTLS handshake takes the place of the node's TLS, which supplies
@@ -182,6 +202,8 @@ pub struct XhttpDownload {
     pub ech: Option<EchOpts>,
     /// `Some(None)` turns off the node's ShadowTLS for this side.
     pub shadow_tls: Option<Option<ShadowTlsLayer>>,
+    pub decoy: Option<DecoyOpts>,
+    pub fragment: Option<TlsFragmentOpts>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
