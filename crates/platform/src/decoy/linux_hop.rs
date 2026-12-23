@@ -81,7 +81,9 @@ impl HopProbe<'_> {
         if bind_rc != 0 {
             return false;
         }
-        let (level, opt) = ttl_sockopt(self.ipv6);
+        let ipv6_ttl = self.ipv6
+            && !matches!(self.remote.ip(), IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some());
+        let (level, opt) = ttl_sockopt(ipv6_ttl);
         if setsockopt_int(fd, level, opt, ttl).is_err() {
             return false;
         }

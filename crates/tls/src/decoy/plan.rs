@@ -8,7 +8,7 @@ pub(crate) const TLS_HANDSHAKE_RECORD: u8 = 0x16;
 pub(crate) const TLS_CLIENT_HELLO: u8 = 0x01;
 pub(crate) const TLS_RECORD_HEADER: usize = 5;
 const TLS_HANDSHAKE_HEADER: usize = 4;
-const TLS_SESSION_ID_AT: usize = TLS_RECORD_HEADER + TLS_HANDSHAKE_HEADER + 2 + 32;
+pub(crate) const TLS_SESSION_ID_AT: usize = TLS_RECORD_HEADER + TLS_HANDSHAKE_HEADER + 2 + 32;
 const TLS_EXTENSION_HEADER: usize = 4;
 const SNI_NAME_AT: usize = 9;
 const SNI_EXT_LEN_AT: usize = 2;
@@ -278,7 +278,10 @@ fn swap_plan(
     let mut cut = end.saturating_add(BYTES_AFTER_NAME);
     let last = rec_end.saturating_sub(TLS_RECORD_HEADER);
     if cut >= last {
-        cut = (start + end) / 2;
+        cut = ((start + end) / 2).min(last.saturating_sub(1));
+    }
+    if cut <= TLS_RECORD_HEADER {
+        return Err("ClientHello too short to frame");
     }
     let framed = tls_record_split(data, &[cut, last]).ok_or("ClientHello too short to frame")?;
     let real = framed.get(..rec_end).ok_or("short framed real")?.to_vec();
@@ -503,8 +506,8 @@ mod tests {
         assert_eq!(hello.get(s..e), Some(b"cdn.viettel.vn".as_slice()));
         assert_eq!(hello_session_id(&hello).map(<[u8]>::len), Some(32));
         let hs_body = hello.get(TLS_RECORD_HEADER..).unwrap_or_default();
-        let parsed = concord_common::tls_wire::parse_client_hello_sni(hs_body);
-        assert_eq!(parsed.ok().flatten(), Some("cdn.viettel.vn".to_string()));
+        let parsed = concord_common::tls_wire::sniff_client_hello_sni(hs_body);
+        assert_eq!(parsed.ok(), Some(b"cdn.viettel.vn".as_slice()));
     }
 
     #[test]

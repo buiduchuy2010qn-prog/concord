@@ -106,6 +106,8 @@ pub(crate) struct DecoyStream {
     phase: Phase,
     pending: Option<PendingDecoy>,
     sid: Option<Arc<SharedSid>>,
+    sid_buf: [u8; 80],
+    sid_seen: usize,
 }
 
 impl DecoyStream {
@@ -145,6 +147,8 @@ impl DecoyStream {
             phase: Phase::First,
             pending: None,
             sid: None,
+            sid_buf: [0u8; 80],
+            sid_seen: 0,
         })
     }
 
@@ -252,7 +256,8 @@ fn write_all_std(sock: &mut std::net::TcpStream, bytes: &[u8]) -> io::Result<()>
 
 fn unchanged(
     mut sock: std::net::TcpStream,
-    data: &[u8],
+    write_data: &[u8],
+    original_len: usize,
     strict: bool,
     why: &str,
 ) -> io::Result<DecoyOutcome> {
@@ -260,9 +265,9 @@ fn unchanged(
         return Err(io::Error::other(format!("decoy222 strict: {why}")));
     }
     tracing::warn!("decoy222: sent unchanged, {why}");
-    write_all_std(&mut sock, data)?;
+    write_all_std(&mut sock, write_data)?;
     Ok(DecoyOutcome {
-        original_len: data.len(),
+        original_len,
         cleanup: None,
         watch: None,
         advance_after_first: false,
@@ -274,12 +279,14 @@ fn run_decoy_job(mut args: JobArgs) -> io::Result<DecoyOutcome> {
     let payload = args.data.get(args.skip..).unwrap_or_default();
     let plan = match build_decoy_plan(payload, &args.opt) {
         Ok(p) => p,
-        Err(why) => return unchanged(args.sock, &args.data, args.opt.strict, why),
+        Err(why) => {
+            return unchanged(args.sock, &args.data, original_len, args.opt.strict, why);
+        }
     };
     if let Some(why) = plan.fallback_why
         && args.opt.strict
     {
-        return unchanged(args.sock, &args.data, true, why);
+        return unchanged(args.sock, &args.data, original_len, true, why);
     }
     let key = if args.opt.drop == DecoyDropMode::Auto {
         ttl_key(args.local, args.remote)
@@ -290,6 +297,7 @@ fn run_decoy_job(mut args: JobArgs) -> io::Result<DecoyOutcome> {
         return unchanged(
             args.sock,
             &args.data,
+            original_len,
             args.opt.strict,
             "no usable drop mode",
         );
@@ -349,7 +357,13 @@ fn run_decoy_job(mut args: JobArgs) -> io::Result<DecoyOutcome> {
         }
         Err(err) if !err.queued => {
             let rest = args.data.get(args.skip..).unwrap_or_default();
-            unchanged(args.sock, rest, args.opt.strict, &err.source.to_string())
+            unchanged(
+                args.sock,
+                rest,
+                original_len,
+                args.opt.strict,
+                &err.source.to_string(),
+            )
         }
         Err(err) => Err(err.source),
     }
@@ -427,10 +441,39 @@ impl AsyncRead for DecoyStream {
         let before = buf.filled().len();
         ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?;
         let newly = buf.filled().get(before..).unwrap_or_default();
-        if !newly.is_empty()
-            && let Some(sid) = this.sid.take()
-        {
-            sid.check_server_reply(newly);
+        if !newly.is_empty() && this.sid.is_some() {
+            let avail = this.sid_buf.len().saturating_sub(this.sid_seen);
+            let take = newly.len().min(avail);
+            if let (Some(dst), Some(src)) = (
+                this.sid_buf.get_mut(this.sid_seen..this.sid_seen + take),
+                newly.get(..take),
+            ) {
+                dst.copy_from_slice(src);
+                this.sid_seen += take;
+            }
+            if this.sid_buf.first() != Some(&super::plan::TLS_HANDSHAKE_RECORD) {
+                this.sid = None;
+                this.sid_seen = 0;
+            } else if this.sid_seen > super::plan::TLS_SESSION_ID_AT {
+                let sid_len = usize::from(
+                    this.sid_buf
+                        .get(super::plan::TLS_SESSION_ID_AT)
+                        .copied()
+                        .unwrap_or(0),
+                );
+                let need = super::plan::TLS_SESSION_ID_AT
+                    .saturating_add(1)
+                    .saturating_add(sid_len)
+                    .min(this.sid_buf.len());
+                if this.sid_seen >= need {
+                    if let Some(sid) = this.sid.take() {
+                        sid.check_server_reply(
+                            this.sid_buf.get(..this.sid_seen).unwrap_or_default(),
+                        );
+                    }
+                    this.sid_seen = 0;
+                }
+            }
         }
         Poll::Ready(Ok(()))
     }
@@ -515,5 +558,74 @@ impl Stream for DecoyStream {
         } else {
             split_with_lock(self)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn poll_read_buffers_record_io_chunks_to_detect_echoed_session_id() {
+        let (client_io, mut server_io) = tokio::io::duplex(256);
+        let (std_client, _std_server) = concord_test_support::std_tcp_pair();
+        let local = std_client
+            .local_addr()
+            .unwrap_or_else(|_| std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
+        let remote = std_client
+            .peer_addr()
+            .unwrap_or_else(|_| std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
+        let expected_sid = vec![0xAB; 32];
+        let shared = Arc::new(SharedSid {
+            sid: std::sync::Mutex::new(Some(expected_sid.clone())),
+            reported: AtomicBool::new(false),
+            key: String::new(),
+            drop: DecoyDrop::Ttl(6),
+        });
+        let mut stream = DecoyStream {
+            inner: Box::new(client_io),
+            sock: std_client,
+            local,
+            remote,
+            opt: DecoyOptions {
+                sni: "cdn.example.com".into(),
+                method: super::super::DecoyMethod::Hello,
+                drop: DecoyDropMode::Ttl(6),
+                strict: false,
+                hex: Vec::new(),
+            },
+            env: None,
+            tasks: Tasks::new(
+                Default::default(),
+                Default::default(),
+                tokio::runtime::Handle::current(),
+            ),
+            phase: Phase::Passthrough,
+            pending: None,
+            sid: Some(Arc::clone(&shared)),
+            sid_buf: [0u8; 80],
+            sid_seen: 0,
+        };
+
+        let mut server_hello = vec![0x16, 0x03, 0x03, 0x00, 0x4A];
+        server_hello.extend_from_slice(&[0x02, 0x00, 0x00, 0x46]); // ServerHello header
+        server_hello.extend_from_slice(&[0x03, 0x03]); // legacy_version
+        server_hello.extend_from_slice(&[0x11; 32]); // random
+        server_hello.push(32); // session_id_len
+        server_hello.extend_from_slice(&expected_sid);
+        server_hello.extend_from_slice(&[0x13, 0x01, 0x00]);
+        server_io.write_all(&server_hello).await.ok();
+
+        // Simulate RecordIo reading the 5-byte TLS record header first, then body.
+        let mut hdr = [0u8; 5];
+        stream.read_exact(&mut hdr).await.ok();
+        assert!(!shared.reported.load(Ordering::Relaxed));
+        assert!(stream.sid.is_some());
+
+        let mut rest = vec![0u8; server_hello.len() - 5];
+        stream.read_exact(&mut rest).await.ok();
+        assert!(shared.reported.load(Ordering::Relaxed));
+        assert!(stream.sid.is_none());
     }
 }

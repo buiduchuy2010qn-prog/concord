@@ -622,7 +622,8 @@ pub(super) fn send_decoy_blocking(
     drop: DecoyDrop,
 ) -> Result<Option<DecoyCleanup>, DecoySendError> {
     let fd = stream.as_raw_fd();
-    let ipv6 = remote.is_ipv6();
+    let ipv6_ttl =
+        remote.is_ipv6() && !matches!(remote.ip(), IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some());
     let mut buf = DecoyBuffer::new(decoy).map_err(|source| DecoySendError {
         queued: false,
         source,
@@ -633,7 +634,7 @@ pub(super) fn send_decoy_blocking(
         settle = rtt.clamp(DECOY_SETTLE_MIN, DECOY_SETTLE_MAX);
     }
     let _ = wait_unsent(fd);
-    let undo = apply_drop(fd, drop, remote.ip(), ipv6).map_err(|source| DecoySendError {
+    let undo = apply_drop(fd, drop, remote.ip(), ipv6_ttl).map_err(|source| DecoySendError {
         queued: false,
         source: io::Error::new(source.kind(), format!("failed to set {drop:?}: {source}")),
     })?;
@@ -676,9 +677,9 @@ mod tests {
         assert_eq!(std::mem::offset_of!(LinuxTcpInfo, tcpi_rtt), 68);
         #[cfg(not(target_arch = "x86"))]
         {
-            assert_eq!(std::mem::offset_of!(LinuxTcpInfo, tcpi_bytes_acked), 128);
-            assert_eq!(std::mem::offset_of!(LinuxTcpInfo, tcpi_bytes_received), 136);
-            assert_eq!(std::mem::offset_of!(LinuxTcpInfo, tcpi_bytes_retrans), 216);
+            assert_eq!(std::mem::offset_of!(LinuxTcpInfo, tcpi_bytes_acked), 120);
+            assert_eq!(std::mem::offset_of!(LinuxTcpInfo, tcpi_bytes_received), 128);
+            assert_eq!(std::mem::offset_of!(LinuxTcpInfo, tcpi_bytes_retrans), 208);
         }
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         {

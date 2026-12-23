@@ -187,7 +187,12 @@ impl Engine {
         let options = tether_options(mtu, &address, &dns)?;
         let engine = Arc::clone(self);
         let started = self.own.spawn_to_end_join(async move {
-            let _state = state;
+            let state = state;
+            let congestion = state
+                .as_ref()
+                .map(|applied| applied.tun.congestion_controller.as_str())
+                .filter(|name| !name.is_empty())
+                .map_or_else(|| congestion_of("bbr"), congestion_of);
             let mut slot = engine.tether_tun.lock().await;
             slot.close().await;
             if !engine.is_running() {
@@ -198,7 +203,7 @@ impl Engine {
             let starting = engine.begin_tun(
                 &options,
                 DeviceSource::Adopt(fd),
-                Congestion::Cubic,
+                congestion,
                 None,
                 !allow_quic,
             );

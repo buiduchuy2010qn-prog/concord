@@ -64,15 +64,42 @@ fn apply_ws_early_data(opts: &mut Map, network: &str, early: i64) {
     }
 }
 
-fn insert_decoy_opts(proxy: &mut Map, spoof: &str, spoof_ttl: &str) {
-    let sni = spoof.trim().to_ascii_lowercase();
-    if sni.is_empty() {
+fn is_valid_decoy_domain(sni: &str) -> bool {
+    if sni.is_empty()
+        || sni.len() > 253
+        || sni.parse::<std::net::IpAddr>().is_ok()
+        || !sni.contains('.')
+    {
+        return false;
+    }
+    sni.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    })
+}
+
+fn insert_decoy_opts(proxy: &mut Map, spoof: &str, spoof_method: &str, spoof_ttl: &str) {
+    let sni = spoof.trim().trim_end_matches('.').to_ascii_lowercase();
+    if !is_valid_decoy_domain(&sni) {
         return;
     }
+    let method = match spoof_method.trim().to_ascii_lowercase().as_str() {
+        "" | "decoy222" | "hello" | "clienthello" => "hello",
+        "swap" | "fullhello" => "swap",
+        "get" => "get",
+        "post" => "post",
+        "none" | "off" | "disabled" => return,
+        _ => "hello",
+    };
     let ttl = spoof_ttl.trim().parse::<u8>().ok().filter(|&v| v >= 1);
     let mut decoy = into_map(json!({
         "sni": sni,
-        "method": "hello",
+        "method": method,
         "drop": ttl.map_or_else(|| "auto".to_string(), |v| v.to_string()),
     }));
     if let Some(t) = ttl {
@@ -119,7 +146,12 @@ pub(super) fn decode_trojan(
     }
     map.insert("client-fingerprint".into(), text(client_fingerprint(&link)));
     insert_text(&mut map, "fingerprint", link.get("pcs"));
-    insert_decoy_opts(&mut map, link.get("spoof"), link.get("spoofTTL"));
+    insert_decoy_opts(
+        &mut map,
+        link.get("spoof"),
+        link.get("spoofMethod"),
+        link.get("spoofTTL"),
+    );
     out.push(map);
 }
 
@@ -168,7 +200,12 @@ fn v_share_link(
         proxy.insert("client-fingerprint".into(), text(client_fingerprint(link)));
         insert_alpn(proxy, link.get("alpn"));
         insert_text(proxy, "fingerprint", link.get("pcs"));
-        insert_decoy_opts(proxy, link.get("spoof"), link.get("spoofTTL"));
+        insert_decoy_opts(
+            proxy,
+            link.get("spoof"),
+            link.get("spoofMethod"),
+            link.get("spoofTTL"),
+        );
     }
     insert_text(proxy, "servername", link.get("sni"));
     if !link.get("pbk").is_empty() {
@@ -309,17 +346,18 @@ pub(super) fn decode_vmess(
     if let Some(Value::String(tls)) = values.get("tls") {
         if tls.to_lowercase().ends_with("tls") {
             vmess.insert("tls".into(), Value::Bool(true));
+            let spoof = str_of("spoof");
+            let spoof_method = str_of("spoofMethod");
+            let spoof_ttl = match values.get("spoofTTL") {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Number(n)) => n.to_string(),
+                _ => String::new(),
+            };
+            insert_decoy_opts(&mut vmess, &spoof, &spoof_method, &spoof_ttl);
         }
         if let Some(Value::String(alpn)) = values.get("alpn") {
             vmess.insert("alpn".into(), split_alpn(alpn));
         }
-        let spoof = str_of("spoof");
-        let spoof_ttl = match values.get("spoofTTL") {
-            Some(Value::String(s)) => s.clone(),
-            Some(Value::Number(n)) => n.to_string(),
-            _ => String::new(),
-        };
-        insert_decoy_opts(&mut vmess, &spoof, &spoof_ttl);
     }
     apply_vmess_transport(
         &mut vmess,

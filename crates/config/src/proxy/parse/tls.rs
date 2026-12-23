@@ -166,7 +166,11 @@ pub(super) fn decoy_opts(f: &mut Fields<'_>) -> R<Option<DecoyOpts>> {
     let Some(mut d) = f.sub("decoy-opts")? else {
         return Ok(None);
     };
-    let sni = d.string("sni")?.trim().to_ascii_lowercase();
+    let sni = d
+        .string("sni")?
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     let method = d.string("method")?.trim().to_ascii_lowercase();
     let drop = d.string("drop")?.trim().to_ascii_lowercase();
     let ttl_raw = d.i64("ttl")?;
@@ -232,6 +236,8 @@ fn is_valid_decoy_host(name: &str) -> bool {
             && label
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
     })
 }
 

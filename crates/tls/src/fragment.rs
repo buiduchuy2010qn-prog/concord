@@ -291,7 +291,7 @@ mod tests {
             intervals_ms: vec![(0, 0)],
             max_split: 0,
         };
-        let mut frag = FragmentStream::new(Box::new(client_io), opts);
+        let mut frag = FragmentStream::wrap(Box::new(client_io), opts);
         let writer = tokio::spawn(async move {
             frag.write_all(&hello).await.ok();
             frag.flush().await.ok();
@@ -314,10 +314,8 @@ mod tests {
         }
         assert!(records >= 2, "expected >=2 TLS records, got {records}");
         assert_eq!(
-            concord_common::tls_wire::parse_client_hello_sni(&body)
-                .ok()
-                .flatten(),
-            Some("example.com".to_string())
+            concord_common::tls_wire::sniff_client_hello_sni(&body).ok(),
+            Some(b"example.com".as_slice())
         );
     }
 

@@ -665,14 +665,14 @@ mod tests {
     }
 
     #[test]
-    fn name_rewrites_require_exact_match_spans() {
+    fn name_rewrites_accept_escaped_class_literals() {
         let rewrite = json!([{"pattern": r"[\d-.]$", "target": "x"}]);
         assert!(
-            read_proxy_provider(
+            parse_proxy_provider(
                 "p",
-                map(json!({"type": "file", "path": "a", "override": {"proxy-name": rewrite}})),
+                &map(json!({"type": "file", "path": "a", "override": {"proxy-name": rewrite}})),
             )
-            .is_err()
+            .is_ok()
         );
     }
 

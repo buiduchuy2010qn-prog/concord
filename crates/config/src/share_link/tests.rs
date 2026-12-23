@@ -766,7 +766,7 @@ fn spoof_params_round_trip_on_vless_trojan_and_vmess() {
     let vless = decode_link(vless_uri);
     assert_eq!(
         vless[0]["decoy-opts"],
-        json!({"sni": "free.example.com", "method": "hello", "ttl": 7})
+        json!({"sni": "free.example.com", "method": "hello", "drop": "7", "ttl": 7})
     );
     let encoded_vless = encode_link(&vless[0]);
     assert!(
@@ -783,7 +783,7 @@ fn spoof_params_round_trip_on_vless_trojan_and_vmess() {
     let trojan = decode_link(trojan_uri);
     assert_eq!(
         trojan[0]["decoy-opts"],
-        json!({"sni": "free.example.com", "method": "hello"})
+        json!({"sni": "free.example.com", "method": "hello", "drop": "auto"})
     );
     let encoded_trojan = encode_link(&trojan[0]);
     assert!(
@@ -813,12 +813,79 @@ fn spoof_params_round_trip_on_vless_trojan_and_vmess() {
     let vmess = decode_link(&format!("vmess://{vmess_b64}"));
     assert_eq!(
         vmess[0]["decoy-opts"],
-        json!({"sni": "free.example.com", "method": "hello", "ttl": 5})
+        json!({"sni": "free.example.com", "method": "hello", "drop": "5", "ttl": 5})
     );
     let encoded_vmess = encode_link(&vmess[0]);
     let decoded_vmess = decode_subscription(&encoded_vmess).unwrap_or_default();
     assert_eq!(
         decoded_vmess[0]["decoy-opts"],
-        json!({"sni": "free.example.com", "method": "hello", "ttl": 5})
+        json!({"sni": "free.example.com", "method": "hello", "drop": "5", "ttl": 5})
+    );
+
+    // Non-default spoofMethod=swap round-trips on VLESS.
+    let swap_uri = "vless://b831381d-6324-4d53-ad4f-8cda48b30811@free.example.com:443?security=tls&sni=cdn.example.net&type=ws&spoof=free.example.com.&spoofMethod=swap&spoofTTL=8#sw";
+    let swap = decode_link(swap_uri);
+    assert_eq!(
+        swap[0]["decoy-opts"],
+        json!({"sni": "free.example.com", "method": "swap", "drop": "8", "ttl": 8})
+    );
+    let encoded_swap = encode_link(&swap[0]);
+    assert!(encoded_swap.contains("spoofMethod=swap"), "{encoded_swap}");
+
+    // spoofMethod=off and invalid IP spoof do not attach decoy-opts and keep the node importable.
+    let off_uri = "vless://b831381d-6324-4d53-ad4f-8cda48b30811@free.example.com:443?security=tls&sni=cdn.example.net&type=ws&spoof=free.example.com&spoofMethod=off#off";
+    let off = decode_link(off_uri);
+    assert_eq!(off.len(), 1);
+    assert!(off[0].get("decoy-opts").is_none());
+
+    let bad_ip_uri = "vless://b831381d-6324-4d53-ad4f-8cda48b30811@1.1.1.1:443?security=tls&sni=cdn.example.net&type=ws&spoof=1.1.1.1#ip";
+    let bad_ip = decode_link(bad_ip_uri);
+    assert_eq!(bad_ip.len(), 1);
+    assert!(bad_ip[0].get("decoy-opts").is_none());
+
+    // Plain non-TLS VMess (e.g., VinaPhone HTTP 80) ignores spoof.
+    let plain_vmess_payload = json!({
+        "v": "2",
+        "ps": "vm-http80",
+        "add": "node.example.com",
+        "port": "80",
+        "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+        "aid": "0",
+        "net": "ws",
+        "tls": "",
+        "spoof": "free.example.com",
+    });
+    let plain_b64 =
+        base64::engine::general_purpose::STANDARD.encode(plain_vmess_payload.to_string());
+    let plain_vmess = decode_link(&format!("vmess://{plain_b64}"));
+    assert_eq!(plain_vmess.len(), 1);
+    assert!(plain_vmess[0].get("decoy-opts").is_none());
+
+    // VMess JSON (alterId > 0) preserves spoof, spoofMethod, and spoofTTL on round-trip.
+    let aid_payload = json!({
+        "v": "2",
+        "ps": "vm-aid",
+        "add": "free.example.com",
+        "port": "443",
+        "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+        "aid": "2",
+        "net": "ws",
+        "tls": "tls",
+        "sni": "cdn.example.net",
+        "spoof": "free.example.com",
+        "spoofMethod": "swap",
+        "spoofTTL": 6,
+    });
+    let aid_b64 = base64::engine::general_purpose::STANDARD.encode(aid_payload.to_string());
+    let aid_vmess = decode_link(&format!("vmess://{aid_b64}"));
+    assert_eq!(
+        aid_vmess[0]["decoy-opts"],
+        json!({"sni": "free.example.com", "method": "swap", "drop": "6", "ttl": 6})
+    );
+    let encoded_aid = encode_link(&aid_vmess[0]);
+    let decoded_aid = decode_subscription(&encoded_aid).unwrap_or_default();
+    assert_eq!(
+        decoded_aid[0]["decoy-opts"],
+        json!({"sni": "free.example.com", "method": "swap", "drop": "6", "ttl": 6})
     );
 }

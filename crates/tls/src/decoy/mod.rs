@@ -58,6 +58,8 @@ pub fn is_valid_decoy_sni(name: &str) -> bool {
         if !label
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || label.starts_with('-')
+            || label.ends_with('-')
         {
             return false;
         }

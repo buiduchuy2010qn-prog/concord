@@ -522,32 +522,16 @@ pub(crate) async fn build(
         },
         refuse_all: profile.refuse_all,
     });
-    #[cfg(feature = "server")]
-    let (inbounds, carried) =
-        build_inbounds(shared, previous, home, &trust, dns, &profile.inbounds);
-    #[cfg(not(feature = "server"))]
-    let inbounds = crate::inbounds::build(&profile.inbounds);
-    let applied = Applied {
-        inbounds,
-        inbound_tls: None,
-        tun_inet4: crate::tun::inet4_of(profile.dns.fake_ip_range),
-        dns_listen: if profile.dns.enable {
-            profile.dns.listen.clone()
-        } else {
-            String::new()
-        },
-        dns_listen_mark: profile.dns.listen_routing_mark,
-        store_fake_ip: profile.store_fake_ip,
-        sniffing: profile.sniffer.enable,
-        fell_back: profile.refuse_all,
-        tun: profile.tun,
-        ntp: profile.ntp,
-        general: profile.general,
-        mesh: mesh_spec,
-        stop: CancellationToken::new(),
+    let applied = build_applied(
+        shared,
         #[cfg(feature = "server")]
-        carried,
-    };
+        previous,
+        home,
+        &trust,
+        dns,
+        &profile,
+        mesh_spec,
+    );
     Ok(Built {
         runtime,
         applied,
@@ -561,6 +545,45 @@ pub(crate) async fn build(
         globals,
         restore_selections: profile.store_selected,
     })
+}
+
+fn build_applied(
+    shared: &Shared,
+    #[cfg(feature = "server")] previous: Option<&Applied>,
+    home: &Arc<HomeDir>,
+    trust: &Arc<TrustStore>,
+    dns: Arc<Resolver>,
+    profile: &Profile,
+    mesh: Option<concord_mesh::TailscaleSpec>,
+) -> Applied {
+    #[cfg(feature = "server")]
+    let (inbounds, carried) = build_inbounds(shared, previous, home, trust, dns, &profile.inbounds);
+    #[cfg(not(feature = "server"))]
+    let inbounds = {
+        let _ = (shared, home, trust, dns);
+        crate::inbounds::build(&profile.inbounds)
+    };
+    Applied {
+        inbounds,
+        inbound_tls: None,
+        tun_inet4: crate::tun::inet4_of(profile.dns.fake_ip_range),
+        dns_listen: if profile.dns.enable {
+            profile.dns.listen.clone()
+        } else {
+            String::new()
+        },
+        dns_listen_mark: profile.dns.listen_routing_mark,
+        store_fake_ip: profile.store_fake_ip,
+        sniffing: profile.sniffer.enable,
+        fell_back: profile.refuse_all,
+        tun: profile.tun.clone(),
+        ntp: profile.ntp.clone(),
+        general: profile.general.clone(),
+        mesh,
+        stop: CancellationToken::new(),
+        #[cfg(feature = "server")]
+        carried,
+    }
 }
 
 #[cfg(feature = "server")]

@@ -267,6 +267,20 @@ fn vmess(f: Fields<'_>) -> String {
         values.insert("sni", json!(f.str("servername")));
         values.insert("alpn", json!(f.list("alpn").join(",")));
         values.insert("fp", json!(f.str("client-fingerprint")));
+        let decoy = f.sub("decoy-opts");
+        let decoy_sni = decoy.str("sni");
+        if !decoy_sni.is_empty() {
+            values.insert("spoof", json!(decoy_sni));
+            let method = match decoy.str("method").as_str() {
+                "" | "hello" | "clienthello" => "decoy222".to_string(),
+                other => other.to_string(),
+            };
+            values.insert("spoofMethod", json!(method));
+            let ttl = decoy.str("ttl");
+            if !ttl.is_empty() && ttl != "0" {
+                values.insert("spoofTTL", json!(ttl));
+            }
+        }
     }
     let data = serde_json::to_string(&values).unwrap_or_default();
     format!("vmess://{}", STANDARD.encode(data.as_bytes()))
@@ -291,7 +305,11 @@ fn write_decoy_query(query: &mut Query, decoy: Fields<'_>) {
         return;
     }
     set(query, "spoof", &sni);
-    set(query, "spoofMethod", "decoy222");
+    let method = match decoy.str("method").as_str() {
+        "" | "hello" | "clienthello" => "decoy222".to_string(),
+        other => other.to_string(),
+    };
+    set(query, "spoofMethod", &method);
     let ttl = decoy.str("ttl");
     if !ttl.is_empty() && ttl != "0" {
         set(query, "spoofTTL", &ttl);
