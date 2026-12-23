@@ -57,7 +57,7 @@ pub struct TlsConnector {
     fingerprint: Option<ClientFingerprint>,
     ech: Option<Box<LazyEch>>,
     retry: EchRetry,
-    evasion: TlsEvasion,
+    evasion: Option<Box<TlsEvasion>>,
 }
 
 #[derive(Clone, Default)]
@@ -69,13 +69,16 @@ struct TlsEvasion {
 }
 
 impl TlsEvasion {
-    fn from_options(options: &TlsOptions) -> Self {
-        Self {
+    fn from_options(options: &TlsOptions) -> Option<Box<Self>> {
+        if options.decoy.is_none() && options.fragment.is_none() {
+            return None;
+        }
+        Some(Box::new(Self {
             decoy: options.decoy.clone(),
             decoy_env: options.decoy_env.clone(),
             fragment: options.fragment.clone(),
             tasks: options.tasks.clone(),
-        }
+        }))
     }
 
     fn wrap(&self, io: BoxStream) -> BoxStream {
@@ -90,7 +93,7 @@ impl TlsEvasion {
             );
         }
         if let Some(fragment) = &self.fragment {
-            return crate::fragment::FragmentStream::new(io, fragment.clone());
+            return crate::fragment::FragmentStream::wrap(io, fragment.clone());
         }
         io
     }
@@ -284,7 +287,7 @@ impl TlsConnector {
             fingerprint: None,
             ech: None,
             retry: EchRetry::default(),
-            evasion: TlsEvasion::default(),
+            evasion: None,
         })
     }
 
@@ -445,7 +448,10 @@ impl TlsConnector {
         name: ServerName<'static>,
         reads: Reads,
     ) -> io::Result<TlsConn> {
-        let io = self.evasion.wrap(io);
+        let io = match &self.evasion {
+            Some(evasion) => evasion.wrap(io),
+            None => io,
+        };
         let aligned = reads == Reads::Aligned;
         let mut conn = match &self.engine {
             Engine::Rustls(config) if reads != Reads::Buffered => TlsConn::Record(Box::new(

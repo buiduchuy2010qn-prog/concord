@@ -31,10 +31,7 @@ fn hex_decode_decoy(raw: &str) -> Result<Vec<u8>, BuildError> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     };
-    for pair in stripped.as_bytes().chunks_exact(2) {
-        let &[b0, b1] = pair else {
-            continue;
-        };
+    for &[b0, b1] in stripped.as_bytes().as_chunks::<2>().0 {
         let (Some(hi), Some(lo)) = (nibble(b0), nibble(b1)) else {
             return Err(BuildError::invalid("decoy-opts.hex contains non-hex byte"));
         };
@@ -43,10 +40,12 @@ fn hex_decode_decoy(raw: &str) -> Result<Vec<u8>, BuildError> {
     Ok(out)
 }
 
+pub(crate) type MappedDecoy = (Option<DecoyOptions>, Option<Arc<dyn DecoyEnvLookup>>);
+
 pub(crate) fn map_decoy(
     decoy: Option<&DecoyOpts>,
     allow_decoy: bool,
-) -> Result<(Option<DecoyOptions>, Option<Arc<dyn DecoyEnvLookup>>), BuildError> {
+) -> Result<MappedDecoy, BuildError> {
     let Some(opts) = decoy.filter(|_| allow_decoy) else {
         return Ok((None, None));
     };

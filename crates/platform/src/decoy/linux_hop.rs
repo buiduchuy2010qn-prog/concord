@@ -172,8 +172,10 @@ fn poll_hop(fds: &[c_int], ttls: &[i32], wait: Duration) -> i32 {
             if p.fd < 0 || p.revents == 0 {
                 continue;
             }
-            if getsockopt_int(p.fd, libc::SOL_SOCKET, libc::SO_ERROR) == Ok(0)
-                && (hop == 0 || ttl < hop)
+            if matches!(
+                getsockopt_int(p.fd, libc::SOL_SOCKET, libc::SO_ERROR),
+                Ok(0)
+            ) && (hop == 0 || ttl < hop)
             {
                 let grace = HOP_GRACE_MIN.max(start.elapsed() / 4);
                 let new_deadline = Instant::now() + grace;

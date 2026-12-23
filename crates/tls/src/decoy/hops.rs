@@ -145,7 +145,7 @@ impl TtlCache {
         let mut strikes = 0;
         let mut bad = [false; DecoyDrop::KIND_COUNT];
         let mut gone = [false; DecoyDrop::KIND_COUNT];
-        let existed = state.entries.get(key).is_some();
+        let existed = state.entries.contains_key(key);
         if let Some(prev) = state.entries.get(key) {
             margin = prev.margin;
             bad = prev.bad;

@@ -1473,7 +1473,10 @@ mod jls_tests {
         let ProxyKind::Vless(xopts) = &xdef.kind else {
             panic!("expected vless");
         };
-        let dl = xopts.xhttp.as_ref().unwrap().download.as_ref().unwrap();
+        let Transport::Xhttp(xh) = &xopts.transport else {
+            panic!("expected xhttp transport");
+        };
+        let dl = xh.download.as_ref().unwrap();
         assert_eq!(dl.decoy.as_ref().unwrap().sni, "dl.example.com");
         assert_eq!(dl.decoy.as_ref().unwrap().ttl, 6);
         assert!(dl.fragment.as_ref().unwrap().enable);

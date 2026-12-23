@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use rand::Rng as _;
+use rand::RngExt as _;
 
 use super::{DecoyMethod, DecoyOptions};
 
@@ -195,9 +195,7 @@ fn spare_grease_type(seen: &BTreeSet<u16>) -> Option<[u8; 2]> {
         if !seen.contains(&code) {
             return Some([v, v]);
         }
-        let Some(next) = v.checked_add(0x10) else {
-            return None;
-        };
+        let next = v.checked_add(0x10)?;
         v = next;
     }
 }

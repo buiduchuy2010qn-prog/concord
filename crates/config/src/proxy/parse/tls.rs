@@ -173,7 +173,7 @@ pub(super) fn decoy_opts(f: &mut Fields<'_>) -> R<Option<DecoyOpts>> {
     let strict = d.boolean("strict")?;
     let hex = d.string("hex")?.trim().to_string();
     d.finish()?;
-    if ttl_raw < 0 || ttl_raw > 255 {
+    if !(0..=255).contains(&ttl_raw) {
         return Err(Fail::Hard(ConfigError::new(
             "decoy-opts.ttl must be between 0 and 255",
         )));
@@ -241,10 +241,7 @@ fn hex_decode_bytes(raw: &str) -> Option<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(raw.len() / 2);
     let bytes = raw.as_bytes();
-    for pair in bytes.chunks_exact(2) {
-        let &[b0, b1] = pair else {
-            return None;
-        };
+    for &[b0, b1] in bytes.as_chunks::<2>().0 {
         let hi = hex_nibble(b0)?;
         let lo = hex_nibble(b1)?;
         out.push((hi << 4) | lo);

@@ -174,7 +174,7 @@ impl DecoyStream {
         self.pending = None;
         let outcome = joined.map_err(io::Error::other)??;
         if let Some(cleanup) = outcome.cleanup {
-            let _ = self.tasks.spawn_blocking(move || cleanup.run());
+            drop(self.tasks.spawn_blocking(move || cleanup.run()));
         }
         if let Some(watch) = outcome.watch {
             if let Some(sid) = &watch.sid {

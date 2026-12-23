@@ -5,7 +5,7 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use concord_common::{BoxRead, BoxStream, BoxWrite, Stream, split_with_lock, stream_policy};
-use rand::Rng as _;
+use rand::RngExt as _;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Sleep;
 
@@ -134,7 +134,7 @@ pub(crate) struct FragmentStream {
 }
 
 impl FragmentStream {
-    pub(crate) fn new(io: BoxStream, opts: TlsFragmentOptions) -> BoxStream {
+    pub(crate) fn wrap(io: BoxStream, opts: TlsFragmentOptions) -> BoxStream {
         Box::new(Self {
             inner: io,
             opts,
