@@ -276,8 +276,8 @@ fn vmess(f: Fields<'_>) -> String {
                 other => other.to_string(),
             };
             values.insert("spoofMethod", json!(method));
-            let ttl = decoy.str("ttl");
-            if !ttl.is_empty() && ttl != "0" {
+            let ttl = decoy_ttl_export(decoy);
+            if !ttl.is_empty() {
                 values.insert("spoofTTL", json!(ttl));
             }
         }
@@ -299,6 +299,18 @@ fn vless(f: Fields<'_>) -> String {
     )
 }
 
+fn decoy_ttl_export(decoy: Fields<'_>) -> String {
+    let ttl = decoy.str("ttl");
+    if !ttl.is_empty() && ttl != "0" {
+        return ttl;
+    }
+    let drop = decoy.str("drop");
+    if drop.parse::<u8>().is_ok_and(|v| v > 0) {
+        return drop;
+    }
+    String::new()
+}
+
 fn write_decoy_query(query: &mut Query, decoy: Fields<'_>) {
     let sni = decoy.str("sni");
     if sni.is_empty() {
@@ -310,8 +322,8 @@ fn write_decoy_query(query: &mut Query, decoy: Fields<'_>) {
         other => other.to_string(),
     };
     set(query, "spoofMethod", &method);
-    let ttl = decoy.str("ttl");
-    if !ttl.is_empty() && ttl != "0" {
+    let ttl = decoy_ttl_export(decoy);
+    if !ttl.is_empty() {
         set(query, "spoofTTL", &ttl);
     }
 }

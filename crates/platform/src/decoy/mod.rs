@@ -87,7 +87,7 @@ impl std::error::Error for DecoySendError {
 
 /// Background cleanup handle (used on Windows to wait on `TransmitFile`'s `OVERLAPPED` event,
 /// close the temp file, and release the 2-slot permit after the kernel finishes reading it).
-pub struct DecoyCleanup(Box<dyn FnOnce() + Send>);
+pub struct DecoyCleanup(Option<Box<dyn FnOnce() + Send>>);
 
 impl DecoyCleanup {
     #[cfg_attr(
@@ -95,11 +95,21 @@ impl DecoyCleanup {
         allow(dead_code, reason = "only used on Windows TransmitFile")
     )]
     pub(crate) fn new(work: impl FnOnce() + Send + 'static) -> Self {
-        Self(Box::new(work))
+        Self(Some(Box::new(work)))
     }
 
-    pub fn run(self) {
-        (self.0)();
+    pub fn run(mut self) {
+        if let Some(work) = self.0.take() {
+            work();
+        }
+    }
+}
+
+impl Drop for DecoyCleanup {
+    fn drop(&mut self) {
+        if let Some(work) = self.0.take() {
+            work();
+        }
     }
 }
 

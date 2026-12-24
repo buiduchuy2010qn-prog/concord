@@ -25,6 +25,7 @@ struct HopProbe<'a> {
 impl HopProbe<'_> {
     fn round(&self, ttls: &[i32]) -> i32 {
         let mut fds = Vec::with_capacity(ttls.len());
+        let mut all_started = true;
         let mut hop = 0;
         for &ttl in ttls {
             // SAFETY: creates a non-blocking TCP probe socket owned by `fds`.
@@ -36,14 +37,16 @@ impl HopProbe<'_> {
                 )
             };
             if fd < 0 {
+                all_started = false;
                 break;
             }
             fds.push(fd);
             if !self.connect_probe(fd, ttl) {
+                all_started = false;
                 break;
             }
         }
-        if fds.len() == ttls.len() {
+        if all_started && fds.len() == ttls.len() {
             hop = poll_hop(&fds, ttls, self.wait);
         }
         for fd in fds {
@@ -174,10 +177,14 @@ fn poll_hop(fds: &[c_int], ttls: &[i32], wait: Duration) -> i32 {
             if p.fd < 0 || p.revents == 0 {
                 continue;
             }
-            if matches!(
-                getsockopt_int(p.fd, libc::SOL_SOCKET, libc::SO_ERROR),
-                Ok(0)
-            ) && (hop == 0 || ttl < hop)
+            let writable = (p.revents & libc::POLLOUT) != 0
+                && (p.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) == 0;
+            if writable
+                && matches!(
+                    getsockopt_int(p.fd, libc::SOL_SOCKET, libc::SO_ERROR),
+                    Ok(0)
+                )
+                && (hop == 0 || ttl < hop)
             {
                 let grace = HOP_GRACE_MIN.max(start.elapsed() / 4);
                 let new_deadline = Instant::now() + grace;

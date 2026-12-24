@@ -42,6 +42,7 @@ struct WatchSpec {
     sent: Instant,
     key: String,
     sid: Option<Arc<SharedSid>>,
+    cancel: Arc<AtomicBool>,
 }
 
 struct SharedSid {
@@ -95,9 +96,35 @@ struct JobArgs {
     env: Option<(Arc<dyn SocketFactory>, SockOpts)>,
 }
 
+struct WatchCancelGuard {
+    cancel: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl WatchCancelGuard {
+    fn new(cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            cancel,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for WatchCancelGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 pub(crate) struct DecoyStream {
     inner: BoxStream,
-    sock: std::net::TcpStream,
+    sock: Option<std::net::TcpStream>,
     local: SocketAddr,
     remote: SocketAddr,
     opt: DecoyOptions,
@@ -105,6 +132,7 @@ pub(crate) struct DecoyStream {
     tasks: Tasks,
     phase: Phase,
     pending: Option<PendingDecoy>,
+    watch_cancel: Option<WatchCancelGuard>,
     sid: Option<Arc<SharedSid>>,
     sid_buf: [u8; 80],
     sid_seen: usize,
@@ -138,7 +166,7 @@ impl DecoyStream {
         };
         Box::new(Self {
             inner: io,
-            sock,
+            sock: Some(sock),
             local,
             remote,
             opt,
@@ -146,6 +174,7 @@ impl DecoyStream {
             tasks,
             phase: Phase::First,
             pending: None,
+            watch_cancel: None,
             sid: None,
             sid_buf: [0u8; 80],
             sid_seen: 0,
@@ -153,7 +182,13 @@ impl DecoyStream {
     }
 
     fn start_job(&mut self, data: Vec<u8>, skip: usize, first: bool) -> io::Result<()> {
-        let sock = self.sock.try_clone()?;
+        let Some(ref owned) = self.sock else {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "decoy socket already released",
+            ));
+        };
+        let sock = owned.try_clone()?;
         let env = self.env.as_ref().and_then(|e| e.current_sockets());
         let args = JobArgs {
             data,
@@ -184,12 +219,14 @@ impl DecoyStream {
             if let Some(sid) = &watch.sid {
                 self.sid = Some(Arc::clone(sid));
             }
+            self.watch_cancel = Some(WatchCancelGuard::new(Arc::clone(&watch.cancel)));
             self.tasks.spawn(watch_decoy(watch));
         }
         if outcome.advance_after_first {
             self.phase = Phase::AfterFirst;
         } else {
             self.phase = Phase::Passthrough;
+            self.sock = None;
         }
         Poll::Ready(Ok(outcome.original_len))
     }
@@ -343,6 +380,7 @@ fn run_decoy_job(mut args: JobArgs) -> io::Result<DecoyOutcome> {
                     sent,
                     key,
                     sid: sid.clone(),
+                    cancel: Arc::new(AtomicBool::new(false)),
                 })
             } else {
                 None
@@ -374,6 +412,9 @@ async fn watch_decoy(spec: WatchSpec) {
     let ack_deadline = Instant::now() + ACK_WAIT;
     let mut wait = Duration::from_millis(5);
     while Instant::now() < ack_deadline {
+        if spec.cancel.load(Ordering::Relaxed) {
+            return;
+        }
         let Some(info) = tcp_snapshot(&spec.sock) else {
             return;
         };
@@ -402,6 +443,9 @@ async fn watch_decoy(spec: WatchSpec) {
     let verdict_deadline = Instant::now() + VERDICT_WAIT;
     let mut info = last;
     loop {
+        if spec.cancel.load(Ordering::Relaxed) {
+            return;
+        }
         let got = info
             .bytes_received
             .saturating_sub(spec.before.bytes_received);
@@ -503,6 +547,7 @@ impl AsyncWrite for DecoyStream {
                     this.poll_pending(cx)
                 } else {
                     this.phase = Phase::Passthrough;
+                    this.sock = None;
                     Pin::new(&mut this.inner).poll_write(cx, buf)
                 }
             }
@@ -542,18 +587,24 @@ impl Stream for DecoyStream {
         }
     }
 
-    fn into_tcp(self: Box<Self>) -> Result<concord_common::OwnedTcp, BoxStream> {
+    fn into_tcp(mut self: Box<Self>) -> Result<concord_common::OwnedTcp, BoxStream> {
         if matches!(self.phase, Phase::Passthrough) && self.pending.is_none() && self.sid.is_none()
         {
+            if let Some(guard) = self.watch_cancel.as_mut() {
+                guard.disarm();
+            }
             self.inner.into_tcp()
         } else {
             Err(self)
         }
     }
 
-    fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
+    fn into_split(mut self: Box<Self>) -> (BoxRead, BoxWrite) {
         if matches!(self.phase, Phase::Passthrough) && self.pending.is_none() && self.sid.is_none()
         {
+            if let Some(guard) = self.watch_cancel.as_mut() {
+                guard.disarm();
+            }
             self.inner.into_split()
         } else {
             split_with_lock(self)
@@ -585,7 +636,7 @@ mod tests {
         });
         let mut stream = DecoyStream {
             inner: Box::new(client_io),
-            sock: std_client,
+            sock: Some(std_client),
             local,
             remote,
             opt: DecoyOptions {
@@ -603,6 +654,7 @@ mod tests {
             ),
             phase: Phase::Passthrough,
             pending: None,
+            watch_cancel: None,
             sid: Some(Arc::clone(&shared)),
             sid_buf: [0u8; 80],
             sid_seen: 0,

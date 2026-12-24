@@ -609,6 +609,7 @@ mod tests {
         let tracker = tokio_util::task::TaskTracker::new();
         let tasks = concord_common::Tasks::current(tracker.clone(), Default::default());
         for _ in 0..4 {
+            #[allow(clippy::disallowed_methods, reason = "loopback test client")]
             let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
             let mut conn = handshake(Box::new(stream), &target, &tasks).await.unwrap();
             for _ in 0..20 {

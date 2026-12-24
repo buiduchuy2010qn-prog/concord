@@ -12,8 +12,8 @@ use concord_common::RawSocket;
 use concord_common::sync::lock;
 use socket2::{Domain, Protocol, Socket, Type};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
-    WAIT_OBJECT_0,
+    CloseHandle, ERROR_IO_PENDING, ERROR_NOT_FOUND, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Networking::WinSock::{
     IP_OPTIONS, IP_TTL, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_HOPS, LPFN_TRANSMITFILE,
@@ -287,7 +287,9 @@ fn create_decoy_file(decoy: &[u8]) -> io::Result<File> {
 struct PendingTransmit {
     overlapped: Box<OVERLAPPED>,
     event: usize,
-    file: File,
+    completed_sync: bool,
+    finished: bool,
+    _file: File,
     socket: TcpStream,
     _slot: SlotGuard,
 }
@@ -296,21 +298,45 @@ struct PendingTransmit {
 unsafe impl Send for PendingTransmit {}
 
 impl PendingTransmit {
-    fn finish(self) {
+    fn finish_inner(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
         let event = self.event as HANDLE;
-        // SAFETY: `event` is a valid manual-reset event handle created for this transfer.
-        let wait = unsafe { WaitForSingleObject(event, DECOY_ACK_WAIT.as_millis() as u32) };
-        if wait != WAIT_OBJECT_0 {
-            let s = self.socket.as_raw_socket() as HANDLE;
-            // SAFETY: cancels pending `TransmitFile` before freeing `self.overlapped` and `self.file`.
-            unsafe {
-                CancelIoEx(s, self.overlapped.as_ref());
-                WaitForSingleObject(event, INFINITE);
+        self.event = 0;
+        if event.is_null() {
+            return;
+        }
+        if !self.completed_sync {
+            // SAFETY: `event` is a valid manual-reset event handle created for this transfer.
+            let wait = unsafe { WaitForSingleObject(event, DECOY_ACK_WAIT.as_millis() as u32) };
+            if wait != WAIT_OBJECT_0 {
+                let s = self.socket.as_raw_socket() as HANDLE;
+                // SAFETY: cancels pending `TransmitFile` before freeing `self.overlapped` and `self.file`.
+                let canceled = unsafe { CancelIoEx(s, self.overlapped.as_ref()) };
+                if canceled != 0 {
+                    // SAFETY: `CancelIoEx` accepted the cancel; wait until kernel drops `OVERLAPPED`.
+                    unsafe { WaitForSingleObject(event, INFINITE) };
+                } else if io::Error::last_os_error().raw_os_error() != Some(ERROR_NOT_FOUND as i32)
+                {
+                    // SAFETY: bounded wait if cancel failed for a non-completed reason.
+                    unsafe { WaitForSingleObject(event, 1000) };
+                }
             }
         }
-        drop(self.file);
-        // SAFETY: `event` is closed once after the I/O has fully completed.
+        // SAFETY: `event` is closed once after the I/O has fully completed or was synchronous.
         unsafe { CloseHandle(event) };
+    }
+
+    fn finish(mut self) {
+        self.finish_inner();
+    }
+}
+
+impl Drop for PendingTransmit {
+    fn drop(&mut self) {
+        self.finish_inner();
     }
 }
 
@@ -356,6 +382,7 @@ struct TransmitCtx {
     file: File,
     overlapped: Box<OVERLAPPED>,
     event: usize,
+    completed_sync: bool,
     socket: TcpStream,
     slot: SlotGuard,
     undo: UndoDrop,
@@ -428,7 +455,8 @@ fn prepare_transmit(
             TF_USE_KERNEL_APC | TF_WRITE_BEHIND,
         )
     };
-    if ok == 0 {
+    let completed_sync = ok != 0;
+    if !completed_sync {
         let err = last_wsa_error();
         if err.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
             let _ = undo_drop(s, undo);
@@ -443,12 +471,18 @@ fn prepare_transmit(
     let socket = match stream.try_clone() {
         Ok(c) => c,
         Err(source) => {
-            // SAFETY: cancel and wait so `overlapped` is safe to drop.
-            unsafe {
-                CancelIoEx(s as HANDLE, overlapped.as_ref());
-                WaitForSingleObject(event, INFINITE);
-                CloseHandle(event);
+            if !completed_sync {
+                // SAFETY: cancel and wait so `overlapped` is safe to drop.
+                let canceled = unsafe { CancelIoEx(s as HANDLE, overlapped.as_ref()) };
+                if canceled != 0 {
+                    unsafe { WaitForSingleObject(event, INFINITE) };
+                } else if io::Error::last_os_error().raw_os_error() != Some(ERROR_NOT_FOUND as i32)
+                {
+                    unsafe { WaitForSingleObject(event, 1000) };
+                }
             }
+            // SAFETY: `event` is closed once after the I/O has settled.
+            unsafe { CloseHandle(event) };
             let _ = undo_drop(s, undo);
             return Err(DecoySendError {
                 queued: true,
@@ -462,6 +496,7 @@ fn prepare_transmit(
         file,
         overlapped,
         event: event as usize,
+        completed_sync,
         socket,
         slot,
         undo,
@@ -507,7 +542,9 @@ fn finish_transmit(
     let pending = PendingTransmit {
         overlapped: ctx.overlapped,
         event: ctx.event,
-        file: ctx.file,
+        completed_sync: ctx.completed_sync,
+        finished: false,
+        _file: ctx.file,
         socket: ctx.socket,
         _slot: ctx.slot,
     };

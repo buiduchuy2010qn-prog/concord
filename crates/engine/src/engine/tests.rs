@@ -2492,7 +2492,7 @@ pub(super) fn unblock_index(index: &std::path::Path, aside: &std::path::Path) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tether_tun_block_quic_drops_udp_443_and_passes_doq_853_and_53_and_12345() {
+async fn tether_tun_block_quic_drops_udp_443_and_853_and_passes_53_and_12345() {
     use std::task::{Context, Poll};
 
     use concord_common::{
@@ -2543,10 +2543,12 @@ async fn tether_tun_block_quic_drops_udp_443_and_passes_doq_853_and_53_and_12345
     );
 
     send_udp(&blocking, 40_002, 853);
-    tokio::time::timeout(Duration::from_secs(5), dials.recv())
-        .await
-        .expect("UDP 853 (DoQ) must pass when block_quic is true")
-        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), dials.recv())
+            .await
+            .is_err(),
+        "UDP 853 (DoQ) must be dropped when block_quic is true"
+    );
 
     send_udp(&blocking, 40_003, 53);
     tokio::time::timeout(Duration::from_secs(5), dials.recv())
