@@ -394,9 +394,23 @@ pub(crate) async fn dial(
     inner: &Inner,
     runtime: &Runtime,
     flow: &mut FlowState,
-    mut decision: Decision,
+    decision: Decision,
     dst: &Address,
 ) -> Result<Dialed, FailedDial> {
+    let (dialed, direct_ip) = dial_inner(inner, runtime, flow, decision, dst).await?;
+    if let Some(ip) = direct_ip {
+        flow.dst_ip = Some(ip);
+    }
+    Ok(dialed)
+}
+
+async fn dial_inner(
+    inner: &Inner,
+    runtime: &Runtime,
+    flow: &FlowState,
+    mut decision: Decision,
+    dst: &Address,
+) -> Result<(Dialed, Option<std::net::IpAddr>), FailedDial> {
     let outbounds = &runtime.outbounds;
     let site = Outbounds::smart_site(&flow.meta, flow.host.as_deref());
     let attempt = Attempt {
@@ -434,11 +448,9 @@ pub(crate) async fn dial(
         };
         let (last_decision, err) = match solo {
             Some((Ok((remote, direct_ip)), dec1)) => {
-                if let Some(ip) = direct_ip {
-                    flow.dst_ip = Some(ip);
-                }
                 attempt.settle(slow, true);
-                return Ok(attempt.connected(remote, dec1, meta1.tap, meta1.started.elapsed()));
+                let dialed = attempt.connected(remote, dec1, meta1.tap, meta1.started.elapsed());
+                return Ok((dialed, direct_ip));
             }
             Some((Err(err), dec1)) => {
                 attempt.report_failure(&dec1, &err, meta1.started.elapsed(), meta1.before);
@@ -484,27 +496,19 @@ pub(crate) async fn dial(
                             tap,
                             elapsed,
                         } => {
-                            if let Some(ip) = direct_ip {
-                                flow.dst_ip = Some(ip);
-                            }
                             attempt.settle(slow, true);
-                            return Ok(attempt.connected(stream, won_dec, tap, elapsed));
+                            let dialed = attempt.connected(stream, won_dec, tap, elapsed);
+                            return Ok((dialed, direct_ip));
                         }
                         RaceOutcome::Failed { decision: dec, err } => (dec, err),
                     }
                 } else {
                     match fut1.await {
                         (Ok((remote, direct_ip)), dec1) => {
-                            if let Some(ip) = direct_ip {
-                                flow.dst_ip = Some(ip);
-                            }
                             attempt.settle(slow, true);
-                            return Ok(attempt.connected(
-                                remote,
-                                dec1,
-                                meta1.tap,
-                                meta1.started.elapsed(),
-                            ));
+                            let dialed =
+                                attempt.connected(remote, dec1, meta1.tap, meta1.started.elapsed());
+                            return Ok((dialed, direct_ip));
                         }
                         (Err(err), dec1) => {
                             attempt.report_failure(
