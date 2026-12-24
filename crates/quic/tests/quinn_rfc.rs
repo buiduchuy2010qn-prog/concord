@@ -1593,13 +1593,14 @@ fn datagram_send_rejects_peer_limit_below_min_encoded_frame() {
 /// `VarInt::MAX` (`2^62 - 1`, never wrapping `2^62` to `0`), and omits the parameter when
 /// `datagram_receive_buffer_size` is `None`.
 #[test]
-fn configure_datagrams_advertises_exact_values_and_saturates_above_varint_max() {
+fn configure_datagrams_advertises_the_configured_size_up_to_the_receive_buffer() {
+    let buffer = 128 * 65_527u64;
     let varint_max = VarInt::MAX.into_inner();
     let cases = [
-        (65_536u64, 65_536u64),
-        (varint_max, varint_max),
-        (1u64 << 62, varint_max),
-        ((1u64 << 62) + 1, varint_max),
+        (65_536u64, 65_536..=65_536),
+        (varint_max, buffer - 1024..=buffer),
+        (1u64 << 62, buffer - 1024..=buffer),
+        ((1u64 << 62) + 1, buffer - 1024..=buffer),
     ];
     for (configured, expected) in cases {
         let mut transport = TransportConfig::default();
@@ -1611,10 +1612,10 @@ fn configure_datagrams_advertises_exact_values_and_saturates_above_varint_max() 
         let mut pair =
             WirePair::with_server_transport(false, Duration::from_millis(10), Arc::new(transport));
         let _ = pair.connect_and_capture_server_cids();
-        assert_eq!(
-            pair.server_advertised_max_datagram_frame(),
-            Some(expected),
-            "configured={configured} should advertise {expected}"
+        let advertised = pair.server_advertised_max_datagram_frame().unwrap();
+        assert!(
+            expected.contains(&advertised),
+            "configured={configured} advertised {advertised}, outside {expected:?}"
         );
     }
 
@@ -1635,6 +1636,34 @@ fn configure_datagrams_advertises_exact_values_and_saturates_above_varint_max() 
         pair.server.poll_close_error(),
         TransportErrorCode::PROTOCOL_VIOLATION,
     );
+}
+
+#[test]
+fn a_configured_frame_size_does_not_size_the_receive_buffer_past_a_udp_payload() {
+    const BOUND: usize = 128 * 65_527;
+    const PAYLOAD: usize = 1_300;
+    let mut transport = TransportConfig::default();
+    transport
+        .max_idle_timeout(None)
+        .mtu_discovery_config(None)
+        .initial_rtt(Duration::from_millis(100));
+    concord_quic::configure_datagrams(&mut transport, u64::from(u32::MAX));
+    let mut pair =
+        WirePair::with_server_transport(false, Duration::from_millis(10), Arc::new(transport));
+    let server_cid = pair.connect_and_capture_server_cids()[0].1;
+    let frame = build_datagram_frame(false, &[7; PAYLOAD]);
+    for _ in 0..BOUND / PAYLOAD + 512 {
+        let packet = pair.build_1rtt(&server_cid, &frame);
+        pair.server.deliver(pair.now, pair.client.addr, packet);
+    }
+    let conn = pair.server.conn();
+    assert!(!conn.is_closed());
+    let mut held = 0;
+    while let Some(datagram) = conn.datagrams().recv() {
+        held += datagram.len();
+    }
+    assert!(held > BOUND / 2, "only {held} bytes were held");
+    assert!(held <= BOUND, "{held} unread bytes were held");
 }
 
 /// A server that has migrated to a path it has not validated and has used up what that path allows.

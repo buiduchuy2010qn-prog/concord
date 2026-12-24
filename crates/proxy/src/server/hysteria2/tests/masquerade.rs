@@ -571,6 +571,62 @@ async fn a_masquerade_proxy_lets_go_of_the_upstream_when_the_connection_closes()
     drop(exchange);
 }
 
+/// The upstream reads what it is sent and then says nothing, its write half open: a
+/// half-close alone never ends the relay to it.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the upstream is a loopback test server"
+)]
+async fn a_request_that_ends_closes_its_silent_upstream(scheme: &str, header_timeout: bool) {
+    use concord_common::serve::HANDSHAKE_TIMEOUT;
+    use tokio::io::AsyncReadExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    let (asked, mut got_request) = tokio::sync::mpsc::channel(1);
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        stream.read_exact(&mut [0; 1]).await.unwrap();
+        let _ = asked.send(()).await;
+        let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
+        std::future::pending::<()>().await;
+        drop(stream);
+    });
+    let running = Running::start(proxied(&format!("{scheme}://{upstream}")));
+    running.flows.forward();
+    let conn = running.connect(b"h3").await;
+    let mut requests = h3(&conn).await;
+    let request = http::Request::get("https://masq.test/events")
+        .body(())
+        .unwrap();
+    let mut exchange = requests.send_request(request).await.unwrap();
+    exchange.finish().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), got_request.recv())
+        .await
+        .expect("the request did not reach the upstream");
+
+    if header_timeout {
+        tokio::time::pause();
+        tokio::time::advance(HANDSHAKE_TIMEOUT + Duration::from_secs(1)).await;
+        tokio::time::resume();
+    } else {
+        conn.close(quinn::VarInt::from_u32(0), b"");
+    }
+    running.flows.relay_ended().await;
+    server.abort();
+    drop(exchange);
+}
+
+#[tokio::test]
+async fn a_masquerade_request_whose_connection_closes_in_the_tls_handshake_closes_its_upstream() {
+    a_request_that_ends_closes_its_silent_upstream("https", false).await;
+}
+
+#[tokio::test]
+async fn a_masquerade_request_that_times_out_waiting_for_a_response_closes_its_upstream() {
+    a_request_that_ends_closes_its_silent_upstream("http", true).await;
+}
+
 #[tokio::test]
 async fn a_masquerade_proxy_answers_connect_with_502_and_dials_nothing() {
     let (upstream, _) = upstream(Duration::ZERO).await;

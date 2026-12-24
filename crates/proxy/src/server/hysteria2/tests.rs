@@ -283,6 +283,22 @@ async fn an_idle_udp_session_ends_and_frees_its_id() {
 }
 
 #[tokio::test]
+async fn an_empty_reply_is_sent_when_its_header_alone_exceeds_the_udp_mtu() {
+    let running = Running::start(server(&[("alice", "secret")]));
+    let conn = running.connect(b"h3").await;
+    let before = conn.datagram_send_buffer_space();
+    let mut empty = PacketBuf::take();
+    empty.clear();
+    Sender::new(7, conn.clone(), 8)
+        .send(&mut empty, &Address::new("1.2.3.4", 53))
+        .unwrap();
+    assert!(
+        conn.datagram_send_buffer_space() < before,
+        "the send reported success and queued nothing"
+    );
+}
+
+#[tokio::test]
 async fn a_stopped_listener_frees_its_port_while_a_udp_reply_is_kept() {
     let running = Running::start(server(&[("alice", "secret")]));
     let conn = running.connect(b"h3").await;

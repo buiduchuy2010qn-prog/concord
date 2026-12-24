@@ -57,10 +57,16 @@ const INITIAL_WINDOW: u64 = 32 * INITIAL_PACKET_SIZE;
 /// quic-go's `maxDatagramRcvQueueLen`: datagrams a connection holds for the reader.
 const DATAGRAM_QUEUE: usize = 128;
 
+/// The largest `max_udp_payload_size` of RFC 9000 §18.2: no packet brings a larger frame,
+/// whatever size a connection advertises.
+const MAX_UDP_PAYLOAD: u16 = 65_527;
+
 /// quinn counts its datagram receive buffer in bytes, so quic-go's queue of datagrams
-/// becomes that many frames of the size the connection advertises.
+/// becomes that many frames of the size the connection advertises, or of the largest one
+/// that can arrive if that is smaller.
 fn datagram_buffer(frame: u64) -> usize {
-    DATAGRAM_QUEUE.saturating_mul(usize::try_from(frame).unwrap_or(usize::MAX))
+    let frame = u16::try_from(frame).map_or(MAX_UDP_PAYLOAD, |frame| frame.min(MAX_UDP_PAYLOAD));
+    DATAGRAM_QUEUE.saturating_mul(usize::from(frame))
 }
 
 /// Configures DATAGRAM receive buffering and explicit `max_datagram_frame_size` on `config`

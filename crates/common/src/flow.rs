@@ -12,6 +12,13 @@ use crate::stream::BoxStream;
 pub trait FlowHandler: Send + Sync + 'static {
     fn handle_tcp(&self, meta: FlowMeta, stream: BoxStream);
 
+    /// [`handle_tcp`](Self::handle_tcp) for a flow that serves one request: it is routed and
+    /// relayed the same way, half-closes included, and the dial and the relay also end once
+    /// `scope` is cancelled, however its peers hold their halves.
+    fn handle_tcp_scoped(&self, meta: FlowMeta, stream: BoxStream, _scope: CancellationToken) {
+        self.handle_tcp(meta, stream);
+    }
+
     /// `reply` is borrowed: a handler clones it only when it keeps a different one.
     fn handle_udp(&self, flow: UdpFlow<'_>, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>);
 

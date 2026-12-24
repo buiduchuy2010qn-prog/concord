@@ -510,7 +510,12 @@ impl FlowHandler for Tunnel {
     fn handle_tcp(&self, meta: FlowMeta, stream: BoxStream) {
         self.inner
             .tasks
-            .spawn_to_end(tcp::handle(self.inner.clone(), meta, stream));
+            .spawn_to_end(tcp::handle(self.inner.clone(), meta, stream, None));
+    }
+
+    fn handle_tcp_scoped(&self, meta: FlowMeta, stream: BoxStream, scope: CancellationToken) {
+        let task = tcp::handle(self.inner.clone(), meta, stream, Some(scope));
+        self.inner.tasks.spawn_to_end(task);
     }
 
     fn handle_udp(&self, flow: UdpFlow<'_>, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>) {

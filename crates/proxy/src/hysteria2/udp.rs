@@ -103,7 +103,11 @@ impl Sender {
 
     fn send_pieces(&self, payload: &[u8], addr: &str, limit: usize) -> io::Result<()> {
         let room = limit.saturating_sub(udp_header_len(addr)).max(1);
-        let pieces: Vec<&[u8]> = payload.chunks(room).collect();
+        let pieces: Vec<&[u8]> = if payload.is_empty() {
+            vec![payload]
+        } else {
+            payload.chunks(room).collect()
+        };
         let total = u8::try_from(pieces.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "datagram too large"))?;
         let packet = self.packet_id.fetch_add(1, Ordering::Relaxed);

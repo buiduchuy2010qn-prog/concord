@@ -17,6 +17,7 @@ use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Empty, StreamBody};
 use hyper::body::{Body as _, Frame, Incoming};
 use hyper_util::rt::TokioIo;
+use tokio_util::sync::CancellationToken;
 
 use super::gunzip::Gunzip;
 use super::{H3Stream, Reply, stamp_date};
@@ -114,15 +115,16 @@ impl Reverse {
         request: &Request<()>,
         body: Outgoing,
         cx: &Arc<InboundCx>,
+        scope: CancellationToken,
     ) -> io::Result<(
         Response<Incoming>,
         bool,
         hyper::client::conn::http1::Connection<TokioIo<BoxStream>, Outgoing>,
     )> {
-        let io = inner::dial(cx, Address::new(&self.host, self.port), None, None);
+        let io = inner::dial_scoped(cx, Address::new(&self.host, self.port), scope);
         let io: BoxStream = match &self.tls {
             None => io,
-            Some(tls) => Box::new(handshake(tls.clone(), io, &self.host, cx).await?),
+            Some(tls) => Box::new(handshake(tls.clone(), io, &self.host).await?),
         };
         let (out, gzip) = self.outgoing(request, body)?;
         let (mut sender, mut conn) = hyper::client::conn::http1::handshake(TokioIo::new(io))
@@ -151,12 +153,14 @@ impl Reverse {
         cx: &Arc<InboundCx>,
         send: &mut RequestStream<S, Bytes>,
     ) -> io::Result<()> {
-        let (response, gzip, conn) =
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, self.start_exchange(request, body, cx))
-                .await
-                .map_err(|_| {
-                    io::Error::new(io::ErrorKind::TimedOut, "masquerade response head")
-                })??;
+        // However the request ends, the upstream connection ends with it: dropping the pipe
+        // alone is a half-close, which a silent upstream outlives.
+        let scope = CancellationToken::new();
+        let _upstream = scope.clone().drop_guard();
+        let start = self.start_exchange(request, body, cx, scope);
+        let (response, gzip, conn) = tokio::time::timeout(HANDSHAKE_TIMEOUT, start)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "masquerade response head"))??;
         tokio::pin!(conn);
         let relay_fut = relay(response, gzip, send);
         tokio::pin!(relay_fut);
@@ -219,26 +223,22 @@ impl Reverse {
     }
 }
 
-/// The TLS handshake on a task of its own, which owns what it uses: awaited in place, the
-/// connector's borrow keeps rustc from proving the request task `Send`.
 async fn handshake(
     tls: Arc<TlsConnector>,
     io: BoxStream,
     host: &str,
-    cx: &InboundCx,
 ) -> io::Result<concord_tls::TlsConn> {
     let sni = host
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_owned();
-    let shaking = cx.tasks.spawn_returning(async move {
-        tokio::time::timeout(TLS_HANDSHAKE, tls.connect(io, &sni)).await
-    });
-    match shaking.await {
-        Ok(Some(Ok(conn))) => conn,
-        Ok(Some(Err(_))) => Err(io::Error::new(io::ErrorKind::TimedOut, "tls handshake")),
-        Ok(None) | Err(_) => Err(io::Error::other("tls handshake stopped")),
-    }
+    // Named `Send` here: awaited as it is, the connector's borrow keeps rustc from proving
+    // the request task `Send`.
+    let shaking: Pin<Box<dyn Future<Output = _> + Send>> =
+        Box::pin(async move { tokio::time::timeout(TLS_HANDSHAKE, tls.connect(io, &sni)).await });
+    shaking
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tls handshake"))?
 }
 
 /// The client's body as it arrives. Go probes a bodiless method's body for 200 ms before it
@@ -433,6 +433,30 @@ fn join_query(target: &str, request: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_tls_handshake_closes_its_upstream_connection() {
+        use tokio::io::AsyncReadExt as _;
+
+        let tls = reverse("https://upstream.test").tls.unwrap();
+        let (io, mut upstream) = tokio::io::duplex(16_384);
+        let mut hello = [0; 1];
+        {
+            let shaking = handshake(tls, Box::new(io), "upstream.test");
+            tokio::pin!(shaking);
+            tokio::select! {
+                _ = &mut shaking => panic!("the handshake ended without an answer"),
+                read = upstream.read_exact(&mut hello) => { read.unwrap(); }
+            }
+        }
+        let dropped = tokio::time::Instant::now();
+        upstream.read_to_end(&mut Vec::new()).await.unwrap();
+        assert!(
+            dropped.elapsed() < TLS_HANDSHAKE,
+            "the upstream connection outlived the handshake's caller by {:?}",
+            dropped.elapsed()
+        );
+    }
 
     #[test]
     fn paths_and_queries_join_as_set_url_joins_them() {

@@ -20,6 +20,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 use super::certs::SelfSigned;
 use super::{Carried, Keep, ServerEnv, TlsSetup};
@@ -68,6 +69,14 @@ pub(super) struct Flows {
     udp_users: Mutex<Vec<Option<Arc<str>>>>,
     replies: Mutex<Vec<Arc<dyn UdpReply>>>,
     changed: Notify,
+    relays_ended: tokio::sync::watch::Sender<usize>,
+}
+
+struct Unmetered;
+
+impl concord_net::Meter for Unmetered {
+    fn on_upload(&self, _bytes: u64) {}
+    fn on_download(&self, _bytes: u64) {}
 }
 
 impl Flows {
@@ -81,6 +90,31 @@ impl Flows {
 
     pub(super) fn sources(&self) -> Vec<SocketAddr> {
         lock(&self.sources).clone()
+    }
+
+    pub(super) async fn relay_ended(&self) {
+        let mut ended = self.relays_ended.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), ended.wait_for(|ended| *ended > 0))
+            .await
+            .expect("the relay to the upstream was still running")
+            .unwrap();
+    }
+
+    fn carry(&self, meta: FlowMeta, stream: BoxStream, scope: CancellationToken) {
+        if let (true, Address::Socket(to)) = (self.forward.load(Ordering::Relaxed), &meta.dst) {
+            let to = *to;
+            let ended = self.relays_ended.clone();
+            tokio::spawn(async move {
+                if let Ok(far) = tokio::net::TcpStream::connect(to).await {
+                    concord_net::relay(stream, Box::new(far), &Unmetered, &scope).await;
+                }
+                ended.send_modify(|ended| *ended += 1);
+            });
+        }
+        lock(&self.kinds).push(meta.inbound.kind);
+        lock(&self.sources).push(meta.src);
+        lock(&self.opened).push((meta.dst, meta.inbound.user));
+        self.changed.notify_waiters();
     }
 
     pub(super) fn forward(&self) {
@@ -117,19 +151,12 @@ impl Flows {
 }
 
 impl FlowHandler for Flows {
-    fn handle_tcp(&self, meta: FlowMeta, mut stream: BoxStream) {
-        if let (true, Address::Socket(to)) = (self.forward.load(Ordering::Relaxed), &meta.dst) {
-            let to = *to;
-            tokio::spawn(async move {
-                if let Ok(mut far) = tokio::net::TcpStream::connect(to).await {
-                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut far).await;
-                }
-            });
-        }
-        lock(&self.kinds).push(meta.inbound.kind);
-        lock(&self.sources).push(meta.src);
-        lock(&self.opened).push((meta.dst, meta.inbound.user));
-        self.changed.notify_waiters();
+    fn handle_tcp(&self, meta: FlowMeta, stream: BoxStream) {
+        self.carry(meta, stream, CancellationToken::new());
+    }
+
+    fn handle_tcp_scoped(&self, meta: FlowMeta, stream: BoxStream, scope: CancellationToken) {
+        self.carry(meta, stream, scope);
     }
 
     fn handle_udp(&self, flow: UdpFlow<'_>, _payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>) {

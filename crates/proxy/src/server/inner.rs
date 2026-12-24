@@ -11,6 +11,7 @@ use concord_common::{
     Special, UdpFlow, UdpPayload, UdpReply, next_conn,
 };
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 const PIPE: usize = 1 << 16;
 const UDP_INBOX: usize = 128;
@@ -22,6 +23,19 @@ pub(super) fn dial(
     src: Option<SocketAddr>,
 ) -> BoxStream {
     let (near, far) = tokio::io::duplex(PIPE);
+    cx.handler.handle_tcp(meta(dst, proxy, src), Box::new(far));
+    Box::new(near)
+}
+
+/// [`dial`] for the flow of one request, which ends once `scope` is cancelled.
+pub(super) fn dial_scoped(cx: &InboundCx, dst: Address, scope: CancellationToken) -> BoxStream {
+    let (near, far) = tokio::io::duplex(PIPE);
+    cx.handler
+        .handle_tcp_scoped(meta(dst, None, None), Box::new(far), scope);
+    Box::new(near)
+}
+
+fn meta(dst: Address, proxy: Option<Arc<str>>, src: Option<SocketAddr>) -> FlowMeta {
     let mut inbound = InboundInfo::new(InboundKind::Inner);
     inbound.special = proxy.map(|proxy| {
         Arc::new(Special {
@@ -29,17 +43,13 @@ pub(super) fn dial(
             rules: None,
         })
     });
-    cx.handler.handle_tcp(
-        FlowMeta {
-            dscp: 0,
-            network: Network::Tcp,
-            inbound,
-            src: src.unwrap_or(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))),
-            dst,
-        },
-        Box::new(far),
-    );
-    Box::new(near)
+    FlowMeta {
+        dscp: 0,
+        network: Network::Tcp,
+        inbound,
+        src: src.unwrap_or(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))),
+        dst,
+    }
 }
 
 /// A server's own UDP association routed through the tunnel, matching mihomo's
