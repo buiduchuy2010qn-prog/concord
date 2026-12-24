@@ -4884,6 +4884,7 @@ impl ClaimRig {
             },
             host: Some(sniffed.unwrap_or(dst).into()),
             sniffed: sniffed.is_some(),
+            dialed: sniffed.map(|_| dst.into()),
             dst_ip: None,
             port: 80,
             timing: ConnTiming::default(),
