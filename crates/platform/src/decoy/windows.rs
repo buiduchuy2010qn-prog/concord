@@ -16,10 +16,11 @@ use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Networking::WinSock::{
-    IP_OPTIONS, IP_TTL, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_HOPS, LPFN_TRANSMITFILE,
-    SIO_GET_EXTENSION_FUNCTION_POINTER, SIO_TCP_INFO, SOCKET, SOCKET_ERROR, TCP_INFO_v0,
-    TCPSTATE_CLOSE_WAIT, TCPSTATE_CLOSED, TCPSTATE_ESTABLISHED, TF_USE_KERNEL_APC, TF_WRITE_BEHIND,
-    WSAGetLastError, WSAID_TRANSMITFILE, WSAIoctl, getsockopt, setsockopt,
+    INVALID_SOCKET, IP_OPTIONS, IP_TTL, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_HOPS,
+    LPFN_TRANSMITFILE, POLLERR, POLLHUP, POLLNVAL, POLLWRNORM, SIO_GET_EXTENSION_FUNCTION_POINTER,
+    SIO_TCP_INFO, SOCKET, SOCKET_ERROR, TCP_INFO_v0, TCPSTATE_CLOSE_WAIT, TCPSTATE_CLOSED,
+    TCPSTATE_ESTABLISHED, TF_USE_KERNEL_APC, TF_WRITE_BEHIND, WSAEWOULDBLOCK, WSAGetLastError,
+    WSAID_TRANSMITFILE, WSAIoctl, WSAPOLLFD, WSAPoll, getsockopt, setsockopt,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_DELETE_ON_CLOSE,
@@ -568,30 +569,37 @@ fn finish_transmit(
     Ok(Some(DecoyCleanup::new(move || pending.finish())))
 }
 
-fn dial_ttl_probe(
+enum ProbeStart {
+    Connected,
+    Pending(Socket),
+    Failed,
+}
+
+fn start_ttl_probe(
     remote: SocketAddr,
     local_ip: IpAddr,
     ttl: i32,
-    wait: Duration,
     prepare: &(dyn Fn(RawSocket, bool, IpAddr) -> io::Result<()> + Sync),
-) -> bool {
+) -> ProbeStart {
     let domain = if remote.is_ipv6() {
         Domain::IPV6
     } else {
         Domain::IPV4
     };
     let Ok(socket) = Socket::new(domain, Type::STREAM, Some(Protocol::TCP)) else {
-        return false;
+        return ProbeStart::Failed;
     };
     let raw = RawSocket(socket.as_raw_socket() as i64);
     if prepare(raw, remote.is_ipv6(), remote.ip()).is_err() {
-        return false;
+        return ProbeStart::Failed;
     }
     let local = SocketAddr::new(local_ip, 0);
     if socket.bind(&local.into()).is_err() {
-        return false;
+        return ProbeStart::Failed;
     }
-    let (level, opt) = ttl_sockopt(remote.is_ipv6());
+    let ipv6_ttl = remote.is_ipv6()
+        && !matches!(remote.ip(), IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some());
+    let (level, opt) = ttl_sockopt(ipv6_ttl);
     let val = ttl;
     // SAFETY: `socket` is open and `val` lives for the call.
     let rc = unsafe {
@@ -604,10 +612,104 @@ fn dial_ttl_probe(
         )
     };
     if rc == SOCKET_ERROR {
-        return false;
+        return ProbeStart::Failed;
     }
     let _ = socket.set_linger(Some(Duration::ZERO));
-    socket.connect_timeout(&remote.into(), wait).is_ok()
+    if socket.set_nonblocking(true).is_err() {
+        return ProbeStart::Failed;
+    }
+    match socket.connect(&remote.into()) {
+        Ok(()) => ProbeStart::Connected,
+        Err(err)
+            if err.kind() == io::ErrorKind::WouldBlock
+                || err.raw_os_error() == Some(WSAEWOULDBLOCK) =>
+        {
+            ProbeStart::Pending(socket)
+        }
+        Err(_) => ProbeStart::Failed,
+    }
+}
+
+fn poll_hop_round(
+    remote: SocketAddr,
+    local_ip: IpAddr,
+    ttls: &[i32],
+    wait: Duration,
+    prepare: &(dyn Fn(RawSocket, bool, IpAddr) -> io::Result<()> + Sync),
+) -> i32 {
+    let mut hop = 0;
+    let mut sockets = Vec::with_capacity(ttls.len());
+    let mut pending_ttls = Vec::with_capacity(ttls.len());
+    let mut polls = Vec::with_capacity(ttls.len());
+    let start = Instant::now();
+
+    for &ttl in ttls {
+        match start_ttl_probe(remote, local_ip, ttl, prepare) {
+            ProbeStart::Connected => {
+                if hop == 0 || ttl < hop {
+                    hop = ttl;
+                }
+            }
+            ProbeStart::Pending(sock) => {
+                polls.push(WSAPOLLFD {
+                    fd: sock.as_raw_socket() as SOCKET,
+                    events: POLLWRNORM as i16,
+                    revents: 0,
+                });
+                sockets.push(sock);
+                pending_ttls.push(ttl);
+            }
+            ProbeStart::Failed => return 0,
+        }
+    }
+
+    let mut deadline = if hop > 0 {
+        start + HOP_GRACE_MIN.min(wait)
+    } else {
+        start + wait
+    };
+
+    let poll_err_mask = (POLLERR | POLLHUP | POLLNVAL) as i16;
+    loop {
+        let any_pending = polls
+            .iter()
+            .zip(pending_ttls.iter())
+            .any(|(p, &ttl)| p.fd != INVALID_SOCKET && (hop == 0 || ttl < hop));
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || !any_pending {
+            break;
+        }
+        let timeout_ms = left.as_millis().saturating_add(1).min(i32::MAX as u128) as i32;
+        // SAFETY: `polls` is a valid contiguous slice of `WSAPOLLFD`.
+        let rc = unsafe { WSAPoll(polls.as_mut_ptr(), polls.len() as u32, timeout_ms) };
+        if rc <= 0 {
+            break;
+        }
+        for ((p, sock), &ttl) in polls
+            .iter_mut()
+            .zip(sockets.iter())
+            .zip(pending_ttls.iter())
+        {
+            if p.fd == INVALID_SOCKET || p.revents == 0 {
+                continue;
+            }
+            let writable =
+                (p.revents & (POLLWRNORM as i16)) != 0 && (p.revents & poll_err_mask) == 0;
+            if writable && matches!(sock.take_error(), Ok(None)) && (hop == 0 || ttl < hop) {
+                let grace = HOP_GRACE_MIN.max(start.elapsed() / 4);
+                let new_deadline = Instant::now() + grace;
+                if hop == 0 && new_deadline < deadline {
+                    deadline = new_deadline;
+                }
+                hop = ttl;
+            }
+            p.fd = INVALID_SOCKET;
+        }
+    }
+
+    // Dropping `sockets` sends RST immediately because SO_LINGER(0) is set on each socket.
+    drop(sockets);
+    hop
 }
 
 pub(super) fn measure_hop(
@@ -628,39 +730,31 @@ pub(super) fn measure_hop(
     } else {
         HOP_WAIT_MAX
     };
-    search_hop(|ttls| {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::scope(|scope| {
-            for &ttl in ttls {
-                let tx = tx.clone();
-                scope.spawn(move || {
-                    let hit = dial_ttl_probe(remote, local_ip, ttl, wait, prepare);
-                    let _ = tx.send(if hit { ttl } else { 0 });
-                });
-            }
-            drop(tx);
-            let mut hop = 0;
-            let start = Instant::now();
-            let mut deadline = start + wait;
-            for _ in 0..ttls.len() {
-                let remain = deadline.saturating_duration_since(Instant::now());
-                if remain.is_zero() {
-                    break;
-                }
-                match rx.recv_timeout(remain) {
-                    Ok(ttl) if ttl > 0 && (hop == 0 || ttl < hop) => {
-                        let grace = HOP_GRACE_MIN.max(start.elapsed() / 4);
-                        let new_deadline = Instant::now() + grace;
-                        if hop == 0 && new_deadline < deadline {
-                            deadline = new_deadline;
-                        }
-                        hop = ttl;
-                    }
-                    Ok(_) => {}
-                    Err(_) => break,
-                }
-            }
-            hop
-        })
-    })
+    search_hop(|ttls| poll_hop_round(remote, local_ip, ttls, wait, prepare))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn poll_hop_round_returns_promptly_on_loopback_without_blocking_full_wait() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let remote = listener.local_addr().expect("local_addr");
+        let start = Instant::now();
+        let hop = poll_hop_round(
+            remote,
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            &[1, 2, 4, 8],
+            Duration::from_secs(2),
+            &|_, _, _| Ok(()),
+        );
+        let elapsed = start.elapsed();
+        assert_eq!(hop, 1);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "poll_hop_round should return within grace period, took {elapsed:?}"
+        );
+    }
 }

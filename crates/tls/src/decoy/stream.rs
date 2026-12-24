@@ -20,7 +20,7 @@ use concord_platform::raw_socket_of;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::task::JoinHandle;
 
-use super::hops::{GLOBAL_TTLS, ttl_key};
+use super::hops::{GLOBAL_TTLS, TtlCache, ttl_key};
 use super::plan::{build_decoy_plan, hello_session_id, is_change_cipher_spec, second_hello_at};
 use super::{DecoyDropMode, DecoyEnvLookup, DecoyOptions};
 
@@ -408,11 +408,54 @@ fn run_decoy_job(mut args: JobArgs) -> io::Result<DecoyOutcome> {
 }
 
 async fn watch_decoy(spec: WatchSpec) {
+    watch_decoy_with(spec, &GLOBAL_TTLS).await;
+}
+
+fn report_decoy_reached(spec: &WatchSpec, ttls: &TtlCache) {
+    if let Some(sid) = &spec.sid {
+        sid.report_reached();
+    } else if !spec.key.is_empty() {
+        ttls.reached(&spec.key, spec.drop);
+    }
+}
+
+fn is_clean_ack(before: TcpSnapshot, info: TcpSnapshot, end: usize) -> bool {
+    info.bytes_acked.saturating_sub(before.bytes_acked) >= end as u64
+        && info.bytes_retrans == before.bytes_retrans
+        && info.total_retrans == before.total_retrans
+}
+
+fn finalize_cancelled_watch(spec: &WatchSpec, info: TcpSnapshot, ttls: &TtlCache) {
+    if is_clean_ack(spec.before, info, spec.end) {
+        report_decoy_reached(spec, ttls);
+        return;
+    }
+    if spec.key.is_empty()
+        || spec
+            .sid
+            .as_ref()
+            .is_some_and(|s| s.reported.load(Ordering::Relaxed))
+    {
+        return;
+    }
+    let got = info
+        .bytes_received
+        .saturating_sub(spec.before.bytes_received);
+    let closed = info.closed || info.close_wait;
+    let answered = got > 1 || (got == 1 && !closed);
+    if !answered && spec.sent.elapsed() >= Duration::from_secs(1) {
+        ttls.failed(&spec.key, spec.drop);
+    }
+}
+
+async fn watch_decoy_with(spec: WatchSpec, ttls: &TtlCache) {
     let mut last = spec.before;
     let ack_deadline = Instant::now() + ACK_WAIT;
     let mut wait = Duration::from_millis(5);
     while Instant::now() < ack_deadline {
         if spec.cancel.load(Ordering::Relaxed) {
+            let final_info = tcp_snapshot(&spec.sock).unwrap_or(last);
+            finalize_cancelled_watch(&spec, final_info, ttls);
             return;
         }
         let Some(info) = tcp_snapshot(&spec.sock) else {
@@ -420,14 +463,9 @@ async fn watch_decoy(spec: WatchSpec) {
         };
         last = info;
         if info.bytes_acked.saturating_sub(spec.before.bytes_acked) >= spec.end as u64 {
-            let clean_ack = info.bytes_retrans == spec.before.bytes_retrans
-                && info.total_retrans == spec.before.total_retrans;
-            if clean_ack {
-                if let Some(sid) = &spec.sid {
-                    sid.report_reached();
-                } else if !spec.key.is_empty() {
-                    GLOBAL_TTLS.reached(&spec.key, spec.drop);
-                }
+            if is_clean_ack(spec.before, info, spec.end) {
+                report_decoy_reached(&spec, ttls);
+                return;
             }
             break;
         }
@@ -444,6 +482,8 @@ async fn watch_decoy(spec: WatchSpec) {
     let mut info = last;
     loop {
         if spec.cancel.load(Ordering::Relaxed) {
+            let final_info = tcp_snapshot(&spec.sock).unwrap_or(info);
+            finalize_cancelled_watch(&spec, final_info, ttls);
             return;
         }
         let got = info
@@ -451,7 +491,13 @@ async fn watch_decoy(spec: WatchSpec) {
             .saturating_sub(spec.before.bytes_received);
         let closed = info.closed || info.close_wait;
         if got > 1 || (got == 1 && !closed) {
-            GLOBAL_TTLS.worked(&spec.key);
+            if !spec
+                .sid
+                .as_ref()
+                .is_some_and(|s| s.reported.load(Ordering::Relaxed))
+            {
+                ttls.worked(&spec.key);
+            }
             return;
         }
         if closed || Instant::now() >= verdict_deadline {
@@ -463,7 +509,7 @@ async fn watch_decoy(spec: WatchSpec) {
                 return;
             }
             if spec.sent.elapsed() >= Duration::from_secs(1) {
-                GLOBAL_TTLS.failed(&spec.key, spec.drop);
+                ttls.failed(&spec.key, spec.drop);
             }
             return;
         }
@@ -679,5 +725,88 @@ mod tests {
         stream.read_exact(&mut rest).await.ok();
         assert!(shared.reported.load(Ordering::Relaxed));
         assert!(stream.sid.is_none());
+    }
+
+    #[tokio::test]
+    async fn watch_decoy_cancelled_after_timeout_still_records_failed() {
+        let cache = TtlCache::new(Duration::from_secs(60));
+        let now = Instant::now();
+        let key = "v4:10.0.0.1->198.51.100.0/24";
+        let ttl = cache.decoy_ttl(key, now, || 10);
+        assert_eq!(ttl, 8);
+
+        // Two rounds of 2 cancelled timeouts (>=1s) separated by a TTL_RETRY re-probe
+        // should reach TTL_STRIKE_LIMIT and disable KIND_TTL.
+        for round in 0..2u64 {
+            let probe_at = now + Duration::from_secs(round * 601);
+            let active_ttl = cache.decoy_ttl(key, probe_at, || 10);
+            for _ in 0..2 {
+                let (client, _server) = concord_test_support::std_tcp_pair();
+                let before = TcpSnapshot::default();
+                let cancel = Arc::new(AtomicBool::new(true));
+                let spec = WatchSpec {
+                    sock: client,
+                    before,
+                    end: 64,
+                    key: key.into(),
+                    drop: DecoyDrop::Ttl(active_ttl),
+                    sent: Instant::now()
+                        .checked_sub(Duration::from_secs(2))
+                        .unwrap_or_else(Instant::now),
+                    sid: None,
+                    cancel,
+                };
+                watch_decoy_with(spec, &cache).await;
+            }
+        }
+        assert!(
+            !cache.works(key, DecoyDrop::KIND_TTL),
+            "repeated cancelled timeouts after >=1s must trigger failed() and disable TTL drop"
+        );
+    }
+
+    #[tokio::test]
+    async fn watch_decoy_clean_ack_does_not_call_worked_and_allows_ttl_escape() {
+        use std::io::Write;
+        let cache = TtlCache::new(Duration::from_secs(60));
+        let now = Instant::now();
+        let key = "v4:10.0.0.2->198.51.100.0/24";
+        let _ = cache.decoy_ttl(key, now, || 4); // hop=4 -> cap=3, starts margin=2 (ttl=2)
+        // Push margin to cap=3 (ttl=1)
+        cache.reached(key, DecoyDrop::Ttl(2));
+        // First cap reach sets max_margin_reaches=1 and expires entry for re-probe
+        // Second cap reach after re-probe must disable KIND_TTL even if server replies with alert.
+        for round in 0..2 {
+            let (mut client, mut server) = concord_test_support::std_tcp_pair();
+            let before = tcp_snapshot(&client).unwrap_or_default();
+            let _ = client.write_all(b"decoy-hello-payload");
+            // Server sends a TLS alert / HTTP 400 response right away (> 1 byte)
+            let _ = server.write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]);
+            let current_ttl = if round == 0 {
+                1
+            } else {
+                // Re-measure hop=4 and push back to cap=3
+                let t = cache.decoy_ttl(key, now + Duration::from_secs(1), || 4);
+                assert_eq!(t, 2);
+                cache.reached(key, DecoyDrop::Ttl(2));
+                1
+            };
+            let spec = WatchSpec {
+                sock: client,
+                before,
+                end: 19,
+                key: key.into(),
+                drop: DecoyDrop::Ttl(current_ttl),
+                sent: Instant::now(),
+                sid: None,
+                cancel: Arc::new(AtomicBool::new(false)),
+            };
+            watch_decoy_with(spec, &cache).await;
+            drop(server);
+        }
+        assert!(
+            !cache.works(key, DecoyDrop::KIND_TTL),
+            "clean_ack reaching server must not be cleared by worked() on server reply"
+        );
     }
 }
