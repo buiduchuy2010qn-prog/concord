@@ -280,11 +280,6 @@ enum Task {
         stop: CancellationToken,
         tasks: Tasks,
     },
-    Probe {
-        stack: Arc<Stack>,
-        probe_dns: SocketAddr,
-        stop: CancellationToken,
-    },
     Connection {
         driver: Box<Driver>,
         conn: quinn::Connection,
@@ -356,13 +351,6 @@ async fn drive(task: Task) {
         } => {
             stall_watch(activity, stack, probe_dns, stop, tasks).await;
         }
-        Task::Probe {
-            stack,
-            probe_dns,
-            stop,
-        } => {
-            run_dns_probe(stack, probe_dns, stop).await;
-        }
         Task::Connection { mut driver, conn } => {
             driver.wait_idle().await;
             conn.close(quinn::VarInt::from_u32(0), b"HTTP/3 driver ended");
@@ -420,11 +408,7 @@ async fn stall_watch(
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
                     .is_ok()
                 {
-                    tasks.spawn_detached(drive(Task::Probe {
-                        stack: stack.clone(),
-                        probe_dns,
-                        stop: stop.clone(),
-                    }));
+                    tasks.spawn_detached(run_dns_probe(stack.clone(), probe_dns, stop.clone()));
                 }
             }
             StallDecision::Stalled => {
