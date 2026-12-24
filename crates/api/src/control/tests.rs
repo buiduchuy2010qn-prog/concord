@@ -9,6 +9,8 @@ use concord_proto::types::*;
 use super::{Control, ControlOptions};
 use crate::bus::EventBus;
 
+mod route;
+
 fn embedded() -> Arc<Control> {
     let bus = EventBus::new();
     let engine = Engine::new(EngineConfig {

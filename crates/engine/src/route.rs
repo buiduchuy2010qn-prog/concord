@@ -1,28 +1,30 @@
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use concord_common::sync::lock;
-use concord_common::{CoreEvent, EventSink, RouteStamp, RouteView};
+use concord_common::{EventSink, RouteStamp, RouteView};
 
-#[derive(Default)]
-struct State {
-    view: RouteView,
-    watched: bool,
+#[derive(Clone, Default)]
+pub struct RouteWatch(Arc<AtomicBool>);
+
+impl RouteWatch {
+    pub fn set(&self, watched: bool) {
+        self.0.store(watched, Ordering::SeqCst);
+    }
 }
 
-/// The route model: Reset voids every earlier probe answer, Moved says a pick may
-/// have changed. Counters always advance; events go out only while watched, under
-/// the lock, because Dart overwrites its state blindly and so same-class events
-/// must stay in order.
 pub struct RouteCounters {
-    state: Mutex<State>,
+    state: Mutex<RouteView>,
+    watched: RouteWatch,
     sink: Arc<dyn EventSink>,
 }
 
 impl RouteCounters {
     pub fn new(sink: Arc<dyn EventSink>) -> Self {
         RouteCounters {
-            state: Mutex::new(State::default()),
+            state: Mutex::default(),
+            watched: RouteWatch::default(),
             sink,
         }
     }
@@ -32,7 +34,7 @@ impl RouteCounters {
     }
 
     pub fn view(&self) -> RouteView {
-        lock(&self.state).view
+        *lock(&self.state)
     }
 
     pub fn reset(&self, running: bool) {
@@ -44,21 +46,29 @@ impl RouteCounters {
     }
 
     fn advance(&self, reset: Option<bool>) {
-        let mut state = lock(&self.state);
+        let mut view = lock(&self.state);
         if let Some(running) = reset {
-            state.view.stamp.epoch += 1;
-            state.view.running = running;
+            view.stamp.epoch += 1;
+            view.running = running;
         }
-        state.view.stamp.version += 1;
-        if state.watched {
-            self.sink.publish(CoreEvent::RouteChanged(state.view));
+        view.stamp.version += 1;
+        if self.watched.0.load(Ordering::SeqCst) {
+            let notify = self.sink.enqueue_route(*view);
+            drop(view);
+            if let Some(notify) = notify {
+                notify();
+            }
         }
     }
 
+    pub(crate) fn watch_handle(&self) -> RouteWatch {
+        self.watched.clone()
+    }
+
     pub fn watch(&self, watched: bool) -> RouteView {
-        let mut state = lock(&self.state);
-        state.watched = watched;
-        state.view
+        let view = lock(&self.state);
+        self.watched.set(watched);
+        *view
     }
 }
 
@@ -71,6 +81,8 @@ impl concord_group::RouteMoved for RouteCounters {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex as StdMutex;
+
+    use concord_common::CoreEvent;
 
     use super::*;
 
