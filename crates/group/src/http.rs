@@ -187,6 +187,11 @@ async fn handshake(io: BoxStream, target: &Target, tasks: &Tasks) -> Result<Conn
 }
 
 impl Connection {
+    /// Waits until the underlying HTTP/1.1 connection driver is ready for the next request.
+    pub async fn ready(&mut self) -> Result<(), HttpError> {
+        self.sender.ready().await.map_err(protocol)
+    }
+
     /// Redirects are not followed. A body longer than `limit` is an error.
     pub async fn send(
         &mut self,
@@ -215,6 +220,7 @@ impl Connection {
         body: Bytes,
         limit: u64,
     ) -> Result<Streaming, HttpError> {
+        self.sender.ready().await.map_err(protocol)?;
         let mut builder = http::Request::builder()
             .method(method)
             .uri(self.target.path.as_str())
@@ -568,5 +574,51 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(1), tracker.wait())
             .await
             .expect("task tracker should drain without cancelling Tasks scope");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn back_to_back_head_requests_over_tcp_never_hit_not_ready() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 1024];
+                    let mut seen = Vec::new();
+                    loop {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => seen.extend_from_slice(&buf[..n]),
+                        }
+                        while let Some(end) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                            seen.drain(..end + 4);
+                            if socket
+                                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let target = Target::parse(&format!("http://{addr}/generate_204")).unwrap();
+        let tracker = tokio_util::task::TaskTracker::new();
+        let tasks = concord_common::Tasks::current(tracker.clone(), Default::default());
+        for _ in 0..4 {
+            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut conn = handshake(Box::new(stream), &target, &tasks).await.unwrap();
+            for _ in 0..20 {
+                let response = conn
+                    .send(Method::HEAD, &[], Bytes::new(), 1024)
+                    .await
+                    .expect("consecutive HEAD should await readiness instead of returning not ready");
+                assert_eq!(response.status, 204);
+            }
+        }
+        server_task.await.unwrap();
     }
 }

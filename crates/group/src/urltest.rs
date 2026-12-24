@@ -207,7 +207,7 @@ impl Outbounds {
             .await
             .map_err(|err| err.to_string())?;
         let mut status = first.status;
-        if unified {
+        if unified && connection.ready().await.is_ok() {
             let second = Instant::now();
             match connection
                 .send(

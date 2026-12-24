@@ -110,6 +110,26 @@ async fn unified_delay_times_the_second_request_on_the_same_connection() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn unified_delay_excludes_cold_connect_delay() {
+    let rig = Rig::new(CONFIG);
+    rig.book.get("a").set_delay(600);
+    rig.defaults.unified.store(false, Ordering::SeqCst);
+    let cold = rig
+        .out
+        .test_delay("a", key(TEST_URL), Duration::from_secs(5))
+        .await;
+    assert!(cold.value >= 600, "expected cold delay >= 600ms, got {}", cold.value);
+
+    rig.defaults.unified.store(true, Ordering::SeqCst);
+    let warm = rig
+        .out
+        .test_delay("a", key(TEST_URL), Duration::from_secs(5))
+        .await;
+    assert!(warm.value > 0 && warm.value < 100, "expected warm RTT < 100ms, got {}", warm.value);
+    assert_eq!(rig.book.get("a").requests.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_unexpected_status_leaves_the_node_dead_for_that_url_only() {
     let rig = Rig::new(CONFIG);
     rig.book.get("a").status.store(500, Ordering::SeqCst);
