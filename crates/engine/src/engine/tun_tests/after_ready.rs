@@ -239,12 +239,22 @@ async fn tether_tun_failure_does_not_mark_main_tun_fault() {
         probe: probe.clone(),
     };
     let starting = start_fake_device(&TunOptions::default(), Default::default(), device).unwrap();
-    engine.tether_tun.lock().await.admit(starting).await.unwrap();
+    engine
+        .tether_tun
+        .lock()
+        .await
+        .admit(starting)
+        .await
+        .unwrap();
     probe.armed.store(true, Ordering::SeqCst);
     assert!(tether_net.inject(&ECHO));
     let limit = Duration::from_secs(5);
     timeout(limit, probe.dropped.notified()).await.unwrap();
-    assert!(timeout(Duration::from_millis(50), events.recv()).await.is_err());
+    assert!(
+        timeout(Duration::from_millis(50), events.recv())
+            .await
+            .is_err()
+    );
     assert!(engine.tun_fault().is_none());
     assert!(engine.is_running());
     engine.stop_vpn_tun().await;

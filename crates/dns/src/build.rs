@@ -28,7 +28,7 @@ use crate::system::{SystemClient, SystemServers, udp_client};
 use crate::trie::{DomainSet, DomainTrie};
 use crate::{DnsError, DomainMatch, IpMatch, RuleEnv};
 
-const FALLBACK_SYSTEM_SERVERS: [&str; 2] = ["114.114.114.114:53", "8.8.8.8:53"];
+const FALLBACK_SYSTEM_SERVERS: [&str; 2] = ["1.1.1.1:53", "8.8.8.8:53"];
 
 fn wrapper_only(key: &str) -> bool {
     matches!(

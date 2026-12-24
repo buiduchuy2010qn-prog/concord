@@ -7,7 +7,7 @@ use super::urlx::{Link, PathRef, try_decode_base64, unique_name};
 use crate::Map;
 use crate::error::{ConfigError, Result};
 
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/65.0.3325.162 Safari/537.36";
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 fn http_opts(path: &str, host: &str, method: &str) -> Value {
     let mut headers = Map::new();
@@ -132,9 +132,11 @@ pub(super) fn decode_trojan(
     insert_text(&mut map, "network", &network);
     match network.as_str() {
         "ws" | "httpupgrade" => {
+            let mut headers = into_map(json!({"User-Agent": USER_AGENT}));
+            insert_text(&mut headers, "Host", link.get("host"));
             let mut opts = into_map(json!({
                 "path": link.get("path"),
-                "headers": {"User-Agent": USER_AGENT},
+                "headers": Value::Object(headers),
             }));
             apply_httpupgrade(&mut map, &mut opts, &network);
             map.insert("ws-opts".into(), Value::Object(opts));

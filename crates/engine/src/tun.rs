@@ -105,8 +105,56 @@ fn device_set(prefixes: impl IntoIterator<Item = Prefix>) -> IpCidrSet {
         .collect()
 }
 
-fn should_drop_quic(block_quic: bool, port: u16) -> bool {
-    block_quic && matches!(port, 443 | 853)
+/// Recognizes a QUIC Long Header Initial packet (RFC 9000 v1, RFC 9369 v2, IETF drafts,
+/// and Meta mvfst) so blocking QUIC on UDP 443/853 forces clean TCP fallback without
+/// dropping WireGuard, Hysteria2, VoIP/WebRTC/STUN, or other non-QUIC UDP traffic.
+fn is_quic_initial(payload: &[u8]) -> bool {
+    let Some(&first) = payload.first() else {
+        return false;
+    };
+    // Long Header (bit 7 = 1) + Fixed Bit (bit 6 = 1).
+    if (first & 0xC0) != 0xC0 {
+        return false;
+    }
+    let Some(version_bytes) = payload.get(1..5) else {
+        return false;
+    };
+    let version = u32::from_be_bytes([
+        version_bytes[0],
+        version_bytes[1],
+        version_bytes[2],
+        version_bytes[3],
+    ]);
+    let packet_type = (first & 0x30) >> 4;
+    let is_initial_type = match version {
+        // RFC 9369 QUIC v2 uses long packet type 0b01 for Initial.
+        0x6B33_43CF => packet_type == 0b01,
+        // RFC 9000 QUIC v1, IETF drafts (0xff0000xx), Meta mvfst (0xfaceb001/2/e).
+        0x0000_0001 | 0xFF00_0000..=0xFF00_00FF | 0xFACE_B001 | 0xFACE_B002 | 0xFACE_B00E => {
+            packet_type == 0b00
+        }
+        _ => false,
+    };
+    if !is_initial_type {
+        return false;
+    }
+    // Validate DCID/SCID length framing (RFC 9000 §17.2: each <= 20 bytes).
+    let Some(&dcid_len) = payload.get(5) else {
+        return false;
+    };
+    let dcid_len = usize::from(dcid_len);
+    if dcid_len > 20 {
+        return false;
+    }
+    let Some(&scid_len) = payload.get(6 + dcid_len) else {
+        return false;
+    };
+    let scid_len = usize::from(scid_len);
+    scid_len <= 20 && 7 + dcid_len + scid_len <= payload.len()
+}
+
+fn should_drop_quic(block_quic: bool, port: u16, payload: &[u8]) -> bool {
+    block_quic && matches!(port, 443 | 853) && is_quic_initial(payload)
 }
 
 impl FlowHandler for TunFlows {
@@ -115,7 +163,7 @@ impl FlowHandler for TunFlows {
     }
 
     fn handle_udp(&self, flow: UdpFlow<'_>, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>) {
-        if should_drop_quic(self.block_quic, flow.dst.port()) {
+        if should_drop_quic(self.block_quic, flow.dst.port(), payload.as_slice()) {
             return;
         }
         self.tunnel.handle_udp(flow, payload, reply);
@@ -631,12 +679,51 @@ mod tests {
     }
 
     #[test]
-    fn should_drop_quic_blocks_443_and_853_when_enabled() {
-        assert!(should_drop_quic(true, 443));
-        assert!(should_drop_quic(true, 853));
-        assert!(!should_drop_quic(true, 53));
-        assert!(!should_drop_quic(true, 8443));
-        assert!(!should_drop_quic(false, 443));
-        assert!(!should_drop_quic(false, 853));
+    fn should_drop_quic_blocks_only_quic_initial_on_443_and_853() {
+        // RFC 9000 QUIC v1 Initial: Long Header + Fixed Bit (0xC0), version 1, DCID=8, SCID=0.
+        let mut quic_v1 = vec![0xC3, 0x00, 0x00, 0x00, 0x01, 0x08];
+        quic_v1.extend_from_slice(&[0xAA; 8]);
+        quic_v1.push(0x00);
+        quic_v1.extend_from_slice(&[0x00; 32]);
+
+        // RFC 9369 QUIC v2 Initial: packet type 0b01 (0xD0..0xDF), version 0x6b3343cf.
+        let mut quic_v2 = vec![0xD1, 0x6B, 0x33, 0x43, 0xCF, 0x04, 1, 2, 3, 4, 0x00];
+        quic_v2.extend_from_slice(&[0x00; 20]);
+
+        // IETF QUIC draft-29 Initial: 0xff00001d.
+        let quic_draft = [0xC0, 0xFF, 0x00, 0x00, 0x1D, 0x00, 0x00, 0x00];
+
+        // Non-QUIC UDP payloads on 443/853 that must NOT be dropped.
+        let wireguard_init = [0x01, 0x00, 0x00, 0x00, 0x11, 0x22, 0x33, 0x44];
+        let stun_binding = [0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4, 0x42];
+        let dtls_hello = [0x16, 0xFE, 0xFD, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let rtp_packet = [0x80, 0x60, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00];
+        let quic_v1_handshake = [0xE0, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00];
+        let quic_version_neg = [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let truncated_dcid = [0xC0, 0x00, 0x00, 0x00, 0x01, 0x14, 0x01];
+
+        assert!(should_drop_quic(true, 443, &quic_v1));
+        assert!(should_drop_quic(true, 853, &quic_v1));
+        assert!(should_drop_quic(true, 443, &quic_v2));
+        assert!(should_drop_quic(true, 853, &quic_v2));
+        assert!(should_drop_quic(true, 443, &quic_draft));
+        assert!(!should_drop_quic(true, 53, &quic_v1));
+        assert!(!should_drop_quic(true, 8443, &quic_v1));
+        assert!(!should_drop_quic(false, 443, &quic_v1));
+        assert!(!should_drop_quic(false, 853, &quic_v1));
+
+        for non_quic in [
+            &wireguard_init[..],
+            &stun_binding[..],
+            &dtls_hello[..],
+            &rtp_packet[..],
+            &quic_v1_handshake[..],
+            &quic_version_neg[..],
+            &truncated_dcid[..],
+            &[][..],
+        ] {
+            assert!(!should_drop_quic(true, 443, non_quic));
+            assert!(!should_drop_quic(true, 853, non_quic));
+        }
     }
 }

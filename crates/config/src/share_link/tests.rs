@@ -889,3 +889,30 @@ fn spoof_params_round_trip_on_vless_trojan_and_vmess() {
         json!({"sni": "free.example.com", "method": "swap", "drop": "6", "ttl": 6})
     );
 }
+
+#[test]
+fn trojan_ws_and_httpupgrade_preserve_host_header_and_modern_user_agent() {
+    let ws = decode_link(
+        "trojan://secret@cdn.example:443?type=ws&path=/ws&host=edge.example&sni=sni.example#trojan-ws",
+    );
+    assert_eq!(ws.len(), 1);
+    assert_eq!(ws[0]["network"], "ws");
+    assert_eq!(ws[0]["ws-opts"]["path"], "/ws");
+    assert_eq!(ws[0]["ws-opts"]["headers"]["Host"], "edge.example");
+    let ua = ws[0]["ws-opts"]["headers"]["User-Agent"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(ua.contains("Chrome/131.0.0.0"), "unexpected UA: {ua}");
+
+    let upgrade = decode_link(
+        "trojan://secret@cdn.example:443?type=httpupgrade&path=/up&host=up.example#trojan-up",
+    );
+    assert_eq!(upgrade.len(), 1);
+    assert_eq!(upgrade[0]["network"], "ws");
+    assert_eq!(upgrade[0]["ws-opts"]["v2ray-http-upgrade"], true);
+    assert_eq!(upgrade[0]["ws-opts"]["headers"]["Host"], "up.example");
+
+    let no_host = decode_link("trojan://secret@e.example:443?type=ws&path=/ws#trojan-plain");
+    assert_eq!(no_host.len(), 1);
+    assert!(no_host[0]["ws-opts"]["headers"].get("Host").is_none());
+}

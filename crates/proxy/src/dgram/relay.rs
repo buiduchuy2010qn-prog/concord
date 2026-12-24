@@ -426,12 +426,8 @@ mod tests {
             Marked(1),
             None,
         ));
-        let relay = UdpRelay::with_carrier(
-            Carrier::Session(inner),
-            at(2),
-            Stamped(clock.clone()),
-            None,
-        );
+        let relay =
+            UdpRelay::with_carrier(Carrier::Session(inner), at(2), Stamped(clock.clone()), None);
         let dst = Address::Socket(at(53));
         let mut pkt = PacketBuf::from_slice(b"waits");
         let mut send = relay.send(&mut pkt, &dst);
