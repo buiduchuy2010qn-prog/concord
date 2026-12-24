@@ -100,6 +100,104 @@ async fn a_stopped_stack_ends_its_listeners() {
     assert!(matches!(ended, Ok(None)));
 }
 
+fn unwired() -> Wired {
+    Stack::start(
+        &StackConfig {
+            addrs: vec![ADDR.into()],
+            mtu: 1280,
+            gso: false,
+        },
+        &crate::testing::test_tasks(),
+    )
+}
+
+async fn stop(driver: &StackDriver) {
+    driver.stop();
+    driver.wait_exited().await;
+}
+
+fn peer_at(port: u16) -> SocketAddr {
+    SocketAddr::new(Ipv4Addr::new(100, 64, 0, 1).into(), port)
+}
+
+#[tokio::test]
+async fn a_stopped_stack_refuses_a_udp_send_it_has_room_for() {
+    let wired = unwired();
+    let port = wired.stack.bind_udp().unwrap();
+    let cx = &mut Context::from_waker(Waker::noop());
+    let before = port.poll_send_with(cx, None, b"x", peer_at(53));
+    assert!(matches!(before, Poll::Ready(Ok(()))));
+    stop(&wired.driver).await;
+    let Poll::Ready(Err(err)) = port.poll_send_with(cx, None, b"x", peer_at(53)) else {
+        panic!("a stopped stack took a datagram");
+    };
+    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+}
+
+#[tokio::test]
+async fn a_udp_receive_parked_when_the_stack_stops_fails() {
+    let wired = unwired();
+    let port = wired.stack.bind_udp().unwrap();
+    let cx = &mut Context::from_waker(Waker::noop());
+    let mut buf = [0; 16];
+    assert!(port.poll_recv_from(cx, &mut buf).is_pending());
+    stop(&wired.driver).await;
+    let Poll::Ready(Err(err)) = port.poll_recv_from(cx, &mut buf) else {
+        panic!("the receive waits on a stopped stack");
+    };
+    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+}
+
+#[tokio::test]
+async fn a_stopped_stack_delivers_no_queued_datagram() {
+    let wired = unwired();
+    let port = wired.stack.bind_udp().unwrap();
+    {
+        let mut inner = lock(&wired.stack.inner);
+        let slot = inner.udp.get_mut(&port.port).unwrap();
+        let data = b"queued".to_vec();
+        slot.queued_bytes += datagram_cost(&data);
+        slot.queue.push_back((peer_at(53), data));
+    }
+    stop(&wired.driver).await;
+    let cx = &mut Context::from_waker(Waker::noop());
+    let Poll::Ready(Err(err)) = port.poll_recv_from(cx, &mut [0; 16]) else {
+        panic!("a stopped stack delivered a datagram");
+    };
+    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+}
+
+#[tokio::test]
+async fn a_stopped_stack_opens_no_tcp_connection() {
+    let wired = unwired();
+    stop(&wired.driver).await;
+    let Err(err) = wired.stack.connect_tcp(peer_at(80), Congestion::default()) else {
+        panic!("a stopped stack opened a connection");
+    };
+    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+}
+
+#[tokio::test]
+async fn a_stopped_stack_binds_no_udp_port() {
+    let wired = unwired();
+    stop(&wired.driver).await;
+    let Err(err) = wired.stack.bind_udp() else {
+        panic!("a stopped stack bound a port");
+    };
+    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+}
+
+#[tokio::test]
+async fn a_listener_opened_on_a_stopped_stack_is_already_over() {
+    let wired = unwired();
+    stop(&wired.driver).await;
+    let mut accepted = wired.stack.listen_tcp(1);
+    assert!(matches!(
+        accepted.try_recv(),
+        Err(mpsc::error::TryRecvError::Disconnected)
+    ));
+}
+
 #[tokio::test]
 async fn answers_pings_to_its_own_addresses_only() {
     let wired = Stack::start(
