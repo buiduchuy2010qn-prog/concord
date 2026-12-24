@@ -29,7 +29,7 @@ use crate::sniff::testdata::QUIC_NGINX;
 use crate::sniff::{Dispatcher, DispatcherConfig, DomainMatch, SnifferEntry, SnifferKind};
 use crate::target::Via;
 
-fn quic_dispatcher() -> Dispatcher {
+pub(super) fn quic_dispatcher() -> Dispatcher {
     Dispatcher::new(quic_config())
 }
 
@@ -241,7 +241,7 @@ pub(crate) fn test_runtime(
     )
 }
 
-fn test_runtime_with_sniffer(
+pub(super) fn test_runtime_with_sniffer(
     tunnel: &Tunnel,
     inner: &Arc<Inner>,
     outbound: Arc<dyn Outbound>,
