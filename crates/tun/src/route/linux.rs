@@ -450,12 +450,12 @@ mod netlink {
 
     async fn dns(op: Op, ifname: &str, servers: &[IpAddr]) -> io::Result<()> {
         let Some(resolvectl) = resolvectl_path() else {
-            if matches!(op, Op::Add) {
-                tracing::warn!(
-                    "resolvectl not found in trusted system paths; skipping systemd-resolved DNS setup for {ifname}"
-                );
-            }
-            return Ok(());
+            return match op {
+                Op::Add => Err(io::Error::other(
+                    "resolvectl not found in trusted system paths",
+                )),
+                Op::Delete => Ok(()),
+            };
         };
         match op {
             Op::Add => {

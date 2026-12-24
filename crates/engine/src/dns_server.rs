@@ -324,7 +324,7 @@ mod tests {
             self.native.default_interface()
         }
 
-        fn system_dns(&self) -> Vec<SocketAddr> {
+        fn system_dns(&self) -> Option<Vec<SocketAddr>> {
             self.native.system_dns()
         }
 

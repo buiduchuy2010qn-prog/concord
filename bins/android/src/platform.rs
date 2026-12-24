@@ -94,8 +94,8 @@ impl<C: PlatformHost> Platform for AndroidPlatform<C> {
         None
     }
 
-    fn system_dns(&self) -> Vec<SocketAddr> {
-        Vec::new()
+    fn system_dns(&self) -> Option<Vec<SocketAddr>> {
+        Some(Vec::new())
     }
 
     fn fd_pressure(&self) -> bool {
@@ -273,7 +273,7 @@ mod tests {
     fn the_platform_has_no_default_interface_no_system_dns_and_no_pressure() {
         let platform = AndroidPlatform::<Recorder>::new();
         assert!(platform.default_interface().is_none());
-        assert!(platform.system_dns().is_empty());
+        assert_eq!(platform.system_dns(), Some(Vec::new()));
         assert!(!platform.fd_pressure());
     }
 }

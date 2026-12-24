@@ -52,7 +52,7 @@ impl Platform for Owners {
         self.native.interface_by_name(name)
     }
 
-    fn system_dns(&self) -> Vec<SocketAddr> {
+    fn system_dns(&self) -> Option<Vec<SocketAddr>> {
         self.native.system_dns()
     }
 

@@ -18,7 +18,7 @@ use crate::device::{Device, Keeper};
 use crate::options::TunOptions;
 use crate::route::fake::Recorder;
 use crate::route::{IfaceInfo, Os};
-use crate::runner::{Platform, Starting, TunDeps, TunRunner};
+use crate::runner::{Platform, SelfExclusion, Starting, TunDeps, TunRunner};
 use crate::stack::{Congestion, FlowSink};
 
 struct Ring {
@@ -364,6 +364,24 @@ pub fn start_fake_device(
     recorder: Recorder,
     device: impl Device,
 ) -> io::Result<Starting> {
+    start(options, recorder, device, None)
+}
+
+/// `start_fake` for a generation that keeps `exclusion` told.
+pub fn start_fake_excluding(
+    options: &TunOptions,
+    exclusion: Arc<dyn SelfExclusion>,
+) -> io::Result<Starting> {
+    let device = fake_device(8, 2048).0;
+    start(options, Recorder::default(), device, Some(exclusion))
+}
+
+fn start(
+    options: &TunOptions,
+    recorder: Recorder,
+    device: impl Device,
+    exclusion: Option<Arc<dyn SelfExclusion>>,
+) -> io::Result<Starting> {
     let iface = IfaceInfo {
         name: "tun0".into(),
         index: 3,
@@ -377,7 +395,7 @@ pub fn start_fake_device(
         sink: Arc::new(Discard),
         dns: None,
         congestion: Congestion::Cubic,
-        exclusion: None,
+        exclusion,
         tasks: concord_common::Tasks::current(Default::default(), Default::default()),
     };
     Ok(TunRunner::start_with(

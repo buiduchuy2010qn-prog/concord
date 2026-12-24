@@ -116,8 +116,8 @@ impl Platform for TestPlatform {
         None
     }
 
-    fn system_dns(&self) -> Vec<SocketAddr> {
-        Vec::new()
+    fn system_dns(&self) -> Option<Vec<SocketAddr>> {
+        Some(Vec::new())
     }
 }
 

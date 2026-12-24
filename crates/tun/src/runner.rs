@@ -1,5 +1,6 @@
 use std::fmt;
 use std::io;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -63,6 +64,9 @@ pub struct TunDeps {
 pub trait SelfExclusion: Send + Sync {
     /// The device is open and no route leads to it yet.
     fn exclude(&self, device: &str);
+
+    /// The routes pointed the system resolver at `servers`, or no longer point it anywhere.
+    fn dns_published(&self, _servers: &[IpAddr]) {}
 
     /// The device is closed, or never had routes.
     fn release(&self);
@@ -287,7 +291,7 @@ impl Generation {
             tracing::warn!("tun stack stopped: {err}");
         }
         if let Some(session) = self.session.take() {
-            for failure in session.teardown().await {
+            for failure in session.teardown(self.exclusion.as_deref()).await {
                 tracing::error!(%failure, "route teardown failed");
             }
         }
@@ -396,7 +400,7 @@ async fn bring_up<D: Device>(
         generation.exclusion = Some(exclusion);
     }
     let session = generation.session.insert(RouteSession::new(backend, plan));
-    let notes = match session.install().await {
+    let notes = match session.install(generation.exclusion.as_deref()).await {
         Ok(notes) => notes,
         Err(err) => {
             let _ = generation.close().await;
@@ -681,9 +685,14 @@ mod tests {
     struct Excluded {
         routes: Recorder,
         seen: Mutex<Vec<(&'static str, usize)>>,
+        dns: Mutex<Vec<Vec<IpAddr>>>,
     }
 
     impl SelfExclusion for Excluded {
+        fn dns_published(&self, servers: &[IpAddr]) {
+            lock(&self.dns).push(servers.to_vec());
+        }
+
         fn exclude(&self, device: &str) {
             assert_eq!(device, "tun0");
             let done = lock(&self.routes.log).len();
@@ -722,9 +731,14 @@ mod tests {
     }
 
     fn probed(recorder: Recorder, os: Os) -> (Starting, Probe) {
+        probed_with(recorder, os, &options())
+    }
+
+    fn probed_with(recorder: Recorder, os: Os, options: &TunOptions) -> (Starting, Probe) {
         let excluded = Arc::new(Excluded {
             routes: recorder.clone(),
             seen: Mutex::default(),
+            dns: Mutex::default(),
         });
         let probe = Probe {
             recorder: recorder.clone(),
@@ -750,10 +764,10 @@ mod tests {
             })),
         };
         let starting = TunRunner::start_with(
-            &options(),
+            options,
             device,
             keeper,
-            platform(os, &options(), recorder),
+            platform(os, options, recorder),
             deps(Some(excluded)),
             None,
         );
@@ -772,6 +786,102 @@ mod tests {
             );
             assert_eq!(*lock(&self.device_closed), Some((done, 1)));
         }
+    }
+
+    /// What the exclusion was told of DNS while a generation of `options` ran and once it had
+    /// stopped. `fail_add_at` refuses one of its route steps.
+    async fn dns_reports(
+        options: &TunOptions,
+        fail_add_at: Option<usize>,
+    ) -> (Vec<Vec<IpAddr>>, Vec<Vec<IpAddr>>) {
+        let recorder = Recorder {
+            fail_add_at,
+            ..Recorder::default()
+        };
+        let (starting, probe) = probed_with(recorder, Os::Linux, options);
+        let finished = starting.finished();
+        let runner = starting.wait().await.unwrap();
+        let running = lock(&probe.excluded.dns).clone();
+        runner.stop().await;
+        ended(finished).await;
+        let stopped = lock(&probe.excluded.dns).clone();
+        (running, stopped)
+    }
+
+    fn published_by(address: &str, auto_route: bool) -> TunOptions {
+        TunOptions {
+            auto_route,
+            inet4_address: vec![Prefix::parse(address).unwrap()],
+            ..options()
+        }
+    }
+
+    #[tokio::test]
+    async fn dns_servers_are_reported_once_published_and_withdrawn_on_stop() {
+        for (address, server) in [
+            ("198.18.0.1/30", "198.18.0.2"),
+            ("10.77.0.2/29", "10.77.0.3"),
+        ] {
+            let published = vec![server.parse::<IpAddr>().unwrap()];
+            let (running, stopped) = dns_reports(&published_by(address, true), None).await;
+            assert_eq!(running, std::slice::from_ref(&published));
+            assert_eq!(stopped, [published, Vec::new()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn no_dns_server_is_reported_when_the_step_fails() {
+        let recorder = Recorder::default();
+        let (starting, _probe) = probed(recorder.clone(), Os::Linux);
+        let finished = starting.finished();
+        let runner = starting.wait().await.unwrap();
+        let last = count(&recorder, Op::Add) - 1;
+        assert_eq!(
+            lock(&recorder.log).last().map(|(_, step)| step.clone()),
+            Some("dns on tun0".to_owned())
+        );
+        runner.stop().await;
+        ended(finished).await;
+
+        let (running, stopped) = dns_reports(&options(), Some(last)).await;
+        assert!(running.is_empty());
+        assert!(stopped.is_empty());
+    }
+
+    #[tokio::test]
+    async fn no_dns_server_is_reported_without_a_dns_step() {
+        let (running, stopped) = dns_reports(&published_by("198.18.0.1/30", false), None).await;
+        assert!(running.is_empty());
+        assert!(stopped.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dns_servers_are_withdrawn_when_a_start_is_rolled_back() {
+        let dns_step = {
+            let recorder = Recorder::default();
+            let runner = probed(recorder.clone(), Os::Linux).0.wait().await.unwrap();
+            let last = count(&recorder, Op::Add) - 1;
+            runner.stop().await;
+            last
+        };
+        let gate = Gate::new(Op::Add, dns_step);
+        let recorder = Recorder {
+            gate: Some(Arc::clone(&gate)),
+            ..Recorder::default()
+        };
+        let (starting, probe) = probed(recorder, Os::Linux);
+        let finished = starting.finished();
+        tokio::select! {
+            biased;
+            () = gate.reached.notified() => {}
+            _ = starting.wait() => panic!("the start finished past the gate"),
+        }
+        gate.release.notify_one();
+        ended(finished).await;
+        assert_eq!(
+            *lock(&probe.excluded.dns),
+            [vec!["198.18.0.2".parse::<IpAddr>().unwrap()], Vec::new()]
+        );
     }
 
     #[tokio::test]

@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use concord_common::Address;
 use concord_common::sync::lock;
 use concord_platform::Platform;
 use hickory_proto::op::Message;
@@ -28,7 +29,6 @@ pub(crate) struct SystemServers {
     platform: Arc<dyn Platform>,
     handed_over: Mutex<Option<Vec<SocketAddr>>>,
     refreshed: Mutex<Option<Refreshed>>,
-    blacklist: Mutex<Vec<IpAddr>>,
 }
 
 impl SystemServers {
@@ -37,7 +37,6 @@ impl SystemServers {
             platform,
             handed_over: Mutex::new(None),
             refreshed: Mutex::new(None),
-            blacklist: Mutex::new(Vec::new()),
         }
     }
 
@@ -49,14 +48,6 @@ impl SystemServers {
         self.flush();
     }
 
-    pub(crate) fn set_blacklist(&self, ips: Vec<IpAddr>) {
-        {
-            let mut slot = lock(&self.blacklist);
-            *slot = ips;
-        }
-        self.flush();
-    }
-
     pub(crate) fn flush(&self) {
         {
             let mut slot = lock(&self.refreshed);
@@ -64,37 +55,44 @@ impl SystemServers {
         }
     }
 
-    pub(crate) fn servers(&self) -> Vec<SocketAddr> {
+    /// `None` when the only servers the system names are the core's own TUN.
+    pub(crate) fn servers(&self) -> Option<Vec<SocketAddr>> {
         if let Some(servers) = lock(&self.handed_over).as_ref() {
-            return servers.clone();
+            return Some(servers.clone());
         }
         let mut cached = lock(&self.refreshed);
         if let Some(fresh) = cached.as_ref()
             && fresh.at.elapsed() < REFRESH
         {
-            return fresh.servers.clone();
+            return Some(fresh.servers.clone());
         }
-        let blocked = lock(&self.blacklist).clone();
-        let servers: Vec<SocketAddr> = self
-            .platform
-            .system_dns()
-            .into_iter()
-            .filter(|addr| !blocked.contains(&addr.ip()))
-            .collect();
+        let servers = self.platform.system_dns()?;
         if !servers.is_empty() {
             *cached = Some(Refreshed {
                 at: Instant::now(),
                 servers: servers.clone(),
             });
         }
-        servers
+        Some(servers)
     }
+}
+
+pub(crate) fn udp_client(shared: &Arc<Shared>, addr: SocketAddr) -> ClientRef {
+    let connector = Connector::new(Arc::clone(shared), Via::Direct, None);
+    Arc::new(PlainClient::new(
+        Transport::Udp,
+        Address::Socket(addr),
+        Arc::new(connector),
+    ))
 }
 
 pub(crate) struct SystemClient {
     servers: Arc<SystemServers>,
     shared: Arc<Shared>,
-    default_ns: Vec<SocketAddr>,
+    /// Asked in place of the system's servers when those are only the core's own TUN and,
+    /// with `any_empty`, when there are none at all.
+    fallback: Vec<ClientRef>,
+    any_empty: bool,
     clients: Mutex<HashMap<SocketAddr, ClientRef>>,
 }
 
@@ -102,44 +100,37 @@ impl SystemClient {
     pub(crate) fn new(
         servers: Arc<SystemServers>,
         shared: Arc<Shared>,
-        default_ns: Vec<SocketAddr>,
+        fallback: Vec<ClientRef>,
+        any_empty: bool,
     ) -> Self {
         SystemClient {
             servers,
             shared,
-            default_ns,
+            fallback,
+            any_empty,
             clients: Mutex::new(HashMap::new()),
         }
     }
 
     fn current(&self) -> (Vec<ClientRef>, bool) {
-        let mut addrs = self.servers.servers();
-        let mut fallback = false;
-        if addrs.is_empty() && !self.default_ns.is_empty() {
-            addrs = self.default_ns.clone();
-            fallback = true;
+        let found = self.servers.servers();
+        let may_fall_back = found.is_none() || self.any_empty;
+        let addrs = found.unwrap_or_default();
+        if addrs.is_empty() && may_fall_back && !self.fallback.is_empty() {
+            return (self.fallback.clone(), true);
         }
         let mut cache = lock(&self.clients);
         let clients = addrs
             .iter()
             .map(|addr| {
-                cache
-                    .entry(*addr)
-                    .or_insert_with(|| {
-                        let connector =
-                            Arc::new(Connector::new(Arc::clone(&self.shared), Via::Direct, None));
-                        Arc::new(PlainClient::new(
-                            Transport::Udp,
-                            addr.ip().to_string(),
-                            addr.port(),
-                            connector,
-                        ))
-                    })
+                let client = cache.entry(*addr);
+                client
+                    .or_insert_with(|| udp_client(&self.shared, *addr))
                     .clone()
             })
             .collect();
         cache.retain(|addr, _| addrs.contains(addr));
-        (clients, fallback)
+        (clients, false)
     }
 }
 

@@ -274,22 +274,46 @@ impl Connector {
     }
 
     pub(crate) async fn tcp(&self, host: &str, port: u16, cx: Cx) -> io::Result<BoxStream> {
+        let server = Address::new(host, port);
+        self.tcp_addr(&server, cx).await
+    }
+
+    /// Where `server` is dialed. An address keeps its scope id, without which a link-local
+    /// one reaches nothing.
+    async fn peers(&self, server: &Address, cx: Cx) -> io::Result<Vec<SocketAddr>> {
+        match server {
+            Address::Socket(addr) => Ok(vec![match concord_common::addr::unmap(addr.ip()) {
+                IpAddr::V4(ip) => SocketAddr::new(ip.into(), addr.port()),
+                IpAddr::V6(_) => *addr,
+            }]),
+            Address::Domain(host, port) => {
+                let ips = self.resolve(host, cx).await?;
+                Ok(ips
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(ip, *port))
+                    .collect())
+            }
+        }
+    }
+
+    pub(crate) async fn tcp_addr(&self, server: &Address, cx: Cx) -> io::Result<BoxStream> {
         let dialer = self.dialer();
         if let Some((dialer, name)) = self.tunnel(&dialer, None)? {
             let target = match &self.via {
                 Via::Rules => {
-                    let ip = self.resolve(host, cx).await?;
-                    Address::Socket(SocketAddr::new(first_ip(&ip)?, port))
+                    let peers = self.peers(server, cx).await?;
+                    let peer = *peers
+                        .first()
+                        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+                    Address::Socket(peer)
                 }
-                _ => Address::new(host, port),
+                _ => server.clone(),
             };
             return passing(&name, dialer.connect(&name, &target)).await;
         }
-        let ips = self.resolve(host, cx).await?;
         let opts = self.opts();
         let mut last = io::Error::from(io::ErrorKind::NotFound);
-        for ip in ips {
-            let peer = SocketAddr::new(ip, port);
+        for peer in self.peers(server, cx).await? {
             let dialed = match self.tunnel(&dialer, Some(peer))? {
                 Some((dialer, name)) => {
                     passing(&name, dialer.connect(&name, &Address::Socket(peer))).await
@@ -328,10 +352,12 @@ impl Connector {
         Ok((TokioRuntime.wrap_udp_socket(sock.into_std()?)?, peer))
     }
 
-    pub(crate) async fn udp(&self, host: &str, port: u16, cx: Cx) -> io::Result<UdpLink> {
+    pub(crate) async fn udp(&self, server: &Address, cx: Cx) -> io::Result<UdpLink> {
         let dialer = self.dialer();
-        let ips = self.resolve(host, cx).await?;
-        let peer = SocketAddr::new(first_ip(&ips)?, port);
+        let peers = self.peers(server, cx).await?;
+        let peer = *peers
+            .first()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
         if let Some((dialer, name)) = self.tunnel(&dialer, Some(peer))? {
             let dest = Address::Socket(peer);
             let session = passing(&name, dialer.bind_udp(&name, &dest)).await?;

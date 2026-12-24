@@ -1,20 +1,25 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::OwnedFd;
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use concord_common::sync::lock;
+use concord_common::{HostResolver, Initiator, IpVersion};
 use concord_test_support::port_to_bind_later;
 use concord_tun::route::Op;
 use concord_tun::route::fake::{Gate, Recorder};
-use concord_tun::testing::{adoptable, start_fake};
+use concord_tun::testing::{adoptable, start_fake, start_fake_excluding};
 use concord_tun::{Finished, Prefix, Starting, TunOptions};
 use futures_util::FutureExt;
 use tempfile::TempDir;
 
-use super::tests::{bare_engine, quiet_config, setup_request};
+use super::mesh_tests::udp_dns_stub;
+use super::tests::{bare_engine, quiet_config, running_as, setup_request};
 use super::tun::TunSlot;
 use crate::apply::Applied;
-use crate::tun::{InheritedTun, TunStartError};
+use crate::tun::{InheritedTun, KeepOffDevice, TunStartError};
 
 fn gated(op: Op, at: usize) -> (Starting, Arc<Gate>) {
     let gate = Gate::new(op, at);
@@ -298,3 +303,141 @@ async fn a_panic_in_a_handed_over_vpn_stop_reaches_its_caller() {
 }
 
 mod after_ready;
+
+/// The host's own platform, with the system DNS servers a test names.
+#[derive(Default)]
+struct NamedServers {
+    native: concord_platform::NativePlatform,
+    servers: std::sync::Mutex<Vec<SocketAddr>>,
+    tun_dns: std::sync::Mutex<Vec<IpAddr>>,
+}
+
+impl NamedServers {
+    fn name(&self, port: u16) {
+        *lock(&self.servers) = vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port))];
+    }
+}
+
+#[async_trait::async_trait]
+impl concord_platform::Platform for NamedServers {
+    fn protect(&self, socket: concord_common::RawSocket) -> bool {
+        self.native.protect(socket)
+    }
+
+    async fn find_owner(
+        &self,
+        flow: &concord_common::FlowKey,
+    ) -> Option<concord_common::ProcessInfo> {
+        self.native.find_owner(flow).await
+    }
+
+    fn default_interface(&self) -> Option<concord_platform::InterfaceInfo> {
+        None
+    }
+
+    fn system_dns(&self) -> Option<Vec<SocketAddr>> {
+        Some(lock(&self.servers).clone())
+    }
+
+    fn set_tun_dns_servers(&self, servers: Vec<IpAddr>) {
+        *lock(&self.tun_dns) = servers;
+    }
+}
+
+async fn ask(engine: &super::Engine, host: &str) {
+    let runtime = engine.runtime().unwrap();
+    let lookup = runtime.dns.lookup(host, IpVersion::Ipv4, Initiator::Direct);
+    let _ = tokio::time::timeout(Duration::from_secs(10), lookup).await;
+}
+
+/// A generation on a fake device whose routes publish 198.18.0.2, kept off as the engine keeps
+/// a real one.
+fn publishing(engine: &super::Engine) -> Starting {
+    let exclusion = Arc::new(KeepOffDevice {
+        platform: engine.shared.platform.clone(),
+        sockets: engine.shared.sockets.clone(),
+        tunnel: engine.shared.tunnel.clone(),
+        auto_detect: false,
+    });
+    let options = TunOptions {
+        auto_route: true,
+        inet4_address: vec![Prefix::parse("198.18.0.1/30").unwrap()],
+        ..TunOptions::default()
+    };
+    start_fake_excluding(&options, exclusion).unwrap()
+}
+
+/// Runs `change` while the resolver holds the system servers it read before, and checks that
+/// the next lookup asks the ones named since. With `held`, a TUN has published its DNS by then.
+async fn reads_the_system_servers_again(
+    held: bool,
+    change: impl AsyncFnOnce(&Arc<super::Engine>, &NamedServers),
+) {
+    let (before, asked_before, first) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 61)).await;
+    let (after, asked_after, second) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 62)).await;
+    let platform = Arc::new(NamedServers::default());
+    platform.name(before);
+    let engine = super::Engine::new(super::EngineConfig {
+        platform: platform.clone(),
+        ..quiet_config()
+    });
+    let (engine, _, _home) = running_as(
+        engine,
+        "dns:\n  enable: true\n  nameserver:\n    - system\nrules:\n  - MATCH,DIRECT\n",
+    )
+    .await;
+    if held {
+        let starting = publishing(&engine);
+        engine.tun.lock().await.admit(starting).await.unwrap();
+    }
+    ask(&engine, "one.test").await;
+    assert!(asked_before.load(Ordering::SeqCst) > 0);
+    platform.name(after);
+    ask(&engine, "two.test").await;
+    assert_eq!(asked_after.load(Ordering::SeqCst), 0);
+
+    change(&engine, &platform).await;
+    ask(&engine, "three.test").await;
+    assert!(asked_after.load(Ordering::SeqCst) > 0);
+    engine.shutdown().await;
+    first.abort();
+    second.abort();
+}
+
+#[tokio::test]
+async fn the_system_servers_are_read_again_once_a_tun_has_published_its_dns() {
+    reads_the_system_servers_again(false, async |engine, platform| {
+        let starting = publishing(engine);
+        engine.tun.lock().await.admit(starting).await.unwrap();
+        assert_eq!(
+            *lock(&platform.tun_dns),
+            [IpAddr::from(Ipv4Addr::new(198, 18, 0, 2))]
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_system_servers_are_read_again_once_a_tun_has_stopped() {
+    reads_the_system_servers_again(true, async |engine, platform| {
+        {
+            let mut state = engine.state.lock().await;
+            let applied: &mut Applied = state.as_mut().unwrap();
+            applied.tun.enable = false;
+            applied.tun.device = "stopped".into();
+            engine.reconcile_tun(applied).await;
+        }
+        assert!(lock(&platform.tun_dns).is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_system_servers_are_read_again_when_an_inherited_start_fails_after_closing_a_tun() {
+    reads_the_system_servers_again(true, async |engine, platform| {
+        let fd: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        assert!(engine.start_inherited_tun(fd, inherited()).await.is_err());
+        assert!(lock(&platform.tun_dns).is_empty());
+    })
+    .await;
+}

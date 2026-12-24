@@ -19,6 +19,7 @@ use async_trait::async_trait;
 use concord_common::sync::lock;
 
 use crate::options::{Prefix, TunOptions};
+use crate::runner::SelfExclusion;
 
 pub use desktop::{ManagerBackend, plan_desktop};
 pub use linux::plan_linux;
@@ -318,10 +319,13 @@ impl<B: RouteBackend> RouteSession<B> {
 
     /// Stops at the first failure other than DNS and leaves the undo to
     /// [`teardown`](Self::teardown).
-    pub async fn install(&mut self) -> Result<Vec<String>, RouteError> {
+    pub async fn install(
+        &mut self,
+        owner: Option<&dyn SelfExclusion>,
+    ) -> Result<Vec<String>, RouteError> {
         let mut notes = self.plan.warnings.clone();
         let at = self.plan.sweep_at();
-        self.add(0..at, &mut notes).await?;
+        self.add(0..at, owner, &mut notes).await?;
         let (removed, failures) = self.clear_rules().await;
         if let Some(failure) = failures.into_iter().next() {
             return Err(failure);
@@ -329,13 +333,15 @@ impl<B: RouteBackend> RouteSession<B> {
         if removed > 0 {
             notes.push(format!("removed {removed} stale policy rules"));
         }
-        self.add(at..self.plan.steps.len(), &mut notes).await?;
+        self.add(at..self.plan.steps.len(), owner, &mut notes)
+            .await?;
         Ok(notes)
     }
 
     async fn add(
         &mut self,
         steps: Range<usize>,
+        owner: Option<&dyn SelfExclusion>,
         notes: &mut Vec<String>,
     ) -> Result<(), RouteError> {
         for index in steps {
@@ -345,6 +351,9 @@ impl<B: RouteBackend> RouteSession<B> {
             match self.backend.apply(Op::Add, step).await {
                 Ok(()) => {
                     self.held.insert(index);
+                    if let (Step::Dns { servers, .. }, Some(owner)) = (step, owner) {
+                        owner.dns_published(servers);
+                    }
                 }
                 // mihomo runs resolvectl detached and ignores its exit status. It fails
                 // whenever systemd-resolved cannot see the interface, such as one inside
@@ -365,7 +374,12 @@ impl<B: RouteBackend> RouteSession<B> {
 
     /// Deletes, last first, what of `steps` went in; the plan's rules go with
     /// [`clear_rules`](Self::clear_rules) instead.
-    async fn undo(&mut self, steps: Range<usize>, failures: &mut Vec<RouteError>) {
+    async fn undo(
+        &mut self,
+        steps: Range<usize>,
+        owner: Option<&dyn SelfExclusion>,
+        failures: &mut Vec<RouteError>,
+    ) {
         for index in steps.rev() {
             let Some(step) = self.plan.steps.get(index) else {
                 continue;
@@ -378,6 +392,9 @@ impl<B: RouteBackend> RouteSession<B> {
                 };
             if undone {
                 delete(&mut self.backend, step, failures).await;
+                if let (Step::Dns { .. }, Some(owner)) = (step, owner) {
+                    owner.dns_published(&[]);
+                }
             }
         }
     }
@@ -416,12 +433,13 @@ impl<B: RouteBackend> RouteSession<B> {
         (removed, failures)
     }
 
-    pub async fn teardown(mut self) -> Vec<RouteError> {
+    pub async fn teardown(mut self, owner: Option<&dyn SelfExclusion>) -> Vec<RouteError> {
         let mut failures = Vec::new();
         let at = self.plan.sweep_at();
-        self.undo(at..self.plan.steps.len(), &mut failures).await;
+        self.undo(at..self.plan.steps.len(), owner, &mut failures)
+            .await;
         failures.extend(self.clear_rules().await.1);
-        self.undo(0..at, &mut failures).await;
+        self.undo(0..at, owner, &mut failures).await;
         failures
     }
 }
@@ -634,7 +652,7 @@ mod tests {
         }
 
         let mut session = RouteSession::new(ApplyOnly, linux_like());
-        let err = session.install().await.unwrap_err();
+        let err = session.install(None).await.unwrap_err();
         assert_eq!(err.source.kind(), io::ErrorKind::Unsupported);
     }
 
@@ -645,8 +663,8 @@ mod tests {
             ..Recorder::default()
         };
         let mut session = RouteSession::new(recorder.clone(), desktop(RouteUndo::Installed));
-        assert!(session.install().await.is_err());
-        assert!(session.teardown().await.is_empty());
+        assert!(session.install(None).await.is_err());
+        assert!(session.teardown(None).await.is_empty());
         assert_eq!(deletes(&recorder), ["route 10.0.0.0/8"]);
     }
 
@@ -654,8 +672,8 @@ mod tests {
     async fn windows_leaves_its_routes_to_the_adapter() {
         let recorder = Recorder::default();
         let mut session = RouteSession::new(recorder.clone(), desktop(RouteUndo::WithDevice));
-        session.install().await.unwrap();
-        assert!(session.teardown().await.is_empty());
+        session.install(None).await.unwrap();
+        assert!(session.teardown(None).await.is_empty());
         assert_eq!(deletes(&recorder), ["dns on tun0"]);
     }
 
@@ -684,7 +702,7 @@ mod tests {
             refuse: false,
         });
         let mut session = RouteSession::new(recorder.clone(), linux_like());
-        let notes = session.install().await.unwrap();
+        let notes = session.install(None).await.unwrap();
         assert_eq!(notes, ["note", "removed 1 stale policy rules"]);
         let log: Vec<_> = lock(&recorder.log)
             .iter()
@@ -710,9 +728,9 @@ mod tests {
             ..Recorder::default()
         };
         let mut session = RouteSession::new(recorder.clone(), linux_like());
-        let err = session.install().await.unwrap_err();
+        let err = session.install(None).await.unwrap_err();
         assert_eq!(err.step, "route 20.0.0.0/8");
-        assert!(session.teardown().await.is_empty());
+        assert!(session.teardown(None).await.is_empty());
         assert_eq!(deletes(&recorder), ["rules 9000-9010", "route 10.0.0.0/8"]);
     }
 
@@ -720,9 +738,9 @@ mod tests {
     async fn rules_are_swept_once_and_only_with_a_sweep() {
         let recorder = Recorder::default();
         let mut session = RouteSession::new(recorder.clone(), linux_like());
-        session.install().await.unwrap();
+        session.install(None).await.unwrap();
         lock(&recorder.log).clear();
-        session.teardown().await;
+        session.teardown(None).await;
         assert_eq!(
             deletes(&recorder),
             [
@@ -735,8 +753,8 @@ mod tests {
 
         let recorder = Recorder::default();
         let mut session = RouteSession::new(recorder.clone(), unswept());
-        session.install().await.unwrap();
-        session.teardown().await;
+        session.install(None).await.unwrap();
+        session.teardown(None).await;
         assert_eq!(
             *lock(&recorder.log),
             [
@@ -755,7 +773,7 @@ mod tests {
             ..Recorder::default()
         };
         let mut session = RouteSession::new(recorder.clone(), unswept());
-        let err = session.install().await.unwrap_err();
+        let err = session.install(None).await.unwrap_err();
         assert_eq!(err.step, "rule 9000 V4 Table(2022)");
         assert!(adds(&recorder).is_empty());
     }
@@ -774,7 +792,7 @@ mod tests {
             },
         ]);
         let mut session = RouteSession::new(recorder.clone(), linux_like());
-        let err = session.install().await.unwrap_err();
+        let err = session.install(None).await.unwrap_err();
         assert_eq!(err.step, "rules 9000-9010");
         assert_eq!(err.source.raw_os_error(), Some(1));
         assert_eq!(adds(&recorder), ["route 10.0.0.0/8", "route 20.0.0.0/8"]);
@@ -792,10 +810,10 @@ mod tests {
             ..Recorder::default()
         };
         let mut session = RouteSession::new(recorder.clone(), linux_like());
-        let err = session.install().await.unwrap_err();
+        let err = session.install(None).await.unwrap_err();
         assert_eq!(err.step, "rules 9000-9010");
         assert_eq!(adds(&recorder), ["route 10.0.0.0/8", "route 20.0.0.0/8"]);
-        let failures = session.teardown().await;
+        let failures = session.teardown(None).await;
         let failed: Vec<_> = failures
             .iter()
             .map(|failure| failure.step.as_str())
@@ -868,7 +886,7 @@ mod tests {
         plan.steps.push(dns());
         plan.steps.push(route("20.0.0.0/8"));
         let mut session = RouteSession::new(recorder.clone(), plan);
-        let notes = session.install().await.unwrap();
+        let notes = session.install(None).await.unwrap();
         assert!(notes.iter().any(|note| note.starts_with("dns on tun0")));
         assert_eq!(adds(&recorder).len(), 3);
     }
@@ -884,13 +902,13 @@ mod tests {
             refuse: false,
         });
         let mut session = RouteSession::new(recorder.clone(), linux_like());
-        session.install().await.unwrap();
+        session.install(None).await.unwrap();
         lock(&recorder.rules).push(FakeRule {
             priority: 9006,
             refuse: true,
         });
         lock(&recorder.log).clear();
-        let failures = session.teardown().await;
+        let failures = session.teardown(None).await;
         let failed: Vec<_> = failures
             .iter()
             .map(|failure| failure.step.as_str())

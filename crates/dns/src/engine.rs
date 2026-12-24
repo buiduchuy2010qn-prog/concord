@@ -242,10 +242,6 @@ impl Resolver {
         self.reset_connections_and_clear_cache();
     }
 
-    pub fn set_system_blacklist(&self, ips: Vec<IpAddr>) {
-        self.system.set_blacklist(ips);
-    }
-
     fn groups(&self) -> impl Iterator<Item = &Arc<Group>> {
         [&self.main, &self.default]
             .into_iter()

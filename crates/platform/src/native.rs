@@ -12,6 +12,8 @@ use crate::{InterfaceInfo, Platform, netinfo, owner};
 #[derive(Default)]
 pub struct NativePlatform {
     excluded: RwLock<Vec<String>>,
+    #[cfg(target_os = "linux")]
+    tun_dns: RwLock<Vec<IpAddr>>,
     tables: netinfo::Cache,
 }
 
@@ -55,8 +57,11 @@ impl Platform for NativePlatform {
         self.tables().by_name(name)
     }
 
-    fn system_dns(&self) -> Vec<SocketAddr> {
-        netinfo::system_dns()
+    fn system_dns(&self) -> Option<Vec<SocketAddr>> {
+        #[cfg(target_os = "linux")]
+        return netinfo::system_upstreams(&sync::read(&self.tun_dns).clone());
+        #[cfg(not(target_os = "linux"))]
+        Some(netinfo::system_dns())
     }
 
     fn is_local_ip(&self, ip: IpAddr) -> bool {
@@ -65,6 +70,11 @@ impl Platform for NativePlatform {
 
     fn local_prefixes(&self) -> Vec<(IpAddr, u8)> {
         self.tables().local_prefixes()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_tun_dns_servers(&self, servers: Vec<IpAddr>) {
+        *sync::write(&self.tun_dns) = servers;
     }
 
     fn set_excluded_interfaces(&self, names: Vec<String>) {

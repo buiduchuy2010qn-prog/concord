@@ -56,8 +56,8 @@ impl Platform for FakePlatform {
         lock(&self.default_if).clone()
     }
 
-    fn system_dns(&self) -> Vec<SocketAddr> {
-        Vec::new()
+    fn system_dns(&self) -> Option<Vec<SocketAddr>> {
+        Some(Vec::new())
     }
 
     fn fd_pressure(&self) -> bool {

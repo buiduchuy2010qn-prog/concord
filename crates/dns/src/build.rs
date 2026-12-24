@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use concord_common::DnsMode;
+use concord_common::{Address, DnsMode};
 use concord_config::dns::{
     DnsConfig, EnhancedMode, FakeIpFilterMode, PolicyEntry, PolicyKey, Upstream, UpstreamScheme,
 };
@@ -24,7 +24,7 @@ use crate::matchers::{CidrSet, FilterRule, GeoFallback, Skipper, domain_matchers
 use crate::plain::{PlainClient, Transport};
 use crate::proxy_host_cache::ProxyHostCache;
 use crate::resolver::{Group, GroupParts, PolicyItem};
-use crate::system::{SystemClient, SystemServers};
+use crate::system::{SystemClient, SystemServers, udp_client};
 use crate::trie::{DomainSet, DomainTrie};
 use crate::{DnsError, DomainMatch, IpMatch, RuleEnv};
 
@@ -46,7 +46,11 @@ fn unbuilt(scheme: &str, up: &Upstream, err: std::io::Error) -> DnsError {
 
 struct Builder<'a> {
     shared: Arc<Shared>,
-    system_client: ClientRef,
+    system: Arc<SystemServers>,
+    /// What the system client is built with, which the first entry that names it does.
+    fallback: Vec<ClientRef>,
+    any_empty: bool,
+    system_client: Option<ClientRef>,
     rules: &'a dyn RuleEnv,
     raw: HashMap<String, ClientRef>,
     all: Vec<ClientRef>,
@@ -54,7 +58,33 @@ struct Builder<'a> {
     prefer_h3: bool,
 }
 
-impl Builder<'_> {
+impl<'a> Builder<'a> {
+    fn new(config: &DnsConfig, deps: &'a ResolverDeps, system: Arc<SystemServers>) -> Self {
+        let shared = Arc::new(Shared::of(deps));
+        let builtin = FALLBACK_SYSTEM_SERVERS.iter().filter(|_| !config.enable);
+        let addrs = builtin.filter_map(|text| text.parse::<SocketAddr>().ok());
+        Self {
+            fallback: addrs.map(|addr| udp_client(&shared, addr)).collect(),
+            any_empty: !config.enable,
+            system,
+            system_client: None,
+            shared,
+            rules: deps.rules.as_ref(),
+            raw: HashMap::new(),
+            all: Vec::new(),
+            bootstrap: None,
+            prefer_h3: config.prefer_h3,
+        }
+    }
+
+    fn system_client(&mut self) -> ClientRef {
+        let client = self.system_client.get_or_insert_with(|| {
+            let (system, shared) = (Arc::clone(&self.system), Arc::clone(&self.shared));
+            let fallback = self.fallback.clone();
+            Arc::new(SystemClient::new(system, shared, fallback, self.any_empty))
+        });
+        Arc::clone(client)
+    }
     fn transport_key(up: &Upstream, via: &Via, bootstrap: bool) -> String {
         let mut params: Vec<(&String, &String)> = up
             .params
@@ -82,14 +112,12 @@ impl Builder<'_> {
         let client: ClientRef = match &up.scheme {
             UpstreamScheme::Udp => Arc::new(PlainClient::new(
                 Transport::Udp,
-                up.host.clone(),
-                up.port,
+                Address::new(&up.host, up.port),
                 connector,
             )),
             UpstreamScheme::Tcp => Arc::new(PlainClient::new(
                 Transport::Tcp,
-                up.host.clone(),
-                up.port,
+                Address::new(&up.host, up.port),
                 connector,
             )),
             UpstreamScheme::Tls => Arc::new(
@@ -126,7 +154,7 @@ impl Builder<'_> {
                     Arc::new(DohClient::new(target, connector, &params).map_err(failed)?)
                 }
             }
-            UpstreamScheme::System | UpstreamScheme::Dhcp(_) => Arc::clone(&self.system_client),
+            UpstreamScheme::System | UpstreamScheme::Dhcp(_) => self.system_client(),
             UpstreamScheme::Rcode(code) => Arc::new(RcodeClient::new(rcode_of(*code), &up.host)),
             UpstreamScheme::Quic => Arc::new(
                 DoqClient::new(up.host.clone(), up.port, connector, &params)
@@ -153,6 +181,16 @@ impl Builder<'_> {
         list.iter()
             .map(|up| self.client(up, respect_rules))
             .collect()
+    }
+
+    /// The clients of `default-nameserver`. The system client is built with those that are
+    /// not itself.
+    fn default_clients(&mut self, list: &[Upstream]) -> Result<Vec<ClientRef>, DnsError> {
+        let system =
+            |up: &Upstream| matches!(up.scheme, UpstreamScheme::System | UpstreamScheme::Dhcp(_));
+        let own: Vec<Upstream> = list.iter().filter(|up| !system(up)).cloned().collect();
+        self.fallback = self.clients(&own, false)?;
+        self.clients(list, false)
     }
 
     fn policy(
@@ -293,16 +331,6 @@ fn enhancer(
     Ok(enhancer.with_mapping())
 }
 
-fn default_system_servers(dns_enabled: bool) -> Vec<SocketAddr> {
-    if dns_enabled {
-        return Vec::new();
-    }
-    FALLBACK_SYSTEM_SERVERS
-        .iter()
-        .filter_map(|text| text.parse::<SocketAddr>().ok())
-        .collect()
-}
-
 impl Resolver {
     /// Builds everything from the configuration; nothing is dialed until the
     /// first question.
@@ -355,23 +383,9 @@ impl Resolver {
         previous: Option<&Resolver>,
         proxy_host_cache: Arc<ProxyHostCache>,
     ) -> Result<Arc<Self>, DnsError> {
-        let shared = Arc::new(Shared::of(&deps));
+        let mut builder = Builder::new(config, &deps, Arc::clone(&system));
+        let shared = Arc::clone(&builder.shared);
         let tasks = shared.tasks.clone();
-        let default_ns = default_system_servers(config.enable);
-        let system_client: ClientRef = Arc::new(SystemClient::new(
-            Arc::clone(&system),
-            Arc::clone(&shared),
-            default_ns,
-        ));
-        let mut builder = Builder {
-            shared: Arc::clone(&shared),
-            system_client: Arc::clone(&system_client),
-            rules: deps.rules.as_ref(),
-            raw: HashMap::new(),
-            all: vec![system_client],
-            bootstrap: None,
-            prefer_h3: config.prefer_h3,
-        };
         let ipv6 = config.ipv6 && deps.ipv6;
         let rules = deps.rules.as_ref();
         let enhancer = enhancer(config, ipv6, deps.store_fake_ip, rules, previous)?;
@@ -403,7 +417,7 @@ impl Resolver {
 
         let hosts = Hosts::from_config(hosts, config.enable && config.use_system_hosts)?;
         if !config.enable {
-            let main = plain(vec![Arc::clone(&builder.system_client)]);
+            let main = plain(vec![builder.system_client()]);
             return Ok(Arc::new(Resolver {
                 default: Arc::clone(&main),
                 main,
@@ -421,8 +435,7 @@ impl Resolver {
                 proxy_host_cache,
             }));
         }
-        let default_clients = builder.clients(&config.default_nameserver, false)?;
-        let default = plain(default_clients);
+        let default = plain(builder.default_clients(&config.default_nameserver)?);
         builder.bootstrap = Some(Arc::clone(&default));
         let respect = config.respect_rules;
         let main_clients = builder.clients(&config.nameserver, respect)?;

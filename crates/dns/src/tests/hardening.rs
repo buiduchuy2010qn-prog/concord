@@ -1095,8 +1095,8 @@ impl concord_platform::Platform for DynamicSystemPlatform {
         None
     }
 
-    fn system_dns(&self) -> Vec<SocketAddr> {
-        self.servers.lock().unwrap().clone()
+    fn system_dns(&self) -> Option<Vec<SocketAddr>> {
+        Some(self.servers.lock().unwrap().clone())
     }
 }
 
@@ -1181,4 +1181,182 @@ async fn proxy_initiator_ignores_poisoned_or_custom_fake_ip_cached_by_app_query(
         .await
         .unwrap();
     assert_eq!(proxy_ips.v4, vec![ip("104.18.2.3")]);
+}
+
+fn system_resolver(
+    config: &concord_config::dns::DnsConfig,
+    servers: Vec<SocketAddr>,
+) -> Arc<crate::Resolver> {
+    resolver_on(
+        config,
+        Arc::new(DynamicSystemPlatform {
+            servers: Arc::new(std::sync::Mutex::new(servers)),
+        }),
+    )
+}
+
+fn resolver_on(
+    config: &concord_config::dns::DnsConfig,
+    platform: Arc<dyn concord_platform::Platform>,
+) -> Arc<crate::Resolver> {
+    let sink = Arc::new(Sink::default());
+    let mut resolver_deps = deps(&sink);
+    resolver_deps.sockets = Arc::new(concord_net::Sockets::new(platform.clone()));
+    resolver_deps.platform = platform;
+    crate::Resolver::new(
+        config,
+        &concord_config::hosts::HostsConfig::default(),
+        resolver_deps,
+    )
+    .unwrap()
+}
+
+/// A system whose only DNS servers are the core's own TUN.
+struct OnlyTheTun;
+
+#[async_trait]
+impl concord_platform::Platform for OnlyTheTun {
+    fn protect(&self, _socket: concord_common::RawSocket) -> bool {
+        true
+    }
+
+    async fn find_owner(
+        &self,
+        _flow: &concord_common::FlowKey,
+    ) -> Option<concord_common::ProcessInfo> {
+        None
+    }
+
+    fn default_interface(&self) -> Option<concord_platform::InterfaceInfo> {
+        None
+    }
+
+    fn system_dns(&self) -> Option<Vec<SocketAddr>> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn proxy_servers_are_resolved_by_the_default_nameserver_when_system_names_only_the_tun() {
+    for system in ["system", "dhcp://en0"] {
+        let main = serve_udp(answer_with(Ipv4Addr::new(10, 0, 60, 1)), Duration::ZERO).await;
+        let bootstrap = serve_udp(answer_with(Ipv4Addr::new(10, 0, 60, 2)), Duration::ZERO).await;
+        let mut cfg = config(&[main.udp_url()]);
+        cfg.proxy_server_nameserver = vec![up(system)];
+        cfg.default_nameserver = vec![up("system"), up(&bootstrap.udp_url())];
+        let resolver = resolver_on(&cfg, Arc::new(OnlyTheTun));
+
+        let answer = resolver
+            .lookup("node.test", IpVersion::Ipv4, Initiator::Proxy)
+            .await
+            .unwrap();
+        assert_eq!(answer.v4, [Ipv4Addr::new(10, 0, 60, 2)]);
+        assert!(bootstrap.hits() > 0);
+        assert_eq!(main.hits(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_system_that_names_no_server_asks_no_default_nameserver() {
+    for handed_over in [false, true] {
+        let bootstrap = serve_udp(answer_with(Ipv4Addr::new(10, 0, 60, 2)), Duration::ZERO).await;
+        let mut cfg = config(&["system".into()]);
+        cfg.default_nameserver = vec![up(&bootstrap.udp_url())];
+        let resolver = match handed_over {
+            false => system_resolver(&cfg, Vec::new()),
+            true => resolver_on(&cfg, Arc::new(OnlyTheTun)),
+        };
+        if handed_over {
+            resolver.set_system_servers(Vec::new());
+        }
+
+        assert!(lookup_v4(&resolver, "node.test").await.is_err());
+        assert_eq!(bootstrap.hits(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_system_server_is_asked_before_the_default_nameserver() {
+    let system = serve_udp(answer_with(Ipv4Addr::new(10, 0, 60, 3)), Duration::ZERO).await;
+    let bootstrap = serve_udp(answer_with(Ipv4Addr::new(10, 0, 60, 2)), Duration::ZERO).await;
+    let mut cfg = config(&["system".into()]);
+    cfg.default_nameserver = vec![up(&bootstrap.udp_url())];
+    let resolver = system_resolver(&cfg, vec![system.addr]);
+
+    assert_eq!(
+        lookup_v4(&resolver, "node.test").await.unwrap(),
+        vec![ip("10.0.60.3")]
+    );
+    assert_eq!(bootstrap.hits(), 0);
+}
+
+#[tokio::test]
+async fn a_system_that_names_only_the_tun_fails_without_a_default_nameserver() {
+    let mut cfg = config(&["system".into()]);
+    cfg.default_nameserver = Vec::new();
+    let resolver = resolver_on(&cfg, Arc::new(OnlyTheTun));
+
+    assert!(lookup_v4(&resolver, "node.test").await.is_err());
+}
+
+/// An address only its scope id makes reachable.
+#[cfg(target_os = "macos")]
+fn link_local() -> Option<std::net::SocketAddrV6> {
+    "[fe80::1%1]:0".parse().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn link_local() -> Option<std::net::SocketAddrV6> {
+    let table = std::fs::read_to_string("/proc/net/if_inet6").ok()?;
+    table.lines().find_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let [addr, index, _, "20", flags, _] = fields.as_slice() else {
+            return None;
+        };
+        // IFA_F_TENTATIVE: not bindable yet.
+        if u8::from_str_radix(flags, 16).ok()? & 0x40 != 0 {
+            return None;
+        }
+        let ip = std::net::Ipv6Addr::from(u128::from_str_radix(addr, 16).ok()?);
+        let scope = u32::from_str_radix(index, 16).ok()?;
+        Some(std::net::SocketAddrV6::new(ip, 0, 0, scope))
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a DNS server on a link-local address for the test"
+)]
+async fn a_scoped_system_server_is_asked_over_udp_and_again_over_tcp() {
+    let Some(local) = link_local() else {
+        eprintln!("skipped: no link-local address to listen on");
+        return;
+    };
+    let tcp = tokio::net::TcpListener::bind(SocketAddr::V6(local))
+        .await
+        .unwrap();
+    let server = tcp.local_addr().unwrap();
+    let udp = tokio::net::UdpSocket::bind(server).await.unwrap();
+    let serving = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        let (n, from) = udp.recv_from(&mut buf).await.unwrap();
+        let req = parse(&buf[..n]);
+        let mut truncated = crate::msg::empty_answer(&req);
+        truncated.metadata.truncation = true;
+        udp.send_to(&truncated.to_vec().unwrap(), from)
+            .await
+            .unwrap();
+        let (stream, _) = tcp.accept().await.unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        serve_framed(stream, answer_with(Ipv4Addr::new(10, 0, 60, 4)), hits).await;
+    });
+    let resolver = system_resolver(&config(&["system".into()]), vec![server]);
+
+    assert_eq!(
+        lookup_v4(&resolver, "scoped.test").await.unwrap(),
+        vec![ip("10.0.60.4")]
+    );
+    serving.abort();
 }

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use concord_common::scripts::{DnsScriptAnswer, ScriptHooks};
 use concord_common::sync::lock;
-use concord_common::{Initiator, IpVersion, LookupIps};
+use concord_common::{Address, Initiator, IpVersion, LookupIps};
 use hickory_proto::op::{Message, ResponseCode};
 use hickory_proto::rr::RecordType;
 use tokio::sync::OnceCell;
@@ -315,8 +315,7 @@ impl Resolver {
                 let connector = Connector::new(self.dial.clone(), Via::Direct, None);
                 Arc::new(PlainClient::new(
                     Transport::Udp,
-                    server.ip().to_string(),
-                    server.port(),
+                    Address::Socket(*server),
                     Arc::new(connector),
                 )) as ClientRef
             })

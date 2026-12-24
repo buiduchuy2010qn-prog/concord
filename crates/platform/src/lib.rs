@@ -116,7 +116,8 @@ pub trait Platform: Send + Sync + 'static {
         interface_by_name(name)
     }
 
-    fn system_dns(&self) -> Vec<SocketAddr>;
+    /// `None` when every server the system names is the core's own TUN.
+    fn system_dns(&self) -> Option<Vec<SocketAddr>>;
 
     fn fd_pressure(&self) -> bool {
         false
@@ -134,6 +135,10 @@ pub trait Platform: Send + Sync + 'static {
 
     /// Interfaces that never count as the default one, such as the TUN device.
     fn set_excluded_interfaces(&self, _names: Vec<String>) {}
+
+    /// The addresses a TUN of the core's points the system resolver at, which are no upstream
+    /// of the core's own.
+    fn set_tun_dns_servers(&self, _servers: Vec<IpAddr>) {}
 
     /// The host saw the network change: interfaces and routes read before are stale.
     fn network_changed(&self) {}

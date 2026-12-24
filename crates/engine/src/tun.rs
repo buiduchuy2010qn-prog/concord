@@ -63,6 +63,13 @@ impl SelfExclusion for KeepOffDevice {
         self.sockets.set_auto_detect_interface(false);
         self.platform.set_excluded_interfaces(Vec::new());
     }
+
+    fn dns_published(&self, servers: &[IpAddr]) {
+        self.platform.set_tun_dns_servers(servers.to_vec());
+        if let Some(runtime) = self.tunnel.runtime() {
+            runtime.dns.reset_connections();
+        }
+    }
 }
 
 #[async_trait]
