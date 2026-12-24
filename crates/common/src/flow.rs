@@ -4,6 +4,8 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use tokio_util::sync::CancellationToken;
+
 use crate::addr::Address;
 use crate::meta::{FlowMeta, UdpFlow};
 use crate::packet::{SendFuture, UdpPayload};
