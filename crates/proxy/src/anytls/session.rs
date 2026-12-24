@@ -208,8 +208,8 @@ impl Session {
     /// sink has been offered the frame it is committed here, since a TLS sink can put records on
     /// the wire and still return `Pending`: what is left, or its flush, is queued
     /// with the writer before the table is unlocked, so no close of the stream can drop it and
-    /// the parked slot only ever holds a writer that is between frames. The stream holds the
-    /// queue's only place, so nothing else reaches the write loop meanwhile.
+    /// the parked slot only ever holds a writer that is between frames. The writer is taken only
+    /// with every place in the queue held, so no queued frame can reach the write loop without it.
     pub(super) fn try_write_owned(
         self: &Arc<Self>,
         cx: &mut Context<'_>,
@@ -225,6 +225,9 @@ impl Session {
             return Ok(OwnedWriteTry::Stale);
         }
         let Ok(mut parked) = self.writer.try_lock() else {
+            return Ok(OwnedWriteTry::Queue);
+        };
+        let Ok(_others) = self.out.try_reserve_many(self.out.max_capacity() - 1) else {
             return Ok(OwnedWriteTry::Queue);
         };
         let Some(mut writer) = parked.take() else {
@@ -246,7 +249,6 @@ impl Session {
             }
             Poll::Ready(Err(err)) => return Err(err),
         }
-        drop(parked);
         flow.send(|| {
             Out::Payload(Payload::OwnedFrame {
                 frame: frame.take_owned(),
@@ -254,6 +256,7 @@ impl Session {
                 writer: Some(writer),
             })
         })?;
+        drop(parked);
         Ok(OwnedWriteTry::Done)
     }
 
@@ -954,6 +957,100 @@ mod tests {
         drop(stream);
         assert_eq!(read_frame(&mut far).await, (CMD_PSH, 1, payload.to_vec()));
         assert_eq!(read_frame(&mut far).await, (CMD_FIN, 1, Vec::new()));
+        session.close();
+    }
+
+    #[tokio::test]
+    async fn a_frame_queued_ahead_of_a_continued_write_keeps_the_session() {
+        use std::task::Waker;
+
+        let (near, mut far) = tokio::io::duplex(16);
+        let (_, sink) = (Box::new(near) as BoxStream).into_split();
+        let (out, queue) = mpsc::channel(2);
+        let (tx, _chunks) = mpsc::channel(1);
+        let flow = Arc::new(Flow::default());
+        let (fin_tx, _fin_rx) = mpsc::channel(1);
+        let mut table = StreamTable::new(fin_tx);
+        table.map.insert(1, Entry::new(tx, flow.clone()));
+        let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
+        let session = Arc::new(Session {
+            out: out.clone(),
+            writer: Mutex::new(None),
+            reader: Mutex::default(),
+            returned: Notify::new(),
+            streams: Mutex::new(table),
+            die: CancellationToken::new(),
+            peer_version: AtomicU8::new(0),
+            padding: padding.clone(),
+            role: Role::Client(Arc::new(ClientSide {
+                seq: 1,
+                pool: Weak::new(),
+                watch: OpenWatch::default(),
+                tasks: crate::testing::test_tasks(),
+            })),
+        });
+        let framer = Framer {
+            buffering: false,
+            buffer: Vec::new(),
+            padding_on: false,
+            counter: 0,
+            padding,
+        };
+        tokio::spawn(run_write_loop(
+            session.clone(),
+            queue,
+            FrameWriter { sink, framer },
+            SessionCloseGuard::new(session.clone()),
+        ));
+        let continued = |frame| {
+            Out::Payload(Payload::OwnedFrame {
+                frame,
+                kind: OwnedWrite::Continued,
+                writer: None,
+            })
+        };
+        let mut parks = relay_buffer(HEADER, b"parks");
+        parks
+            .prepend(HEADER)
+            .unwrap()
+            .copy_from_slice(&super::super::frame::header(CMD_PSH, 1, 5));
+        out.send(continued(parks)).await.unwrap();
+        assert_eq!(read_frame(&mut far).await, (CMD_PSH, 1, b"parks".to_vec()));
+        assert!(
+            concord_test_support::eventually(|| lock(&session.writer).is_some()).await,
+            "the writer never parked"
+        );
+
+        // Nothing is awaited until both frames are queued, so the write loop sees them together.
+        out.try_send(Out::Payload(Payload::Data(frame(CMD_PSH, 9, b"ahead"))))
+            .unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(flow.poll_place(&mut cx, || out.clone()).is_ready());
+        let payload = [0x3c; 42];
+        let mut behind = relay_buffer(HEADER, &payload);
+        behind
+            .prepend(HEADER)
+            .unwrap()
+            .copy_from_slice(&super::super::frame::header(CMD_PSH, 1, payload.len()));
+        match session
+            .try_write_owned(&mut cx, 1, &flow, &mut behind)
+            .unwrap()
+        {
+            OwnedWriteTry::Done => flow.give_up_place(),
+            OwnedWriteTry::Queue => flow.send(|| continued(behind.take_owned())).unwrap(),
+            OwnedWriteTry::Stale => panic!("the stream is in the table"),
+        }
+
+        let frames = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut wire = vec![0; 2 * HEADER + 5 + payload.len()];
+            far.read_exact(&mut wire).await.map(|_| wire)
+        })
+        .await
+        .expect("the queued frames were not written");
+        let mut expected = frame(CMD_PSH, 9, b"ahead");
+        expected.extend_from_slice(&frame(CMD_PSH, 1, &payload));
+        assert_eq!(frames.expect("the session closed"), expected);
+        assert!(!session.is_closed());
         session.close();
     }
 
