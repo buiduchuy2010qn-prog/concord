@@ -1,5 +1,6 @@
 use std::pin::pin;
 
+use concord_common::PacketSessionExt as _;
 use concord_net::LoopbackGuard;
 use dashmap::mapref::entry::Entry;
 
@@ -332,7 +333,11 @@ fn start(
         return false;
     }
     let bytes = packet.len() as u64;
-    let unsent = match poll_inline(|cx| session.inner.poll_send(cx, &mut packet, target)) {
+    let unsent = match poll_inline(|cx| {
+        session
+            .inner
+            .poll_send_with(cx, None, &mut packet, target)
+    }) {
         Poll::Ready(Ok(())) => {
             session.registration.tracked().uploaded(bytes);
             None

@@ -471,9 +471,10 @@ impl Conn {
 pub(super) struct TimedSender(pub(super) Sender, pub(super) IdleTimer);
 
 impl UdpSender for TimedSender {
-    fn poll_send(
+    fn poll_send_with(
         &self,
         _cx: &mut Context<'_>,
+        _ticket: Option<&mut concord_common::waiters::Ticket>,
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {

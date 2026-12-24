@@ -98,15 +98,6 @@ impl<T: SessionTunnel> StackSession<T> {
 }
 
 impl<T: SessionTunnel> PacketSession for StackSession<T> {
-    fn poll_send(
-        &self,
-        cx: &mut Context<'_>,
-        pkt: &mut PacketBuf,
-        dst: &Address,
-    ) -> Poll<io::Result<()>> {
-        self.poll_send_with(cx, None, pkt, dst)
-    }
-
     fn poll_send_with(
         &self,
         cx: &mut Context<'_>,
@@ -158,6 +149,7 @@ mod tests {
 
     use super::super::{Stack, StackConfig};
     use super::*;
+    use concord_common::PacketSessionExt as _;
 
     const ADDR: Ipv4Addr = Ipv4Addr::new(10, 9, 0, 1);
     const ECHO: u16 = 7001;
@@ -228,7 +220,7 @@ mod tests {
         dst: &Address,
     ) -> io::Result<()> {
         let mut pkt = PacketBuf::from_slice(data);
-        poll_fn(|cx| session.poll_send(cx, &mut pkt, dst)).await
+        poll_fn(|cx| session.poll_send_with(cx, None, &mut pkt, dst)).await
     }
 
     async fn recv<T: SessionTunnel>(session: &StackSession<T>) -> io::Result<(Vec<u8>, Address)> {
@@ -279,7 +271,9 @@ mod tests {
         let noop = &mut Context::from_waker(Waker::noop());
         let full = (0..4096).any(|_| {
             let mut pkt = PacketBuf::from_slice(&[0; 1024]);
-            session.poll_send(noop, &mut pkt, &dst).is_pending()
+            session
+                .poll_send_with(noop, None, &mut pkt, &dst)
+                .is_pending()
         });
         assert!(full);
         let woken = Arc::new(Woken(AtomicBool::new(false)));
@@ -403,8 +397,16 @@ mod tests {
         let dst = Address::Domain(NAME.into(), ECHO);
         let mut cx = Context::from_waker(Waker::noop());
         let mut pkt = PacketBuf::from_slice(b"held");
-        assert!(session.poll_send(&mut cx, &mut pkt, &dst).is_pending());
-        assert!(session.poll_send(&mut cx, &mut pkt, &dst).is_pending());
+        assert!(
+            session
+                .poll_send_with(&mut cx, None, &mut pkt, &dst)
+                .is_pending()
+        );
+        assert!(
+            session
+                .poll_send_with(&mut cx, None, &mut pkt, &dst)
+                .is_pending()
+        );
         assert_eq!(probe.lookups.load(Ordering::Relaxed), 1);
         probe.gate.as_ref().unwrap().notify_one();
         send(&session, b"held", &dst).await.unwrap();

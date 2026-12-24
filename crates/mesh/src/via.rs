@@ -596,9 +596,10 @@ mod tests {
     }
 
     impl PacketSession for MockPackets {
-        fn poll_send(
+        fn poll_send_with(
             &self,
             _cx: &mut std::task::Context<'_>,
+            _ticket: Option<&mut concord_common::waiters::Ticket>,
             pkt: &mut PacketBuf,
             dst: &Address,
         ) -> std::task::Poll<io::Result<()>> {

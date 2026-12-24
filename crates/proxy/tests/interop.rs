@@ -99,9 +99,10 @@ const DATAGRAM_HOPS: [&str; 4] = [
 struct UdpHop(UdpSocket);
 
 impl PacketSession for UdpHop {
-    fn poll_send(
+    fn poll_send_with(
         &self,
         cx: &mut std::task::Context<'_>,
+        _ticket: Option<&mut concord_common::waiters::Ticket>,
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> std::task::Poll<io::Result<()>> {

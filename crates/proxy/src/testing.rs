@@ -11,6 +11,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use concord_common::PacketSessionExt as _;
 use concord_common::sync::lock;
 use concord_common::{
     Address, BoxStream, CoreError, DialCx, DialEnv, HostResolver, Initiator, IpVersion, LookupIps,
@@ -375,9 +376,10 @@ struct HopSession {
 }
 
 impl PacketSession for HopSession {
-    fn poll_send(
+    fn poll_send_with(
         &self,
         cx: &mut Context<'_>,
+        _ticket: Option<&mut concord_common::waiters::Ticket>,
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {
@@ -746,7 +748,7 @@ pub(crate) fn assert_a_dropped_send_withdraws(session: &dyn PacketSession, dst: 
     let cx = &mut Context::from_waker(std::task::Waker::noop());
     let full = (0..4096).any(|_| {
         let mut pkt = PacketBuf::from_slice(&[0; 1024]);
-        session.poll_send(cx, &mut pkt, dst).is_pending()
+        session.poll_send_with(cx, None, &mut pkt, dst).is_pending()
     });
     assert!(full, "the session never made a send wait");
     let waiter = Arc::new(Unwoken);

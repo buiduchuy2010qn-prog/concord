@@ -562,9 +562,10 @@ pub(crate) mod tests {
     }
 
     impl PacketSession for Wire {
-        fn poll_send(
+        fn poll_send_with(
             &self,
             cx: &mut Context<'_>,
+            _ticket: Option<&mut concord_common::waiters::Ticket>,
             pkt: &mut PacketBuf,
             _dst: &Address,
         ) -> Poll<io::Result<()>> {

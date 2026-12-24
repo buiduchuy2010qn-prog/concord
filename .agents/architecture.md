@@ -91,7 +91,7 @@ The TUN driver hands each receive round to the tunnel as one batch (`udp/batch.r
 for sessions that send in batches are copied into a per-thread buffer, chained per session, and each session's run is
 sent when the round ends. The round also keeps its last flow, so a run of datagrams to one flow skips the flow table,
 as sing-tun's `packetFlows` does; a flow this thread removes is forgotten at once, and another thread's removal
-reaches the round at the next round. Outside a round, sending tries `poll_send` inline and falls back to a bounded
+reaches the round at the next round. Outside a round, sending tries `poll_send_with` inline and falls back to a bounded
 per-session queue. Each session has one receive task, unless its reply writer adopts it (`UdpReply::adopt`): the TUN
 driver then polls the session's replies in its own rounds, and a task only waits for the session to be closed.
 

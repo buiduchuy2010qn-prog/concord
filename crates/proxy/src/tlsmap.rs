@@ -588,9 +588,10 @@ mod tests {
         struct SinkPackets;
 
         impl PacketSession for SinkPackets {
-            fn poll_send(
+            fn poll_send_with(
                 &self,
                 _cx: &mut std::task::Context<'_>,
+                _ticket: Option<&mut concord_common::waiters::Ticket>,
                 _buf: &mut concord_common::PacketBuf,
                 _dst: &Address,
             ) -> std::task::Poll<io::Result<()>> {

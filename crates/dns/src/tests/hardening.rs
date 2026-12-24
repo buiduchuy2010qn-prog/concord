@@ -227,9 +227,10 @@ struct ScriptedUdpSession {
 }
 
 impl PacketSession for ScriptedUdpSession {
-    fn poll_send(
+    fn poll_send_with(
         &self,
         _cx: &mut Context<'_>,
+        _ticket: Option<&mut concord_common::waiters::Ticket>,
         packet: &mut PacketBuf,
         _target: &Address,
     ) -> Poll<io::Result<()>> {

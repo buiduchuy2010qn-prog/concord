@@ -318,7 +318,7 @@ async fn udp_round_trip_and_disabled_udp_rejection() {
     ] {
         let mut pkt = PacketBuf::take();
         pkt.extend_from_slice(b"ping-udp");
-        std::future::poll_fn(|cx| packets.poll_send(cx, &mut pkt, &dst))
+        std::future::poll_fn(|cx| packets.poll_send_with(cx, None, &mut pkt, &dst))
             .await
             .unwrap();
         let mut out = PacketBuf::take();

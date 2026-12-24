@@ -233,6 +233,7 @@ mod tests {
 
     use super::*;
     use crate::testing::{outbound, send_round, test_env};
+    use concord_common::PacketSessionExt as _;
 
     async fn fake_server(mut io: tokio::io::DuplexStream, expect_auth: bool) -> Vec<u8> {
         let mut head = [0u8; 2];

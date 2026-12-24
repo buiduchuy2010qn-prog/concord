@@ -951,7 +951,7 @@ mod tests {
         let tailnet_dst = Address::Socket("100.64.0.2:53".parse().unwrap());
         let session = outbound.associate(&cx, &tailnet_dst).await.unwrap();
         let mut pkt = PacketBuf::from_slice(b"hi");
-        poll_fn(|c| session.poll_send(c, &mut pkt, &tailnet_dst))
+        poll_fn(|c| session.poll_send_with(c, None, &mut pkt, &tailnet_dst))
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -964,13 +964,13 @@ mod tests {
         let sent_after_peer = sent_packets.load(Ordering::SeqCst);
 
         let outside_dst = Address::Socket("198.51.100.9:53".parse().unwrap());
-        let err = poll_fn(|c| session.poll_send(c, &mut pkt, &outside_dst))
+        let err = poll_fn(|c| session.poll_send_with(c, None, &mut pkt, &outside_dst))
             .await
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
 
         let split_dst = Address::new("svc.corp.example", 443);
-        let udp_split_err = poll_fn(|c| session.poll_send(c, &mut pkt, &split_dst))
+        let udp_split_err = poll_fn(|c| session.poll_send_with(c, None, &mut pkt, &split_dst))
             .await
             .unwrap_err();
         assert_eq!(udp_split_err.kind(), io::ErrorKind::AddrNotAvailable);
@@ -1022,10 +1022,10 @@ mod tests {
             .unwrap()
             .event(Event::Netmap(&with_exit));
 
-        poll_fn(|c| session.poll_send(c, &mut pkt, &outside_dst))
+        poll_fn(|c| session.poll_send_with(c, None, &mut pkt, &outside_dst))
             .await
             .unwrap();
-        poll_fn(|c| session.poll_send(c, &mut pkt, &split_dst))
+        poll_fn(|c| session.poll_send_with(c, None, &mut pkt, &split_dst))
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {

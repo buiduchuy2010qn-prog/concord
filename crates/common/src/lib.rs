@@ -109,7 +109,8 @@ pub use outbound::{
 pub use owned_tcp::{Guarded, OwnedTcp, TcpRead};
 #[cfg(feature = "io")]
 pub use packet::{
-    Datagram, PacketBuf, PacketSession, RecvBatch, SendFuture, UdpPayload, recv_packet, send_packet,
+    Datagram, PacketBuf, PacketSession, PacketSessionExt, RecvBatch, SendFuture, UdpPayload,
+    recv_packet, send_packet,
 };
 #[cfg(feature = "io")]
 pub use stream::{

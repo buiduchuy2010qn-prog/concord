@@ -1,11 +1,12 @@
 use std::io;
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
+use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 
 use bytes::Bytes;
-use concord_common::sync::lock;
-use concord_common::{Address, PacketBuf, PacketSession, SendFuture, Tasks};
+use concord_common::waiters::Ticket;
+use concord_common::{Address, PacketBuf, PacketSession, Tasks};
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::task::JoinHandle;
 use tokio_util::sync::PollSender;
 
@@ -40,7 +41,6 @@ fn closed_pipe() -> io::Error {
 pub(crate) struct Sender {
     relay: Relay,
     queue: mpsc::Sender<Outbound>,
-    poll_slot: Mutex<PollSender<Outbound>>,
     task: JoinHandle<()>,
 }
 
@@ -57,7 +57,6 @@ impl Sender {
         on_sent: F,
     ) -> Self {
         let (queue, mut jobs) = mpsc::channel::<Outbound>(WRITER_QUEUE);
-        let poll_slot = Mutex::new(PollSender::new(queue.clone()));
         let conn = conn.clone();
         let task = tasks.spawn(async move {
             let mut packet_id: u16 = rand::random();
@@ -108,55 +107,69 @@ impl Sender {
                 }
             }
         });
-        Sender {
-            relay,
-            queue,
-            poll_slot,
-            task,
-        }
+        Sender { relay, queue, task }
     }
 
-    fn prepare(&self, data: &[u8], dst: &Address) -> io::Result<Outbound> {
+    pub(crate) fn poll_send_with(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
+        data: &[u8],
+        dst: &Address,
+    ) -> Poll<io::Result<()>> {
         if self.relay.mode == UdpMode::Datagram
             && self.relay.version == Version::V4
             && data.len() > self.relay.max_packet
         {
-            return Err(io::Error::new(
+            return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "datagram larger than max-udp-relay-packet-size",
-            ));
+            )));
         }
-        Ok((data.to_vec(), dst.clone()))
+        if let Some(ticket) = ticket {
+            return ticket.with_held(
+                || PollSender::new(self.queue.clone()),
+                |place| {
+                    ready!(place.poll_reserve(cx)).map_err(|_| closed_pipe())?;
+                    let job = (data.to_vec(), dst.clone());
+                    Poll::Ready(place.send_item(job).map_err(|_| closed_pipe()))
+                },
+            );
+        }
+        match self.queue.try_reserve() {
+            Ok(place) => {
+                place.send((data.to_vec(), dst.clone()));
+                Poll::Ready(Ok(()))
+            }
+            Err(TrySendError::Full(())) => {
+                // By its null data: `will_wake` misses a no-op waker another crate made.
+                debug_assert!(
+                    cx.waker().data().is_null(),
+                    "a send that waits for a place holds a ticket"
+                );
+                Poll::Pending
+            }
+            Err(TrySendError::Closed(())) => Poll::Ready(Err(closed_pipe())),
+        }
     }
 
-    pub(crate) async fn send(&self, data: &[u8], dst: &Address) -> io::Result<()> {
-        let job = self.prepare(data, dst)?;
-        self.queue.send(job).await.map_err(|_| closed_pipe())
+    #[cfg(test)]
+    fn send_boxed<'a>(
+        &'a self,
+        data: &'a [u8],
+        dst: &'a Address,
+    ) -> concord_common::SendFuture<'a> {
+        concord_common::waiters::send_future(move |cx, ticket| {
+            self.poll_send_with(cx, ticket, data, dst)
+        })
     }
 
-    pub(crate) fn poll_send(
-        &self,
-        cx: &mut Context<'_>,
-        data: &[u8],
-        dst: &Address,
-    ) -> Poll<io::Result<()>> {
-        let job = match self.prepare(data, dst) {
-            Ok(job) => job,
-            Err(err) => return Poll::Ready(Err(err)),
-        };
-        if Waker::noop().will_wake(cx.waker()) {
-            return match self.queue.try_send(job) {
-                Ok(()) => Poll::Ready(Ok(())),
-                Err(mpsc::error::TrySendError::Full(_)) => Poll::Pending,
-                Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(closed_pipe())),
-            };
-        }
-        let mut slot = lock(&self.poll_slot);
-        match slot.poll_reserve(cx) {
-            Poll::Ready(Ok(())) => Poll::Ready(slot.send_item(job).map_err(|_| closed_pipe())),
-            Poll::Ready(Err(_)) => Poll::Ready(Err(closed_pipe())),
-            Poll::Pending => Poll::Pending,
-        }
+    #[cfg(test)]
+    async fn send(&self, data: &[u8], dst: &Address) -> io::Result<()> {
+        concord_common::waiters::send_future(move |cx, ticket| {
+            self.poll_send_with(cx, ticket, data, dst)
+        })
+        .await
     }
 
     /// Aborts the writer task, dropping its unique receiver and waking parked senders.
@@ -295,23 +308,17 @@ impl TuicPackets {
 }
 
 impl PacketSession for TuicPackets {
-    fn poll_send(
+    fn poll_send_with(
         &self,
         cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {
         if self.incoming.is_closed() {
             return Poll::Ready(Err(closed_pipe()));
         }
-        self.sender.poll_send(cx, pkt.as_slice(), dst)
-    }
-
-    fn send<'a>(&'a self, pkt: &'a mut PacketBuf, dst: &'a Address) -> SendFuture<'a> {
-        if self.incoming.is_closed() {
-            return Box::pin(std::future::ready(Err(closed_pipe())));
-        }
-        Box::pin(self.sender.send(pkt.as_slice(), dst))
+        self.sender.poll_send_with(cx, ticket, pkt.as_slice(), dst)
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>> {
@@ -453,6 +460,7 @@ pub(crate) async fn test_quic_pair_tuned(
 #[allow(clippy::unwrap_used, reason = "unit tests")]
 mod tests {
     use std::future::Future;
+    use std::task::Waker;
     use std::time::Duration;
 
     use quinn::VarInt;
@@ -461,6 +469,88 @@ mod tests {
 
     use super::*;
     use crate::tuic::wire::Command;
+
+    fn on_queue(queue: mpsc::Sender<Outbound>) -> Sender {
+        Sender {
+            relay: Relay {
+                version: Version::V5,
+                mode: UdpMode::UniStream,
+                max_packet: 1200,
+            },
+            queue,
+            task: tokio::spawn(std::future::pending()),
+        }
+    }
+
+    #[derive(Default)]
+    struct Woken(std::sync::atomic::AtomicBool);
+
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_place_goes_to_the_sender_that_waited_first() {
+        let (queue, mut jobs) = mpsc::channel(1);
+        let sender = on_queue(queue);
+        let dst = Address::new("1.1.1.1", 53);
+        sender.send(b"fills", &dst).await.unwrap();
+        let cx = &mut Context::from_waker(Waker::noop());
+        let waker = Waker::from(Arc::new(Woken::default()));
+        let waits = &mut Context::from_waker(&waker);
+        let mut first = std::pin::pin!(sender.send(b"first", &dst));
+        let mut second = std::pin::pin!(sender.send(b"second", &dst));
+        assert!(first.as_mut().poll(waits).is_pending());
+        assert!(second.as_mut().poll(waits).is_pending());
+
+        assert_eq!(jobs.try_recv().unwrap().0, b"fills");
+        assert!(
+            second.as_mut().poll(waits).is_pending(),
+            "the later sender took the place"
+        );
+        assert!(
+            sender.poll_send_with(cx, None, b"probe", &dst).is_pending(),
+            "a single attempt took the place"
+        );
+        assert!(matches!(first.as_mut().poll(waits), Poll::Ready(Ok(()))));
+        assert_eq!(jobs.try_recv().unwrap().0, b"first");
+        assert!(matches!(second.as_mut().poll(waits), Poll::Ready(Ok(()))));
+        assert_eq!(jobs.try_recv().unwrap().0, b"second");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_sender_passes_the_place_it_was_granted_on() {
+        let (queue, mut jobs) = mpsc::channel(1);
+        let sender = on_queue(queue);
+        let dst = Address::new("1.1.1.1", 53);
+        sender.send(b"fills", &dst).await.unwrap();
+        let woken = Arc::new(Woken::default());
+        let waker = Waker::from(woken.clone());
+        let waits = &mut Context::from_waker(&waker);
+        let mut first = sender.send_boxed(b"first", &dst);
+        let mut second = sender.send_boxed(b"second", &dst);
+        assert!(
+            first
+                .as_mut()
+                .poll(&mut Context::from_waker(&Waker::from(Arc::new(
+                    Woken::default()
+                ))))
+                .is_pending()
+        );
+        assert!(second.as_mut().poll(waits).is_pending());
+
+        assert_eq!(jobs.try_recv().unwrap().0, b"fills");
+        woken.0.store(false, std::sync::atomic::Ordering::Relaxed);
+        drop(first);
+        assert!(
+            woken.0.load(std::sync::atomic::Ordering::Relaxed),
+            "the place stayed with the dropped sender"
+        );
+        assert!(matches!(second.as_mut().poll(waits), Poll::Ready(Ok(()))));
+        assert_eq!(jobs.try_recv().unwrap().0, b"second");
+    }
 
     #[tokio::test]
     async fn repeated_cancelled_senders_do_not_starve_live_senders() {

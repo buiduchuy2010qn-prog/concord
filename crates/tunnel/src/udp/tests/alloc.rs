@@ -110,9 +110,10 @@ impl Socket {
 }
 
 impl PacketSession for Socket {
-    fn poll_send(
+    fn poll_send_with(
         &self,
         _cx: &mut Context<'_>,
+        _ticket: Option<&mut concord_common::waiters::Ticket>,
         _pkt: &mut PacketBuf,
         _dst: &Address,
     ) -> Poll<io::Result<()>> {

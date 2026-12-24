@@ -212,34 +212,23 @@ impl Drop for PacketBuf {
 
 /// Synchronous poll methods produce no future, so a session costs nothing per packet.
 pub trait PacketSession: Send + Sync {
-    /// A call that returns `Ready` may rewrite `pkt` in place and consumes it. After `Pending`
-    /// `pkt` is as the caller passed it.
-    fn poll_send(
-        &self,
-        cx: &mut Context<'_>,
-        pkt: &mut PacketBuf,
-        dst: &Address,
-    ) -> Poll<io::Result<()>>;
-
-    /// One attempt of [`poll_send`](Self::poll_send). A session that shares what a send waits
-    /// on registers with `ticket`, so that dropping the ticket withdraws the waker. A session
-    /// over another one passes `ticket` on and frames `pkt` anew on every attempt: a wire form
-    /// kept across `Pending` can expire.
+    /// One attempt to send `pkt`. A call that returns `Ready` may rewrite `pkt` in place and
+    /// consumes it. After `Pending` `pkt` is as the caller passed it.
+    ///
+    /// A session that shares what a send waits on registers with `ticket`, so that dropping the
+    /// ticket withdraws the waker. A session over another one passes `ticket` on and frames
+    /// `pkt` anew on every attempt: a wire form kept across `Pending` can expire.
+    ///
+    /// A caller that waits for the send passes a ticket. `None` is for a single attempt with a
+    /// no-op waker: a session whose queue grants places in order keeps the place in the ticket,
+    /// and without one returns `Pending` with no wake arranged.
     fn poll_send_with(
         &self,
         cx: &mut Context<'_>,
         ticket: Option<&mut Ticket>,
         pkt: &mut PacketBuf,
         dst: &Address,
-    ) -> Poll<io::Result<()>> {
-        let _ = ticket;
-        self.poll_send(cx, pkt, dst)
-    }
-
-    /// [`poll_send`](Self::poll_send) as a future that owns its ticket.
-    fn send<'a>(&'a self, pkt: &'a mut PacketBuf, dst: &'a Address) -> SendFuture<'a> {
-        send_future(move |cx, ticket| self.poll_send_with(cx, ticket, pkt, dst))
-    }
+    ) -> Poll<io::Result<()>>;
 
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>>;
 
@@ -250,7 +239,7 @@ pub trait PacketSession: Send + Sync {
     fn close(&self) {}
 
     /// True when [`poll_send_batch`](Self::poll_send_batch) costs less than a
-    /// `poll_send` per datagram; only then is it worth holding datagrams back for it.
+    /// [`poll_send_with`](Self::poll_send_with) per datagram; only then is it worth holding datagrams back for it.
     fn batches(&self) -> bool {
         false
     }
@@ -296,6 +285,15 @@ pub trait PacketSession: Send + Sync {
     /// its own; anything else keeps what it has.
     fn watch(&self, _watcher: &dyn crate::flow::SocketWatcher) {}
 }
+
+/// Sends as futures that own their ticket. Not overridable: a session implements the polls.
+pub trait PacketSessionExt: PacketSession {
+    fn send<'a>(&'a self, pkt: &'a mut PacketBuf, dst: &'a Address) -> SendFuture<'a> {
+        send_future(move |cx, ticket| self.poll_send_with(cx, ticket, pkt, dst))
+    }
+}
+
+impl<T: PacketSession + ?Sized> PacketSessionExt for T {}
 
 /// A datagram handed to a flow handler: borrowed from the reader's buffer, or a buffer the
 /// reader gives away. The handler copies a borrowed one only if it keeps it.
@@ -428,9 +426,12 @@ pub async fn send_packet(
     pkt: &mut PacketBuf,
     dst: &Address,
 ) -> io::Result<()> {
-    if let Poll::Ready(result) =
-        session.poll_send(&mut Context::from_waker(std::task::Waker::noop()), pkt, dst)
-    {
+    if let Poll::Ready(result) = session.poll_send_with(
+        &mut Context::from_waker(std::task::Waker::noop()),
+        None,
+        pkt,
+        dst,
+    ) {
         return result;
     }
     session.send(pkt, dst).await

@@ -210,15 +210,6 @@ fn closed_error() -> io::Error {
 }
 
 impl<E: Encoder, D: Decoder> PacketSession for StreamSession<E, D> {
-    fn poll_send(
-        &self,
-        cx: &mut Context<'_>,
-        pkt: &mut PacketBuf,
-        dst: &Address,
-    ) -> Poll<io::Result<()>> {
-        self.poll_send_with(cx, None, pkt, dst)
-    }
-
     fn poll_send_with(
         &self,
         cx: &mut Context<'_>,

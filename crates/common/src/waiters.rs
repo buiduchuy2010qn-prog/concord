@@ -1,5 +1,6 @@
 //! Wakers waiting on something many senders share, such as one socket or one queue.
 
+use std::any::Any;
 use std::future::poll_fn;
 use std::io;
 use std::sync::{Arc, Mutex, Weak};
@@ -35,9 +36,36 @@ struct Table {
     awaited: bool,
 }
 
-/// One waiter's place among the [`Waiters`] it last registered with.
+/// One waiter's place: among the [`Waiters`] it last registered with, or in a queue that grants
+/// its places in order. Dropping it gives the place up.
 #[derive(Default)]
-pub struct Ticket(Option<Slot>);
+pub struct Ticket(Wait);
+
+#[derive(Default)]
+enum Wait {
+    #[default]
+    Idle,
+    Registered(Slot),
+    Held(Box<dyn Any + Send + Sync>),
+}
+
+impl Ticket {
+    /// Runs `with` on what this ticket holds for a queue of its own order, made by `make` when
+    /// it holds none.
+    pub fn with_held<T: Any + Send + Sync, R>(
+        &mut self,
+        make: impl FnOnce() -> T,
+        with: impl FnOnce(&mut T) -> R,
+    ) -> R {
+        let mut held = match std::mem::take(&mut self.0) {
+            Wait::Held(held) => held.downcast::<T>().unwrap_or_else(|_| Box::new(make())),
+            _ => Box::new(make()),
+        };
+        let result = with(&mut held);
+        self.0 = Wait::Held(held);
+        result
+    }
+}
 
 struct Slot {
     table: Weak<Mutex<Table>>,
@@ -64,9 +92,12 @@ impl Waiters {
                         table.bare.push(waker.clone());
                     }
                 }
-                Some(Ticket(slot)) => {
+                Some(Ticket(wait)) => {
+                    let slot = match wait {
+                        Wait::Registered(slot) => Some(slot),
+                        _ => None,
+                    };
                     let held = slot
-                        .as_ref()
                         .filter(|slot| {
                             slot.generation == table.generation
                                 && std::ptr::eq(slot.table.as_ptr(), Arc::as_ptr(&self.table))
@@ -95,7 +126,7 @@ impl Waiters {
         }
         drop(replaced);
         if let (Some(ticket), Some(fresh)) = (ticket, fresh) {
-            ticket.0 = Some(fresh);
+            ticket.0 = Wait::Registered(fresh);
         }
         first
     }
@@ -193,7 +224,7 @@ mod tests {
         let (count, second) = waiter();
         let mut held = Ticket::default();
         waiters.register(Some(&mut held), &second);
-        assert_eq!(held.0.as_ref().map(|slot| slot.index), Some(0));
+        assert!(matches!(&held.0, Wait::Registered(slot) if slot.index == 0));
         drop(stale);
         waiters.wake_all();
         assert_eq!(count.0.load(Ordering::Relaxed), 1);

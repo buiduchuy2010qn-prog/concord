@@ -64,9 +64,10 @@ impl Probe {
 struct ProbeWire(Arc<Probe>);
 
 impl PacketSession for ProbeWire {
-    fn poll_send(
+    fn poll_send_with(
         &self,
         cx: &mut Context<'_>,
+        _ticket: Option<&mut concord_common::waiters::Ticket>,
         packet: &mut PacketBuf,
         _target: &Address,
     ) -> Poll<io::Result<()>> {

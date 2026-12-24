@@ -7,9 +7,10 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use concord_common::serve::InboundCx;
+use concord_common::waiters::Ticket;
 use concord_common::{
-    Address, BoxStream, InboundInfo, PacketBuf, PacketSession, SendFuture, UdpFlow, UdpPayload,
-    UdpReply,
+    Address, BoxStream, InboundInfo, PacketBuf, PacketSession, PacketSessionExt, SendFuture,
+    UdpFlow, UdpPayload, UdpReply,
 };
 use concord_quic::Inbox;
 use tokio::time::Sleep;
@@ -41,16 +42,14 @@ impl IdleTimer {
 
 /// Sends replies for one server-side QUIC UDP session (Hysteria2 or TUIC).
 pub(super) trait UdpSender: Send + Sync {
-    fn poll_send(
+    /// As [`PacketSession::poll_send_with`].
+    fn poll_send_with(
         &self,
         cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>>;
-
-    fn send<'a>(&'a self, pkt: &'a mut PacketBuf, dst: &'a Address) -> SendFuture<'a> {
-        Box::pin(poll_fn(move |cx| self.poll_send(cx, pkt, dst)))
-    }
 
     fn headroom(&self) -> usize {
         0
@@ -79,23 +78,17 @@ impl<S: UdpSender> IdleSession<S> {
 }
 
 impl<S: UdpSender> PacketSession for IdleSession<S> {
-    fn poll_send(
+    fn poll_send_with(
         &self,
         cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {
         if self.inbox.is_closed() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        self.sender.poll_send(cx, pkt, dst)
-    }
-
-    fn send<'a>(&'a self, pkt: &'a mut PacketBuf, dst: &'a Address) -> SendFuture<'a> {
-        if self.inbox.is_closed() {
-            return Box::pin(std::future::ready(Err(io::ErrorKind::BrokenPipe.into())));
-        }
-        self.sender.send(pkt, dst)
+        self.sender.poll_send_with(cx, ticket, pkt, dst)
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>> {
@@ -183,7 +176,7 @@ impl UdpReply for SessionReply {
     ) -> Poll<io::Result<()>> {
         let mut packet = PacketBuf::with_headroom(self.session.headroom());
         packet.extend_from_slice(payload);
-        self.session.poll_send(cx, &mut packet, from)
+        self.session.poll_send_with(cx, None, &mut packet, from)
     }
 
     fn write_back<'a>(&'a self, payload: &'a [u8], from: &'a Address) -> SendFuture<'a> {
@@ -263,9 +256,10 @@ mod tests {
     }
 
     impl UdpSender for MockSender {
-        fn poll_send(
+        fn poll_send_with(
             &self,
             _cx: &mut Context<'_>,
+            _ticket: Option<&mut Ticket>,
             _pkt: &mut PacketBuf,
             _dst: &Address,
         ) -> Poll<io::Result<()>> {
@@ -286,7 +280,7 @@ mod tests {
         let mut pkt = PacketBuf::from_slice(b"reply");
         let dst = Address::new("1.1.1.1", 53);
         let mut cx = Context::from_waker(Waker::noop());
-        match session.poll_send(&mut cx, &mut pkt, &dst) {
+        match session.poll_send_with(&mut cx, None, &mut pkt, &dst) {
             Poll::Ready(res) => res,
             Poll::Pending => panic!("IdleSession::poll_send is always Ready"),
         }

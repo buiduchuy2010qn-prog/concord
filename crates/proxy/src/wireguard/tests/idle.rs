@@ -18,9 +18,10 @@ struct MemoryWire {
 }
 
 impl PacketSession for MemoryWire {
-    fn poll_send(
+    fn poll_send_with(
         &self,
         _cx: &mut Context<'_>,
+        _ticket: Option<&mut concord_common::waiters::Ticket>,
         packet: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {

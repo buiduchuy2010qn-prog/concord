@@ -1076,7 +1076,7 @@ async fn live_reload_binds_dns_exchange_dns_listen_and_tailscale_outbound_per_ge
     let peer_a = Address::Socket("100.64.10.1:53".parse().unwrap());
     let sess_a = ob_a.associate(&dial_a, &peer_a).await.unwrap();
     let mut pkt = PacketBuf::from_slice(b"hi-a");
-    poll_fn(|c| sess_a.poll_send(c, &mut pkt, &peer_a))
+    poll_fn(|c| sess_a.poll_send_with(c, None, &mut pkt, &peer_a))
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -1150,7 +1150,7 @@ async fn live_reload_binds_dns_exchange_dns_listen_and_tailscale_outbound_per_ge
     let peer_b = Address::Socket("100.64.20.2:53".parse().unwrap());
     let sess_b = ob_b.associate(&dial_b, &peer_b).await.unwrap();
     let mut pkt_b = PacketBuf::from_slice(b"hi-b");
-    poll_fn(|c| sess_b.poll_send(c, &mut pkt_b, &peer_b))
+    poll_fn(|c| sess_b.poll_send_with(c, None, &mut pkt_b, &peer_b))
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {

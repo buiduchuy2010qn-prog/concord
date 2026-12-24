@@ -97,6 +97,7 @@ impl SessionSocket {
 }
 
 async fn finish_sends(session: Arc<dyn PacketSession>, target: Address, send: Arc<SendSlot>) {
+    let mut ticket = Ticket::default();
     poll_fn(|cx| {
         loop {
             let mut slot = lock(&send.0);
@@ -104,7 +105,7 @@ async fn finish_sends(session: Arc<dyn PacketSession>, target: Address, send: Ar
                 slot.task = Some(cx.waker().clone());
                 return Poll::Pending;
             };
-            let sent = ready!(session.poll_send(cx, packet, &target));
+            let sent = ready!(session.poll_send_with(cx, Some(&mut ticket), packet, &target));
             slot.send = if sent.is_ok() {
                 SendState::Idle
             } else {
@@ -165,7 +166,10 @@ impl AsyncUdpSocket for SessionSocket {
         let mut packet = PacketBuf::with_headroom(self.session.headroom());
         packet.extend_from_slice(transmit.contents);
         let mut cx = Context::from_waker(Waker::noop());
-        match self.session.poll_send(&mut cx, &mut packet, &self.target) {
+        match self
+            .session
+            .poll_send_with(&mut cx, None, &mut packet, &self.target)
+        {
             Poll::Ready(sent) => sent,
             Poll::Pending => {
                 slot.send = SendState::Pending(packet);
@@ -250,9 +254,10 @@ mod tests {
     }
 
     impl PacketSession for GateSession {
-        fn poll_send(
+        fn poll_send_with(
             &self,
             cx: &mut Context<'_>,
+            _ticket: Option<&mut concord_common::waiters::Ticket>,
             pkt: &mut PacketBuf,
             _dst: &Address,
         ) -> Poll<io::Result<()>> {
@@ -337,6 +342,49 @@ mod tests {
         assert!(Arc::strong_count(&waiter) > 2);
         drop((poller, waker));
         assert_eq!(Arc::strong_count(&waiter), 1);
+    }
+
+    #[tokio::test]
+    async fn the_send_task_waits_with_a_ticket() {
+        #[derive(Default)]
+        struct Full(Waiters);
+        impl PacketSession for Full {
+            fn poll_send_with(
+                &self,
+                cx: &mut Context<'_>,
+                ticket: Option<&mut Ticket>,
+                _pkt: &mut PacketBuf,
+                _dst: &Address,
+            ) -> Poll<io::Result<()>> {
+                if let Some(ticket) = ticket {
+                    self.0.register(Some(ticket), cx.waker());
+                }
+                Poll::Pending
+            }
+
+            fn poll_recv(
+                &self,
+                _cx: &mut Context<'_>,
+                _buf: &mut PacketBuf,
+            ) -> Poll<io::Result<Address>> {
+                Poll::Pending
+            }
+        }
+
+        let session = Arc::new(Full::default());
+        let socket = SessionSocket::new(
+            session.clone(),
+            remote(),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        );
+        socket.try_send(&transmit(b"waits")).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !session.0.awaited() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the send task waited for the session without a ticket");
     }
 
     #[tokio::test]

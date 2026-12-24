@@ -10,6 +10,7 @@ use concord_common::query_trail::traced;
 use concord_common::stream::PeekedStream;
 use concord_common::stream_buffer::{ReadBufferOptions, StreamBuffer};
 use concord_common::task::until_cancelled;
+use concord_common::waiters::Ticket;
 use concord_common::{
     Address, BoxRead, BoxStream, BoxWrite, ConnEnd, ConnStep, EndReason, FlowMeta, InboundInfo,
     InboundKind, Network, Stream,
@@ -477,9 +478,10 @@ struct MeteredSession {
 }
 
 impl PacketSession for MeteredSession {
-    fn poll_send(
+    fn poll_send_with(
         &self,
         cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {
@@ -489,29 +491,11 @@ impl PacketSession for MeteredSession {
         } else {
             dst
         };
-        let sent = ready!(self.inner.poll_send(cx, pkt, dst));
+        let sent = ready!(self.inner.poll_send_with(cx, ticket, pkt, dst));
         if sent.is_ok() {
             self.registration.tracked().uploaded(bytes);
         }
         Poll::Ready(sent)
-    }
-
-    fn send<'a>(
-        &'a self,
-        pkt: &'a mut PacketBuf,
-        dst: &'a Address,
-    ) -> concord_common::SendFuture<'a> {
-        Box::pin(async move {
-            let bytes = pkt.len() as u64;
-            let dst = if *dst == self.aimed.0 {
-                &self.aimed.1
-            } else {
-                dst
-            };
-            self.inner.send(pkt, dst).await?;
-            self.registration.tracked().uploaded(bytes);
-            Ok(())
-        })
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>> {
@@ -730,6 +714,7 @@ mod tests {
     use crate::runtime::Tunnel;
     use crate::table::ConnTable;
     use crate::udp::tests::lifecycle::{GateOutbound, test_runtime};
+    use concord_common::PacketSessionExt as _;
 
     /// A DIRECT node on a plain socket.
     struct Plain(concord_common::OutboundInfo);
@@ -764,31 +749,21 @@ mod tests {
         }
     }
 
-    /// Keeps the waker of a polled send, and none for a send future.
+    /// A send that never completes: it keeps a waker without a ticket until a wake that
+    /// never comes.
     #[derive(Default)]
-    struct Kept(std::sync::Mutex<Vec<std::task::Waker>>);
+    struct Kept(concord_common::waiters::Waiters);
 
     impl PacketSession for Kept {
-        fn poll_send(
+        fn poll_send_with(
             &self,
             cx: &mut Context<'_>,
+            ticket: Option<&mut Ticket>,
             _pkt: &mut PacketBuf,
             _dst: &Address,
         ) -> Poll<io::Result<()>> {
-            concord_common::sync::lock(&self.0).push(cx.waker().clone());
+            self.0.register(ticket, cx.waker());
             Poll::Pending
-        }
-
-        fn send<'a>(
-            &'a self,
-            _pkt: &'a mut PacketBuf,
-            _dst: &'a Address,
-        ) -> concord_common::SendFuture<'a> {
-            let mut held = Vec::new();
-            Box::pin(std::future::poll_fn(move |cx| {
-                held.push(cx.waker().clone());
-                Poll::Pending
-            }))
         }
 
         fn poll_recv(

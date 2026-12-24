@@ -584,9 +584,10 @@ impl LastWaker {
 }
 
 impl PacketSession for LastWaker {
-    fn poll_send(
+    fn poll_send_with(
         &self,
         cx: &mut Context<'_>,
+        _ticket: Option<&mut concord_common::waiters::Ticket>,
         pkt: &mut PacketBuf,
         _dst: &Address,
     ) -> Poll<io::Result<()>> {
@@ -611,7 +612,7 @@ impl PacketSession for LastWaker {
             return Poll::Ready(Ok(0));
         };
         let mut packet = PacketBuf::from_slice(first.payload);
-        let sent = self.poll_send(cx, &mut packet, &Address::Socket(first.dst));
+        let sent = self.poll_send_with(cx, None, &mut packet, &Address::Socket(first.dst));
         sent.map_ok(|()| 1)
     }
 
@@ -1617,9 +1618,10 @@ async fn plain_session_early_receive_exit_does_not_publish_dead_slot() {
         closed_tx: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
     }
     impl PacketSession for EarlyErrWire {
-        fn poll_send(
+        fn poll_send_with(
             &self,
             _cx: &mut Context<'_>,
+            _ticket: Option<&mut concord_common::waiters::Ticket>,
             _pkt: &mut PacketBuf,
             _dst: &Address,
         ) -> Poll<io::Result<()>> {
@@ -2029,9 +2031,10 @@ async fn retire_and_sniff_finish_drop_domain_matcher_outside_pending_lock() {
 async fn a_wire_close_that_unwinds_still_tells_the_reply_the_session_ended() {
     struct PanicCloseWire;
     impl PacketSession for PanicCloseWire {
-        fn poll_send(
+        fn poll_send_with(
             &self,
             _cx: &mut Context<'_>,
+            _ticket: Option<&mut concord_common::waiters::Ticket>,
             _packet: &mut PacketBuf,
             _target: &Address,
         ) -> Poll<io::Result<()>> {
@@ -2119,9 +2122,10 @@ async fn take_batch_close_mid_poll_stops_before_write_back() {
         on_recv: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     }
     impl PacketSession for CountingBatchWire {
-        fn poll_send(
+        fn poll_send_with(
             &self,
             _cx: &mut Context<'_>,
+            _ticket: Option<&mut concord_common::waiters::Ticket>,
             _packet: &mut PacketBuf,
             _target: &Address,
         ) -> Poll<io::Result<()>> {

@@ -167,9 +167,10 @@ fn send_error(err: quinn::SendDatagramError) -> io::Error {
 }
 
 impl PacketSession for Hy2Packets {
-    fn poll_send(
+    fn poll_send_with(
         &self,
         _cx: &mut Context<'_>,
+        _ticket: Option<&mut concord_common::waiters::Ticket>,
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {

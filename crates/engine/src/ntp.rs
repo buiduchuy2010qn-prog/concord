@@ -327,9 +327,10 @@ mod tests {
     }
 
     impl PacketSession for SkewedSession {
-        fn poll_send(
+        fn poll_send_with(
             &self,
             _: &mut Context<'_>,
+            _ticket: Option<&mut concord_common::waiters::Ticket>,
             pkt: &mut PacketBuf,
             _: &Address,
         ) -> Poll<io::Result<()>> {

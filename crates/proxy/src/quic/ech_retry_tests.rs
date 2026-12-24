@@ -445,9 +445,10 @@ impl NodeDialer for StallingHop {
 struct Silent;
 
 impl PacketSession for Silent {
-    fn poll_send(
+    fn poll_send_with(
         &self,
         _: &mut Context<'_>,
+        _: Option<&mut concord_common::waiters::Ticket>,
         _: &mut PacketBuf,
         _: &Address,
     ) -> Poll<io::Result<()>> {

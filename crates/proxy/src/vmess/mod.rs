@@ -144,15 +144,6 @@ impl VmessPackets {
 }
 
 impl PacketSession for VmessPackets {
-    fn poll_send(
-        &self,
-        cx: &mut Context<'_>,
-        pkt: &mut PacketBuf,
-        dst: &Address,
-    ) -> Poll<io::Result<()>> {
-        self.poll_send_with(cx, None, pkt, dst)
-    }
-
     fn poll_send_with(
         &self,
         cx: &mut Context<'_>,
@@ -473,7 +464,7 @@ mod tests {
         let mut init = PacketBuf::with_headroom(session.headroom());
         init.extend_from_slice(b"init");
         assert!(matches!(
-            session.poll_send(&mut noop, &mut init, &dst),
+            session.poll_send_with(&mut noop, None, &mut init, &dst),
             Poll::Ready(Ok(()))
         ));
         let first_chunk_wire_len = 2 + PACKET_ADDR.len(&dst) + 4;
@@ -495,7 +486,7 @@ mod tests {
             loop {
                 let mut pkt = PacketBuf::with_headroom(session.headroom());
                 pkt.extend_from_slice(&[tag; 4096]);
-                match session.poll_send(&mut cx, &mut pkt, &dst) {
+                match session.poll_send_with(&mut cx, None, &mut pkt, &dst) {
                     Poll::Ready(Ok(())) => count += 1,
                     Poll::Pending => break count,
                     Poll::Ready(Err(err)) => panic!("unexpected error while filling: {err}"),
@@ -508,7 +499,7 @@ mod tests {
         let mut gate_a = PacketBuf::with_headroom(session.headroom());
         gate_a.extend_from_slice(b"gate-A");
         assert!(matches!(
-            session.poll_send(&mut noop, &mut gate_a, &dst),
+            session.poll_send_with(&mut noop, None, &mut gate_a, &dst),
             Poll::Ready(Ok(()))
         ));
         tokio::task::yield_now().await;
@@ -517,7 +508,11 @@ mod tests {
         let mut pkt_a = PacketBuf::with_headroom(session.headroom());
         pkt_a.extend_from_slice(b"packet-A");
         let raw_len = pkt_a.len();
-        assert!(session.poll_send(&mut noop, &mut pkt_a, &dst).is_pending());
+        assert!(
+            session
+                .poll_send_with(&mut noop, None, &mut pkt_a, &dst)
+                .is_pending()
+        );
         assert_eq!(
             pkt_a.len(),
             raw_len,
@@ -531,7 +526,7 @@ mod tests {
                 w.wake();
             }
         }
-        poll_fn(|cx| session.poll_send(cx, &mut pkt_a, &dst))
+        poll_fn(|cx| session.poll_send_with(cx, None, &mut pkt_a, &dst))
             .await
             .unwrap();
         let expected_after_a = 1 + 1 + filler_a + 1;
@@ -556,7 +551,7 @@ mod tests {
         let mut gate_b = PacketBuf::with_headroom(session.headroom());
         gate_b.extend_from_slice(b"gate-B");
         assert!(matches!(
-            session.poll_send(&mut noop, &mut gate_b, &dst),
+            session.poll_send_with(&mut noop, None, &mut gate_b, &dst),
             Poll::Ready(Ok(()))
         ));
         tokio::task::yield_now().await;
@@ -566,7 +561,7 @@ mod tests {
         dropped_a.extend_from_slice(b"dropped-A");
         assert!(
             session
-                .poll_send(&mut noop, &mut dropped_a, &dst)
+                .poll_send_with(&mut noop, None, &mut dropped_a, &dst)
                 .is_pending()
         );
         drop(dropped_a);
@@ -576,7 +571,7 @@ mod tests {
         pkt_b.extend_from_slice(b"packet-B");
         assert!(
             session
-                .poll_send(&mut noop, &mut pkt_b, &dst_b)
+                .poll_send_with(&mut noop, None, &mut pkt_b, &dst_b)
                 .is_pending()
         );
 
@@ -587,7 +582,7 @@ mod tests {
                 w.wake();
             }
         }
-        poll_fn(|cx| session.poll_send(cx, &mut pkt_b, &dst_b))
+        poll_fn(|cx| session.poll_send_with(cx, None, &mut pkt_b, &dst_b))
             .await
             .unwrap();
         let expected_after_b = expected_after_a + 1 + filler_b + 1;
@@ -613,7 +608,7 @@ mod tests {
         let mut trigger = PacketBuf::with_headroom(session.headroom());
         trigger.extend_from_slice(b"trigger-err");
         assert!(matches!(
-            session.poll_send(&mut noop, &mut trigger, &dst),
+            session.poll_send_with(&mut noop, None, &mut trigger, &dst),
             Poll::Ready(Ok(()))
         ));
         tokio::time::timeout(Duration::from_secs(2), exited_rx)
@@ -622,7 +617,7 @@ mod tests {
             .expect("writer exit signal dropped");
         let mut probe = PacketBuf::with_headroom(session.headroom());
         probe.extend_from_slice(b"after-err");
-        let err = match session.poll_send(&mut noop, &mut probe, &dst) {
+        let err = match session.poll_send_with(&mut noop, None, &mut probe, &dst) {
             Poll::Ready(Err(err)) => err,
             other => {
                 panic!("first send after writer error must return original error, got {other:?}")
@@ -687,7 +682,7 @@ mod tests {
             // Empty Fixed datagram first: must emit the complete AEAD handshake header with zero
             // body bytes before the second datagram is even submitted, then B must arrive intact.
             let mut empty = PacketBuf::take();
-            poll_fn(|cx| session.poll_send(cx, &mut empty, &dst))
+            poll_fn(|cx| session.poll_send_with(cx, None, &mut empty, &dst))
                 .await
                 .unwrap();
             let mut first_buf = vec![0u8; 512];
@@ -706,7 +701,7 @@ mod tests {
             );
 
             let mut pkt_b = PacketBuf::from_slice(b"after-empty");
-            poll_fn(|cx| session.poll_send(cx, &mut pkt_b, &dst))
+            poll_fn(|cx| session.poll_send_with(cx, None, &mut pkt_b, &dst))
                 .await
                 .unwrap();
             drop(session);
@@ -807,7 +802,7 @@ mod tests {
                 let session = VmessPackets::new(stream, mode, &tasks);
                 let mut pkt = PacketBuf::with_headroom(session.headroom());
                 pkt.extend_from_slice(b"dns-query");
-                poll_fn(|cx| session.poll_send(cx, &mut pkt, &dst))
+                poll_fn(|cx| session.poll_send_with(cx, None, &mut pkt, &dst))
                     .await
                     .unwrap();
 
