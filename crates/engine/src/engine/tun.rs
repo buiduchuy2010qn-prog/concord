@@ -1,7 +1,7 @@
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
 
 use concord_common::sync::lock;
 use concord_tun::{
@@ -21,13 +21,23 @@ use crate::tun::{KeepOffDevice, announce, congestion_of, options_of, start_runne
 /// Every start registers its receipt before awaiting anything, and every close waits for it.
 #[derive(Default)]
 pub(crate) struct TunSlot {
+    owner: Weak<Engine>,
     runner: Option<TunRunner>,
     last: Option<Finished>,
 }
 
 impl TunSlot {
-    pub(crate) fn new() -> Self {
-        Self::default()
+    pub(super) fn new(owner: Weak<Engine>) -> Self {
+        Self {
+            owner,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn stats(&self) -> Option<concord_tun::StatsSnapshot> {
+        let stats = self.runner.as_ref()?.stats().snapshot();
+        self.running().then_some(stats)
     }
 
     pub(crate) fn running(&self) -> bool {
@@ -38,6 +48,9 @@ impl TunSlot {
 
     pub(crate) async fn close(&mut self) {
         if let Some(runner) = self.runner.take() {
+            if let Some(owner) = self.owner.upgrade() {
+                owner.faults.set_tun(None);
+            }
             runner.stop().await;
         }
         if let Some(last) = &self.last {
@@ -49,6 +62,33 @@ impl TunSlot {
         self.last = Some(starting.finished());
         let runner = starting.wait().await?;
         announce(&runner);
+        if let Some(engine) = self.owner.upgrade() {
+            let owner = self.owner.clone();
+            let mut exit = runner.stack_exit();
+            engine.own.spawn(async move {
+                let error = exit.wait().await;
+                let Some(engine) = owner.upgrade() else {
+                    return;
+                };
+                let slot = engine.tun.lock().await;
+                let Some(runner) = slot
+                    .runner
+                    .as_ref()
+                    .filter(|runner| exit.belongs_to(runner))
+                else {
+                    return;
+                };
+                tracing::error!(%error, "tun stack stopped");
+                engine.faults.set_tun(Some(ServiceFault {
+                    service: Service::Tun,
+                    address: runner.device_name().to_owned(),
+                    kind: error.kind(),
+                    message: error.to_string(),
+                }));
+                drop(slot);
+                engine.lifecycle_changed();
+            });
+        }
         self.runner = Some(runner);
         Ok(())
     }
@@ -120,6 +160,25 @@ impl Engine {
         }
     }
 
+    #[cfg(unix)]
+    async fn replace_inherited_tun(
+        &self,
+        fd: OwnedFd,
+        tun: InheritedTun,
+    ) -> Result<(), TunStartError> {
+        let mut slot = self.tun.lock().await;
+        slot.close().await;
+        let (options, congestion) = vpn_options(&tun)?;
+        let starting = self.begin_tun(
+            &options,
+            DeviceSource::Adopt(fd),
+            congestion,
+            None,
+            !tun.allow_quic,
+        );
+        slot.admit(starting).await?;
+        Ok(())
+    }
     /// `handleStartTun`: runs TUN on a descriptor the host opened. Takes the
     /// descriptor: it is closed on every failing path. `state` is held throughout, so a
     /// shutdown or stop comes wholly before or wholly after the device and its listeners.
@@ -137,26 +196,19 @@ impl Engine {
         let state = self.admitted(ticket).await.map_err(refused)?;
         let engine = Arc::clone(self);
         let started = self.own.spawn_to_end_join(async move {
-            {
-                let mut slot = engine.tun.lock().await;
-                slot.close().await;
-                let (options, congestion) = vpn_options(&tun)?;
-                let starting = engine.begin_tun(
-                    &options,
-                    DeviceSource::Adopt(fd),
-                    congestion,
-                    None,
-                    !tun.allow_quic,
-                );
-                slot.admit(starting).await?;
-            }
-            if engine.running.load(Ordering::SeqCst) {
+            let result = engine.replace_inherited_tun(fd, tun).await;
+            if result.is_ok() {
+                if !engine.running.load(Ordering::SeqCst) {
+                    engine.start_admitted(&state).await;
+                    return Ok(());
+                }
                 engine.reset_resolver_connections();
                 engine.route.reset(engine.is_running());
-            } else {
-                engine.start_admitted(&state).await;
             }
-            Ok::<_, TunStartError>(())
+            // Even a failed replacement removed the previous device and its fault.
+            drop(state);
+            engine.lifecycle_changed();
+            result
         });
         started
             .await

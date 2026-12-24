@@ -356,7 +356,14 @@ impl FlowSink for Discard {
 /// A generation on a fake device named `tun0`, with the Linux plan of `options` applied to
 /// `recorder`.
 pub fn start_fake(options: &TunOptions, recorder: Recorder) -> io::Result<Starting> {
-    let (device, _net) = fake_device(8, 2048);
+    start_fake_device(options, recorder, fake_device(8, 2048).0)
+}
+
+pub fn start_fake_device(
+    options: &TunOptions,
+    recorder: Recorder,
+    device: impl Device,
+) -> io::Result<Starting> {
     let iface = IfaceInfo {
         name: "tun0".into(),
         index: 3,

@@ -152,11 +152,28 @@ pub struct TunRunner {
     device_name: String,
     stats: Arc<StackStats>,
     notes: Vec<String>,
-    stack_ended: CancellationToken,
+    stack_ended: watch::Receiver<Option<(io::ErrorKind, String)>>,
     /// Resolves once the generation is undone, or its task is gone.
     closing: oneshot::Receiver<()>,
     /// The only sender: dropping it is the request to close.
     close: oneshot::Sender<()>,
+}
+
+/// The receive loop can end before its owner has taken the runner. Its result belongs to this generation alone.
+pub struct StackExit(watch::Receiver<Option<(io::ErrorKind, String)>>);
+
+impl StackExit {
+    pub async fn wait(&mut self) -> io::Error {
+        let _ = self.0.changed().await;
+        match self.0.borrow().as_ref() {
+            Some((kind, message)) => io::Error::new(*kind, message.clone()),
+            None => io::Error::other("the tun stack ended"),
+        }
+    }
+
+    pub fn belongs_to(&self, runner: &TunRunner) -> bool {
+        self.0.same_channel(&runner.stack_ended)
+    }
 }
 
 fn failed(step: StartStep, err: &io::Error) -> StartError {
@@ -356,11 +373,13 @@ async fn bring_up<D: Device>(
         Ok(prepared) => prepared,
         Err(err) => return Err(failed(StartStep::Device, &err)),
     };
-    let stack_ended = CancellationToken::new();
-    let ended = stack_ended.clone().drop_guard();
+    let (ended, stack_ended) = watch::channel(None);
     generation.stack = Some(tasks.spawn_returning(async move {
-        let _ended = ended;
-        work.await
+        let result = work.await;
+        if let Err(err) = &result {
+            ended.send_replace(Some((err.kind(), err.to_string())));
+        }
+        result
     }));
     if let Err(error) = ready.await {
         let failure = generation.close().await.err().unwrap_or(error);
@@ -461,7 +480,11 @@ impl TunRunner {
 
     /// The stack stopped on its own; the routes stay until the owner stops the runner.
     pub fn is_finished(&self) -> bool {
-        self.stack_ended.is_cancelled()
+        self.stack_ended.has_changed().unwrap_or(true)
+    }
+
+    pub fn stack_exit(&self) -> StackExit {
+        StackExit(self.stack_ended.clone())
     }
 
     pub async fn stop(self) {
@@ -814,7 +837,7 @@ mod tests {
         let installed = lock(&recorder.log).len();
         probe.fail.store(true, Ordering::SeqCst);
         probe.waker.wake();
-        runner.stack_ended.cancelled().await;
+        runner.stack_exit().wait().await;
         assert!(runner.is_finished());
         assert!(!done(&finished));
         assert_eq!(lock(&recorder.log).len(), installed, "nothing undone yet");

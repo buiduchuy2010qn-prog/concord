@@ -19,7 +19,7 @@ pub enum Service {
     Listener(Arc<str>),
 }
 
-/// A service the engine was asked to run and could not start.
+/// A service that failed to start or stopped unexpectedly.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServiceFault {
     pub service: Service,

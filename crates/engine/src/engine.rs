@@ -328,7 +328,7 @@ impl Engine {
             scripts: Arc::default(),
             test_mesh: mesh,
         };
-        Arc::new(Engine {
+        Arc::new_cyclic(|owner| Engine {
             initialized: AtomicBool::new(false),
             configured: AtomicBool::new(false),
             running: AtomicBool::new(false),
@@ -339,8 +339,8 @@ impl Engine {
             table: table.clone(),
             listeners: Listeners::native(),
             state: Arc::new(AsyncMutex::new(None)),
-            tun: AsyncMutex::default(),
-            tether_tun: AsyncMutex::new(TunSlot::new()),
+            tun: AsyncMutex::new(TunSlot::new(owner.clone())),
+            tether_tun: AsyncMutex::new(TunSlot::default()),
             tun_config: StdMutex::new(None),
             dns_server: AsyncMutex::new(None),
             faults: Faults::default(),

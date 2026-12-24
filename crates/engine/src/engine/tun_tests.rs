@@ -204,27 +204,40 @@ fn loopback_up() {
     target_os = "linux",
     ignore = "needs root in a network namespace of its own; creates a TUN interface"
 )]
-async fn an_inherited_start_whose_caller_leaves_still_starts_the_engine() {
+async fn an_inherited_start_publishes_after_its_caller_leaves_even_on_replacement() {
     loopback_up();
-    let (engine, port, _home, old, gate) = set_up_with_held_close().await;
-    assert!(!accepts(port).await);
-    let (theirs, still_held) = adoptable().unwrap();
-    tokio::select! {
-        biased;
-        () = gate.reached.notified() => {}
-        _ = engine.start_inherited_tun(theirs, inherited()) => {
-            panic!("the start finished past the gate")
+    for running in [false, true] {
+        let (engine, port, _home, old, gate) = set_up_with_held_close().await;
+        if running {
+            engine.start_listeners().await;
         }
+        assert_eq!(accepts(port).await, running);
+        let (events, mut published) = tokio::sync::mpsc::unbounded_channel();
+        engine.observe_lifecycle(move || events.send(()).unwrap());
+        let (theirs, still_held) = adoptable().unwrap();
+        tokio::select! {
+            biased;
+            () = gate.reached.notified() => {}
+            _ = engine.start_inherited_tun(theirs, inherited()) => {
+                panic!("the start finished past the gate")
+            }
+        }
+        gate.release.notify_one();
+        let state = settled(&engine).await;
+        assert!(still_held(), "the new device let go of its descriptor");
+        assert!(accepts(port).await, "the listeners did not start");
+        assert!(old.wait().now_or_never().is_some());
+        assert!(engine.is_running());
+        assert_eq!(
+            published.try_recv(),
+            Ok(()),
+            "running before start: {running}"
+        );
+        assert!(published.is_empty());
+        drop(state);
+        engine.shutdown().await;
+        assert!(!still_held(), "the device outlived the engine");
     }
-    gate.release.notify_one();
-    let state = settled(&engine).await;
-    assert!(still_held(), "the new device let go of its descriptor");
-    assert!(accepts(port).await, "the listeners did not start");
-    assert!(old.wait().now_or_never().is_some());
-    assert!(engine.is_running());
-    drop(state);
-    engine.shutdown().await;
-    assert!(!still_held(), "the device outlived the engine");
 }
 
 #[tokio::test]
@@ -283,3 +296,5 @@ async fn a_panic_in_a_handed_over_vpn_stop_reaches_its_caller() {
     engine.observe_lifecycle(|| {});
     engine.shutdown().await;
 }
+
+mod after_ready;

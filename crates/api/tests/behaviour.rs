@@ -1551,6 +1551,54 @@ async fn connections_arrive_as_a_snapshot_then_opens_counters_and_closes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_interface_update_closes_even_flows_reopened_after_the_previous_reset() {
+    async fn echo(streams: &mut [TcpStream]) {
+        for stream in streams {
+            stream.write_all(b"ok").await.unwrap();
+            let mut reply = [0; 2];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"ok");
+        }
+    }
+
+    let rig = Rig::new().await;
+    let proxy = port_to_bind_later();
+    rig.write_config(&format!("mixed-port: {proxy}\nrules:\n  - MATCH,DIRECT\n"));
+    rig.apply().await.unwrap();
+    rig.control.engine_start(Empty::default()).await.unwrap();
+    let target = echo_target().await;
+    let update = |params| {
+        rig.control
+            .network_update(serde_json::from_value(params).unwrap())
+    };
+
+    timeout(PATIENCE, async {
+        for dns in ["192.0.2.54:53", "192.0.2.53:53"] {
+            let mut streams = [
+                through_the_proxy(proxy, target).await,
+                through_the_proxy(proxy, target).await,
+            ];
+            echo(&mut streams).await;
+            let live = rig.engine.connections();
+            assert_eq!(live.len(), 2);
+            update(json!({ "dnsServers": [dns] })).await.unwrap();
+            echo(&mut streams).await;
+            assert!(live.iter().all(|record| !record.is_closed()));
+
+            update(json!({ "interfaceChanged": true })).await.unwrap();
+            assert!(live.iter().all(|record| record.is_closed()));
+            for stream in &mut streams {
+                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            }
+            assert!(rig.engine.is_running());
+        }
+    })
+    .await
+    .unwrap();
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connection_close_preserves_empty_unknown_duplicate_and_all_precedence() {
     let rig = Rig::new().await;
     let proxy = port_to_bind_later();
@@ -2754,6 +2802,62 @@ async fn a_service_with_a_capability_it_lacks_answers_unsupported() {
     assert!(matches!(device.data, ErrorData::NotFound { ref entity, .. } if entity == "handle"));
     #[cfg(not(unix))]
     assert!(matches!(device.data, ErrorData::Unsupported { .. }));
+    rig.finish().await;
+}
+
+// A local stream can stand in for an inherited device here. Closing its peer ends the live reader.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn failed_fd_replacements_clear_the_old_tun_fault_in_events_and_new_snapshots() {
+    use std::os::unix::net::UnixStream;
+
+    let rig = Rig::new().await;
+    rig.write_config("rules:\n  - MATCH,DIRECT\n");
+    rig.apply().await.unwrap();
+    rig.control.engine_start(Empty {}).await.unwrap();
+    let start = |fd, address: &str| TunStartParams {
+        source: TunSource::Inherited {
+            handle: rig.control.adopted_fds().adopt(fd),
+        },
+        mtu: None,
+        address: vec![address.to_owned()],
+        dns: vec![],
+        congestion_controller: None,
+        allow_quic: true,
+    };
+    let state = || rig.control.engine_state(EngineStateParams::default());
+    for (address, reason) in [
+        ("invalid", "invalid tun address"),
+        ("172.19.0.1/30", "tun start failed at tun device"),
+    ] {
+        let (peer, device) = UnixStream::pair().unwrap();
+        rig.control
+            .tun_start(start(device.into(), "172.19.0.1/30"))
+            .await
+            .unwrap();
+        let mut watch = state().await.unwrap();
+        assert!(watch.snapshot.unwrap().faults.is_empty());
+        drop(peer);
+        let failed = next(&mut watch.events).await;
+        assert_eq!(failed.faults.len(), 1);
+        assert_eq!(failed.faults[0].service, FaultService::Tun);
+
+        let fd = std::fs::File::open("/dev/null").unwrap();
+        let error = rig
+            .control
+            .tun_start(start(fd.into(), address))
+            .await
+            .unwrap_err();
+        assert!(error.message.contains(reason), "{error:?}");
+        assert!(rig.engine.tun_fault().is_none());
+        let snapshot = state().await.unwrap().snapshot.unwrap();
+        assert!(
+            snapshot.faults.is_empty(),
+            "{address}: {:?}",
+            snapshot.faults
+        );
+        assert_eq!(next(&mut watch.events).await, snapshot);
+    }
     rig.finish().await;
 }
 
