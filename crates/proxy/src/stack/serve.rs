@@ -53,7 +53,7 @@ impl Stack {
             let mut buf = vec![0u8; mtu];
             while let Ok((n, from)) = poll_fn(|cx| socket.poll_recv_from(cx, &mut buf)).await {
                 if let Some(reply) = buf.get(..n).and_then(&answer) {
-                    let _ = poll_fn(|cx| socket.poll_send_to(cx, &reply, from)).await;
+                    let _ = socket.send_to(&reply, from).await;
                 }
             }
         })

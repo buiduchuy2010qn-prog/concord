@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 
+use concord_common::waiters::Ticket;
 use concord_common::{Address, Datagram, DialCx, PacketBuf, PacketSession};
 use concord_platform::{SplitDatagram, UDP_BATCH, UdpBatch};
 use tokio::io::ReadBuf;
@@ -152,6 +153,16 @@ impl<C: Encoder + Opener> PacketSession for UdpRelay<C> {
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {
+        self.poll_send_with(cx, None, pkt, dst)
+    }
+
+    fn poll_send_with(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
+        pkt: &mut PacketBuf,
+        dst: &Address,
+    ) -> Poll<io::Result<()>> {
         if self.closed.load(Ordering::Relaxed) {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
@@ -164,7 +175,9 @@ impl<C: Encoder + Opener> PacketSession for UdpRelay<C> {
             Carrier::Socket(socket, _) => socket
                 .poll_send_to(cx, wire.as_slice(), self.relay)
                 .map_ok(drop),
-            Carrier::Session(session) => session.poll_send(cx, &mut wire, &self.relay_addr),
+            Carrier::Session(session) => {
+                session.poll_send_with(cx, ticket, &mut wire, &self.relay_addr)
+            }
         }
     }
 
@@ -229,6 +242,7 @@ impl<C: Encoder + Opener> PacketSession for UdpRelay<C> {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicU8;
     use std::task::Waker;
 
     use super::*;
@@ -281,6 +295,72 @@ mod tests {
         ) -> Poll<io::Result<Address>> {
             Poll::Pending
         }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_send_withdraws_its_waiter_through_nested_relays() {
+        let (mut session, _far) = super::super::stream::tests::unread();
+        for port in [1, 2] {
+            session = Arc::new(UdpRelay::with_carrier(
+                Carrier::Session(session),
+                SocketAddr::from(([127, 0, 0, 1], port)),
+                Marked(1),
+                None,
+            ));
+        }
+        crate::testing::assert_a_dropped_send_withdraws(
+            &*session,
+            &Address::new("203.0.113.9", 53),
+        );
+    }
+
+    /// Frames with the time it is called at, as a Shadowsocks 2022 header does.
+    struct Stamped(Arc<AtomicU8>);
+
+    impl Encoder for Stamped {
+        fn headroom(&self) -> usize {
+            1
+        }
+
+        fn encode(&self, pkt: &mut PacketBuf, _dst: &Address) -> io::Result<()> {
+            pkt.prepend(1).fill(self.0.load(Ordering::Relaxed));
+            Ok(())
+        }
+    }
+
+    impl Opener for Stamped {
+        fn open(&self, _pkt: &mut PacketBuf) -> io::Result<Address> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    #[test]
+    fn a_datagram_waiting_on_its_carrier_is_framed_when_it_leaves() {
+        let clock = Arc::new(AtomicU8::new(1));
+        let gate = Arc::new(Gate::default());
+        gate.blocked.store(true, Ordering::Relaxed);
+        let at = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        let inner: Arc<dyn PacketSession> = Arc::new(UdpRelay::with_carrier(
+            Carrier::Session(gate.clone()),
+            at(1),
+            Marked(1),
+            None,
+        ));
+        let relay = UdpRelay::with_carrier(
+            Carrier::Session(inner),
+            at(2),
+            Stamped(clock.clone()),
+            None,
+        );
+        let dst = Address::Socket(at(53));
+        let mut pkt = PacketBuf::from_slice(b"waits");
+        let mut send = relay.send(&mut pkt, &dst);
+        let cx = &mut Context::from_waker(Waker::noop());
+        assert!(send.as_mut().poll(cx).is_pending());
+        clock.store(40, Ordering::Relaxed);
+        gate.blocked.store(false, Ordering::Relaxed);
+        assert!(matches!(send.as_mut().poll(cx), Poll::Ready(Ok(()))));
+        assert_eq!(*lock(&gate.sent), [b"+\x28waits".to_vec()]);
     }
 
     #[test]

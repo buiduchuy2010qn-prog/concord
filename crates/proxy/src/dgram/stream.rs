@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker, ready};
 
+use concord_common::waiters::{Ticket, Waiters};
 use concord_common::{Address, BoxRead, BoxStream, BoxWrite, PacketBuf, PacketSession, Tasks};
 use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 
@@ -20,20 +21,8 @@ struct Outbox<S> {
     frames: Vec<u8>,
     error: Option<(io::ErrorKind, String)>,
     closed: bool,
-    senders: Vec<Waker>,
+    senders: Waiters,
     writer: Option<Waker>,
-}
-
-impl<S> Outbox<S> {
-    fn register_sender(&mut self, waker: &Waker) {
-        if !self
-            .senders
-            .iter()
-            .any(|existing| existing.will_wake(waker))
-        {
-            self.senders.push(waker.clone());
-        }
-    }
 }
 
 fn wake_all(wakers: Vec<Waker>) {
@@ -51,7 +40,7 @@ fn signal_close<S>(inner: &Mutex<Outbox<S>>) {
     let (writer, senders) = {
         let mut outbox = lock(inner);
         outbox.closed = true;
-        (outbox.writer.take(), std::mem::take(&mut outbox.senders))
+        (outbox.writer.take(), outbox.senders.take())
     };
     if let Some(writer) = writer {
         writer.wake();
@@ -74,7 +63,7 @@ impl<S: Send + 'static> StreamOutbox<S> {
             frames: Vec::new(),
             error: None,
             closed: false,
-            senders: Vec::new(),
+            senders: Waiters::default(),
             writer: None,
         }));
         let guard = WriterDropGuard(inner.clone());
@@ -85,6 +74,7 @@ impl<S: Send + 'static> StreamOutbox<S> {
     pub(crate) fn poll_enqueue(
         &self,
         cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
         encode: impl FnOnce(&mut S, &mut Vec<u8>) -> io::Result<()>,
     ) -> Poll<io::Result<()>> {
         let writer = {
@@ -96,7 +86,7 @@ impl<S: Send + 'static> StreamOutbox<S> {
                 return Poll::Ready(Err(closed_error()));
             }
             if outbox.frames.len() >= MAX_QUEUED {
-                outbox.register_sender(cx.waker());
+                outbox.senders.register(ticket, cx.waker());
                 return Poll::Pending;
             }
             let Outbox { state, frames, .. } = &mut *outbox;
@@ -184,10 +174,7 @@ async fn write_out<S: Send + 'static>(guard: WriterDropGuard<S>, mut io: BoxWrit
                 let mut outbox = lock(outbox);
                 if !outbox.frames.is_empty() {
                     let batch = std::mem::take(&mut outbox.frames);
-                    (
-                        Poll::Ready(Some(batch)),
-                        std::mem::take(&mut outbox.senders),
-                    )
+                    (Poll::Ready(Some(batch)), outbox.senders.take())
                 } else if outbox.closed {
                     (Poll::Ready(None), Vec::new())
                 } else {
@@ -210,7 +197,7 @@ async fn write_out<S: Send + 'static>(guard: WriterDropGuard<S>, mut io: BoxWrit
             let senders = {
                 let mut outbox = lock(outbox);
                 outbox.error = Some((err.kind(), err.to_string()));
-                std::mem::take(&mut outbox.senders)
+                outbox.senders.take()
             };
             wake_all(senders);
             return;
@@ -229,8 +216,19 @@ impl<E: Encoder, D: Decoder> PacketSession for StreamSession<E, D> {
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {
-        self.outbox
-            .poll_enqueue(cx, |encoder, frames| encoder.encode_into(pkt, dst, frames))
+        self.poll_send_with(cx, None, pkt, dst)
+    }
+
+    fn poll_send_with(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
+        pkt: &mut PacketBuf,
+        dst: &Address,
+    ) -> Poll<io::Result<()>> {
+        self.outbox.poll_enqueue(cx, ticket, |encoder, frames| {
+            encoder.encode_into(pkt, dst, frames)
+        })
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, out: &mut PacketBuf) -> Poll<io::Result<Address>> {
@@ -305,7 +303,7 @@ impl<E: Encoder, D: Decoder> PacketSession for StreamSession<E, D> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use concord_common::{recv_packet, send_packet};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
@@ -344,6 +342,25 @@ mod tests {
 
     fn remote() -> Address {
         Address::new("203.0.113.9", 53)
+    }
+
+    /// A session whose writer task has not run, on a transport nobody reads.
+    pub(in crate::dgram) fn unread() -> (Arc<dyn PacketSession>, tokio::io::DuplexStream) {
+        let (near, far) = duplex(64);
+        let session = StreamSession::new(
+            Box::new(near),
+            LenPrefix,
+            LenPrefix,
+            remote(),
+            &crate::testing::test_tasks(),
+        );
+        (Arc::new(session), far)
+    }
+
+    #[tokio::test]
+    async fn a_dropped_send_withdraws_its_waiter() {
+        let (session, _far) = unread();
+        crate::testing::assert_a_dropped_send_withdraws(&*session, &remote());
     }
 
     #[tokio::test]
@@ -662,7 +679,7 @@ mod tests {
     async fn seed_and_park(outbox: &StreamOutbox<()>, parked: &tokio::sync::Notify) {
         let mut noop = Context::from_waker(Waker::noop());
         assert!(matches!(
-            outbox.poll_enqueue(&mut noop, |(), frames| {
+            outbox.poll_enqueue(&mut noop, None, |(), frames| {
                 frames.extend_from_slice(b"seed");
                 Ok(())
             }),
@@ -676,7 +693,7 @@ mod tests {
     fn fill_to_full(outbox: &StreamOutbox<()>) {
         let mut noop = Context::from_waker(Waker::noop());
         loop {
-            match outbox.poll_enqueue(&mut noop, |(), frames| {
+            match outbox.poll_enqueue(&mut noop, None, |(), frames| {
                 frames.extend_from_slice(&[b'x'; 16 * 1024]);
                 Ok(())
             }) {
@@ -710,7 +727,7 @@ mod tests {
             let mut first_cx = Context::from_waker(&wa);
             assert!(
                 outbox
-                    .poll_enqueue(&mut first_cx, |(), frames| {
+                    .poll_enqueue(&mut first_cx, None, |(), frames| {
                         frames.extend_from_slice(b"A");
                         Ok(())
                     })
@@ -720,7 +737,7 @@ mod tests {
                 let mut second_cx = Context::from_waker(&wb);
                 assert!(
                     outbox
-                        .poll_enqueue(&mut second_cx, |(), frames| {
+                        .poll_enqueue(&mut second_cx, None, |(), frames| {
                             frames.extend_from_slice(b"B");
                             Ok(())
                         })
@@ -756,7 +773,7 @@ mod tests {
             .await
             .unwrap_or_else(|_| panic!("sender A was not woken on {reason} after B cancelled"));
 
-            let retry = outbox.poll_enqueue(&mut first_cx, |(), frames| {
+            let retry = outbox.poll_enqueue(&mut first_cx, None, |(), frames| {
                 frames.extend_from_slice(b"A");
                 Ok(())
             });
@@ -797,7 +814,7 @@ mod tests {
             let mut noop = Context::from_waker(Waker::noop());
             let encode_calls = AtomicUsize::new(0);
             let mut close_thread = None;
-            let res = outbox.poll_enqueue(&mut noop, |(), frames| {
+            let res = outbox.poll_enqueue(&mut noop, None, |(), frames| {
                 encode_calls.fetch_add(1, Ordering::Relaxed);
                 let outbox_for_close = outbox.clone();
                 let (entered_tx, entered_rx) = std::sync::mpsc::channel();
@@ -814,7 +831,7 @@ mod tests {
             close_thread.take().unwrap().join().unwrap();
 
             let mut post_close_encodes = 0usize;
-            let after = outbox.poll_enqueue(&mut noop, |(), frames| {
+            let after = outbox.poll_enqueue(&mut noop, None, |(), frames| {
                 post_close_encodes += 1;
                 frames.extend_from_slice(b"late");
                 Ok(())
@@ -849,7 +866,7 @@ mod tests {
             outbox.close();
             let mut noop = Context::from_waker(Waker::noop());
             let mut encodes = 0usize;
-            let while_parked = outbox.poll_enqueue(&mut noop, |(), frames| {
+            let while_parked = outbox.poll_enqueue(&mut noop, None, |(), frames| {
                 encodes += 1;
                 frames.extend_from_slice(b"rejected-while-parked");
                 Ok(())
@@ -871,7 +888,7 @@ mod tests {
                 .expect("writer did not exit after close")
                 .expect("writer exit signal dropped");
 
-            let after_exit = outbox.poll_enqueue(&mut noop, |(), frames| {
+            let after_exit = outbox.poll_enqueue(&mut noop, None, |(), frames| {
                 encodes += 1;
                 frames.extend_from_slice(b"rejected-after-exit");
                 Ok(())
@@ -907,7 +924,7 @@ mod tests {
 
             let mut noop = Context::from_waker(Waker::noop());
             let mut encodes = 0usize;
-            let res = outbox.poll_enqueue(&mut noop, |(), frames| {
+            let res = outbox.poll_enqueue(&mut noop, None, |(), frames| {
                 encodes += 1;
                 frames.extend_from_slice(b"never-sent");
                 Ok(())
@@ -935,7 +952,7 @@ mod tests {
             let mut sender_cx = Context::from_waker(&waker);
             assert!(
                 outbox
-                    .poll_enqueue(&mut sender_cx, |(), frames| {
+                    .poll_enqueue(&mut sender_cx, None, |(), frames| {
                         frames.extend_from_slice(b"blocked");
                         Ok(())
                     })
@@ -953,7 +970,7 @@ mod tests {
                 wake.0.load(Ordering::Relaxed) >= 1,
                 "parked sender must be woken when owner stops writer"
             );
-            let retry = outbox.poll_enqueue(&mut sender_cx, |(), frames| {
+            let retry = outbox.poll_enqueue(&mut sender_cx, None, |(), frames| {
                 frames.extend_from_slice(b"blocked");
                 Ok(())
             });
@@ -981,7 +998,7 @@ mod tests {
                 .expect("writer exit signal dropped");
 
             let mut noop = Context::from_waker(Waker::noop());
-            let err = match outbox.poll_enqueue(&mut noop, |(), frames| {
+            let err = match outbox.poll_enqueue(&mut noop, None, |(), frames| {
                 frames.extend_from_slice(b"after-err");
                 Ok(())
             }) {
@@ -1013,28 +1030,31 @@ mod tests {
             for _ in 0..2 {
                 assert!(
                     outbox
-                        .poll_enqueue(&mut live_cx, |(), frames| {
+                        .poll_enqueue(&mut live_cx, None, |(), frames| {
                             frames.extend_from_slice(b"live");
                             Ok(())
                         })
                         .is_pending()
                 );
             }
-            assert_eq!(lock(&outbox.inner).senders.len(), 2);
+            // This test's two handles, and the table's one for both polls.
+            assert_eq!(Arc::strong_count(&live_wake), 3);
 
+            let mut abandoned = Vec::new();
             for _ in 0..4 {
-                let cancelled = Waker::from(Arc::new(CountingWake(AtomicUsize::new(0))));
+                abandoned.push(Arc::new(CountingWake(AtomicUsize::new(0))));
+                let cancelled = Waker::from(abandoned.last().unwrap().clone());
                 let mut cancel_cx = Context::from_waker(&cancelled);
                 assert!(
                     outbox
-                        .poll_enqueue(&mut cancel_cx, |(), frames| {
+                        .poll_enqueue(&mut cancel_cx, None, |(), frames| {
                             frames.extend_from_slice(b"dropped");
                             Ok(())
                         })
                         .is_pending()
                 );
             }
-            assert_eq!(lock(&outbox.inner).senders.len(), 6);
+            assert!(abandoned.iter().all(|held| Arc::strong_count(held) == 2));
 
             // Unblock writer so it takes the queued batch; all waiters (including cancelled ones) clear.
             {
@@ -1051,9 +1071,8 @@ mod tests {
             })
             .await
             .expect("live sender was not woken on batch take");
-            assert_eq!(
-                lock(&outbox.inner).senders.len(),
-                0,
+            assert!(
+                abandoned.iter().all(|held| Arc::strong_count(held) == 1),
                 "cancelled waiters must be cleared on batch take and not accumulate across batches"
             );
         }
@@ -1066,21 +1085,25 @@ mod tests {
             seed_and_park(&outbox, &parked).await;
             fill_to_full(&outbox);
 
+            let mut abandoned = Vec::new();
             for _ in 0..3 {
-                let cancelled = Waker::from(Arc::new(CountingWake(AtomicUsize::new(0))));
+                abandoned.push(Arc::new(CountingWake(AtomicUsize::new(0))));
+                let cancelled = Waker::from(abandoned.last().unwrap().clone());
                 let mut cancel_cx = Context::from_waker(&cancelled);
                 assert!(
                     outbox
-                        .poll_enqueue(&mut cancel_cx, |(), frames| {
+                        .poll_enqueue(&mut cancel_cx, None, |(), frames| {
                             frames.extend_from_slice(b"dropped");
                             Ok(())
                         })
                         .is_pending()
                 );
             }
-            assert_eq!(lock(&outbox.inner).senders.len(), 4);
+            assert!(abandoned.iter().all(|held| Arc::strong_count(held) == 2));
             outbox.close();
-            assert_eq!(lock(&outbox.inner).senders.len(), 0);
+            assert!(abandoned.iter().all(|held| {
+                held.0.load(Ordering::Relaxed) == 1 && Arc::strong_count(held) == 1
+            }));
         }
     }
 }

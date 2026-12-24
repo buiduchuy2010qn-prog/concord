@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use concord_common::Tasks;
 use concord_common::sync::lock;
+use concord_common::waiters::{Ticket, Waiters};
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
 use rand::RngExt;
@@ -40,7 +41,7 @@ struct HopSockets {
     current: Arc<dyn AsyncUdpSocket>,
     prev: Option<Arc<dyn AsyncUdpSocket>>,
     recv_waker: Option<Waker>,
-    write_wakers: Vec<Waker>,
+    write_wakers: Waiters,
 }
 
 struct HopShared {
@@ -77,7 +78,7 @@ impl HopState {
                 current: initial,
                 prev: None,
                 recv_waker: None,
-                write_wakers: Vec::new(),
+                write_wakers: Waiters::default(),
             }),
         });
         let task = tasks.spawn(hop_loop(Arc::downgrade(&shared), hop, opener));
@@ -120,7 +121,7 @@ fn rotate_hop(shared: &HopShared, port: u16, opener: Option<&SocketOpener>) {
         let prev = std::mem::replace(&mut state.current, next_socket);
         let old_prev = state.prev.replace(prev);
         let recv_waker = state.recv_waker.take();
-        let write_wakers = std::mem::take(&mut state.write_wakers);
+        let write_wakers = state.write_wakers.take();
         (old_prev, recv_waker, write_wakers)
     };
     drop(old_prev);
@@ -135,6 +136,7 @@ fn rotate_hop(shared: &HopShared, port: u16, opener: Option<&SocketOpener>) {
 struct HopPoller {
     shared: Arc<HopShared>,
     cached: Option<(u64, Pin<Box<dyn UdpPoller>>)>,
+    ticket: Ticket,
 }
 
 impl fmt::Debug for HopPoller {
@@ -169,13 +171,13 @@ impl UdpPoller for HopPoller {
                     return Poll::Ready(result);
                 }
                 Poll::Pending => {
-                    let mut state = lock(&this.shared.sockets);
+                    let state = lock(&this.shared.sockets);
                     if state.generation != epoch {
                         continue;
                     }
-                    if !state.write_wakers.iter().any(|w| w.will_wake(cx.waker())) {
-                        state.write_wakers.push(cx.waker().clone());
-                    }
+                    state
+                        .write_wakers
+                        .register(Some(&mut this.ticket), cx.waker());
                     return Poll::Pending;
                 }
             }
@@ -524,6 +526,7 @@ impl AsyncUdpSocket for WrappedSocket {
             SocketTransport::Hopping(hop) => Box::pin(HopPoller {
                 shared: hop.shared.clone(),
                 cached: None,
+                ticket: Ticket::default(),
             }),
         }
     }
@@ -991,6 +994,75 @@ mod tests {
         fn poller_creates(&self) -> usize {
             self.poller_creates.load(Ordering::SeqCst)
         }
+    }
+
+    #[derive(Debug)]
+    struct FullSocket;
+
+    #[derive(Debug)]
+    struct FullPoller;
+
+    impl UdpPoller for FullPoller {
+        fn poll_writable(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncUdpSocket for FullSocket {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+            Box::pin(FullPoller)
+        }
+
+        fn try_send(&self, _transmit: &Transmit<'_>) -> io::Result<()> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+
+        fn poll_recv(
+            &self,
+            _cx: &mut Context<'_>,
+            _bufs: &mut [IoSliceMut<'_>],
+            _meta: &mut [RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(SocketAddr::from(([127, 0, 0, 1], 1)))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_hop_poller_withdraws_its_waiter() {
+        struct Unwoken;
+        #[allow(
+            clippy::manual_noop_waker,
+            reason = "the test counts who holds the waker"
+        )]
+        impl std::task::Wake for Unwoken {
+            fn wake(self: Arc<Self>) {}
+        }
+
+        let hop = Hop {
+            ports: vec![1],
+            min: Duration::from_secs(3600),
+            max: Duration::from_secs(3600),
+        };
+        let socket = WrappedSocket::new(
+            Arc::new(FullSocket),
+            Obfs::None,
+            Some((1, hop, None)),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        );
+        let mut poller = socket.clone().create_io_poller();
+        let waiter = Arc::new(Unwoken);
+        let waker = Waker::from(waiter.clone());
+        let polled = poller
+            .as_mut()
+            .poll_writable(&mut Context::from_waker(&waker));
+        assert!(polled.is_pending());
+        assert!(Arc::strong_count(&waiter) > 2);
+        drop((poller, waker));
+        assert_eq!(Arc::strong_count(&waiter), 1);
     }
 
     #[derive(Debug)]

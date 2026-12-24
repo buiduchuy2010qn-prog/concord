@@ -11,6 +11,7 @@ pub type SendFuture<'a> = Pin<Box<dyn Future<Output = io::Result<()>> + Send + '
 
 use crate::addr::Address;
 use crate::sync::lock;
+use crate::waiters::{Ticket, send_future};
 
 /// What one task poll can release at once: a UDP drain or a tunnel send round, 64 datagrams.
 const SLAB_LIMIT: usize = 64;
@@ -220,8 +221,24 @@ pub trait PacketSession: Send + Sync {
         dst: &Address,
     ) -> Poll<io::Result<()>>;
 
+    /// One attempt of [`poll_send`](Self::poll_send). A session that shares what a send waits
+    /// on registers with `ticket`, so that dropping the ticket withdraws the waker. A session
+    /// over another one passes `ticket` on and frames `pkt` anew on every attempt: a wire form
+    /// kept across `Pending` can expire.
+    fn poll_send_with(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
+        pkt: &mut PacketBuf,
+        dst: &Address,
+    ) -> Poll<io::Result<()>> {
+        let _ = ticket;
+        self.poll_send(cx, pkt, dst)
+    }
+
+    /// [`poll_send`](Self::poll_send) as a future that owns its ticket.
     fn send<'a>(&'a self, pkt: &'a mut PacketBuf, dst: &'a Address) -> SendFuture<'a> {
-        Box::pin(poll_fn(move |cx| self.poll_send(cx, pkt, dst)))
+        send_future(move |cx, ticket| self.poll_send_with(cx, ticket, pkt, dst))
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>>;

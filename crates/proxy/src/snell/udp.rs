@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 
 use bytes::BytesMut;
+use concord_common::waiters::Ticket;
 use concord_common::{Address, BoxRead, BoxStream, PacketBuf, PacketSession, Tasks};
 use tokio::io::{AsyncRead, ReadBuf};
 
@@ -301,7 +302,17 @@ impl<E: Encode, D: Decode> PacketSession for SnellPackets<E, D> {
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {
-        self.outbox.poll_enqueue(cx, |writer, frames| {
+        self.poll_send_with(cx, None, pkt, dst)
+    }
+
+    fn poll_send_with(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
+        pkt: &mut PacketBuf,
+        dst: &Address,
+    ) -> Poll<io::Result<()>> {
+        self.outbox.poll_enqueue(cx, ticket, |writer, frames| {
             writer.scratch.clear();
             match self.role {
                 #[cfg(feature = "server")]
@@ -477,6 +488,25 @@ mod tests {
             plain.clear();
         }
         out
+    }
+
+    #[tokio::test]
+    async fn a_dropped_send_withdraws_its_waiter() {
+        let state = Arc::new(Mutex::new(WriteGateState {
+            open: false,
+            fail: false,
+            written: Vec::new(),
+            waker: None,
+            exited: None,
+        }));
+        let session = SnellPackets::new(
+            Box::new(WriteGate(state)),
+            Scheme::V4,
+            b"psk",
+            Sealer::new(Scheme::V4, b"psk"),
+            &crate::testing::test_tasks(),
+        );
+        crate::testing::assert_a_dropped_send_withdraws(&session, &Address::new("1.1.1.1", 53));
     }
 
     #[tokio::test]

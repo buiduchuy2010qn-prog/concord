@@ -77,7 +77,7 @@ async fn over_udp(
     let mut pending = Vec::new();
     for rtype in types {
         let (id, wire) = query(host, *rtype)?;
-        poll_fn(|cx| port.poll_send_to(cx, &wire, server.addr)).await?;
+        port.send_to(&wire, server.addr).await?;
         pending.push((id, *rtype));
     }
     let mut done = Vec::new();

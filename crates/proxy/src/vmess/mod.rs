@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
+use concord_common::waiters::Ticket;
 use concord_common::{
     Address, BoxStream, DialCx, Outbound, OutboundInfo, OutboundKind, PacketBuf, PacketSession,
     Tasks,
@@ -149,7 +150,17 @@ impl PacketSession for VmessPackets {
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {
-        self.outbox.poll_enqueue(cx, |writer, frames| {
+        self.poll_send_with(cx, None, pkt, dst)
+    }
+
+    fn poll_send_with(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
+        pkt: &mut PacketBuf,
+        dst: &Address,
+    ) -> Poll<io::Result<()>> {
+        self.outbox.poll_enqueue(cx, ticket, |writer, frames| {
             let addr_len = match &self.mode {
                 VmessPacketMode::PacketAddr => PACKET_ADDR.len(dst),
                 VmessPacketMode::Fixed(remote) if dst != remote => {
@@ -396,6 +407,34 @@ mod tests {
             out.push((addr, chunk[used..].to_vec()));
         }
         out
+    }
+
+    #[tokio::test]
+    async fn a_dropped_send_withdraws_its_waiter() {
+        let state = Arc::new(Mutex::new(WriteGateState {
+            open: false,
+            fail: false,
+            written: Vec::new(),
+            waker: None,
+            exited: None,
+        }));
+        let cfg = Arc::new(VmessCfg::new(
+            "00000000-0000-0000-0000-000000000001",
+            0,
+            Security::None,
+            RequestOptions::default(),
+            Arc::new(std::time::SystemTime::now),
+        ));
+        let dst = Address::new("1.1.1.1", 53);
+        let stream = BoxedVmess::new(
+            Box::new(WriteGate(state)),
+            cfg,
+            RequestTarget::Udp(dst.clone()),
+        )
+        .unwrap();
+        let tasks = crate::testing::test_tasks();
+        let session = VmessPackets::new(stream, VmessPacketMode::PacketAddr, &tasks);
+        crate::testing::assert_a_dropped_send_withdraws(&session, &dst);
     }
 
     #[tokio::test]

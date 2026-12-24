@@ -96,12 +96,8 @@ async fn masque_initial_path_mtu_drops_large_udp_without_shrinking_the_ip_stack(
     let tunnel = Tunnel::connect(&config, &cx).await.unwrap();
     let port = tunnel.stack.bind_udp().unwrap();
     let target = "10.8.0.1:7".parse().unwrap();
-    poll_fn(|cx| port.poll_send_to(cx, &[42; 1200], target))
-        .await
-        .unwrap();
-    poll_fn(|cx| port.poll_send_to(cx, b"after-large", target))
-        .await
-        .unwrap();
+    port.send_to(&[42; 1200], target).await.unwrap();
+    port.send_to(b"after-large", target).await.unwrap();
     let mut reply = [0; 1600];
     let (len, _) = tokio::time::timeout(
         Duration::from_secs(2),
@@ -535,9 +531,7 @@ async fn masque_send_h3_answers_an_oversized_packet_with_the_clients_datagram_li
     let port = local.bind_udp().unwrap();
     for target in ["10.9.0.1:7", "[fd09::1]:7"] {
         let target: SocketAddr = target.parse().unwrap();
-        poll_fn(|cx| port.poll_send_to(cx, &[42; 1400], target))
-            .await
-            .unwrap();
+        port.send_to(&[42; 1400], target).await.unwrap();
         let too_big = tokio::time::timeout(Duration::from_secs(2), injected.recv())
             .await
             .unwrap()
@@ -609,9 +603,7 @@ async fn masque_send_h3_answers_a_datagram_quinn_refuses_after_the_limit_admitte
             header + ip_header + 8 + payload.len() <= limit,
             "limit {limit}"
         );
-        poll_fn(|cx| port.poll_send_to(cx, &payload, target))
-            .await
-            .unwrap();
+        port.send_to(&payload, target).await.unwrap();
         let too_big = tokio::time::timeout(Duration::from_secs(2), injected.recv())
             .await
             .expect("the refused datagram got no Packet Too Big")

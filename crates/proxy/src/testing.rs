@@ -729,3 +729,36 @@ pub(crate) async fn gun_window4_client(
     drop(warmup);
     gun
 }
+
+/// Fills `session` until it takes no more, then drops a send that waits and checks that
+/// nothing still holds its waker. Nothing here yields, so no task drains the session.
+#[cfg(test)]
+pub(crate) fn assert_a_dropped_send_withdraws(session: &dyn PacketSession, dst: &Address) {
+    struct Unwoken;
+    #[allow(
+        clippy::manual_noop_waker,
+        reason = "the test counts who holds the waker"
+    )]
+    impl std::task::Wake for Unwoken {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    let cx = &mut Context::from_waker(std::task::Waker::noop());
+    let full = (0..4096).any(|_| {
+        let mut pkt = PacketBuf::from_slice(&[0; 1024]);
+        session.poll_send(cx, &mut pkt, dst).is_pending()
+    });
+    assert!(full, "the session never made a send wait");
+    let waiter = Arc::new(Unwoken);
+    let waker = std::task::Waker::from(waiter.clone());
+    let mut pkt = PacketBuf::from_slice(b"waits");
+    let mut send = session.send(&mut pkt, dst);
+    let polled = send.as_mut().poll(&mut Context::from_waker(&waker));
+    assert!(polled.is_pending());
+    assert!(
+        Arc::strong_count(&waiter) > 2,
+        "nothing registered the waker"
+    );
+    drop((send, waker));
+    assert_eq!(Arc::strong_count(&waiter), 1);
+}

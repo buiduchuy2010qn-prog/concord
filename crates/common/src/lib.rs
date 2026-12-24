@@ -16,6 +16,8 @@ pub mod redirect;
 pub mod sync;
 mod timing;
 pub mod tls_wire;
+#[cfg(feature = "io")]
+pub mod waiters;
 pub mod xhttp;
 
 #[cfg(feature = "io")]

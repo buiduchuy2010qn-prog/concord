@@ -496,6 +496,24 @@ impl PacketSession for MeteredSession {
         Poll::Ready(sent)
     }
 
+    fn send<'a>(
+        &'a self,
+        pkt: &'a mut PacketBuf,
+        dst: &'a Address,
+    ) -> concord_common::SendFuture<'a> {
+        Box::pin(async move {
+            let bytes = pkt.len() as u64;
+            let dst = if *dst == self.aimed.0 {
+                &self.aimed.1
+            } else {
+                dst
+            };
+            self.inner.send(pkt, dst).await?;
+            self.registration.tracked().uploaded(bytes);
+            Ok(())
+        })
+    }
+
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>> {
         let received = ready!(self.inner.poll_recv(cx, buf));
         if received.is_ok() {
@@ -743,6 +761,97 @@ mod tests {
             _hint: &Address,
         ) -> io::Result<Arc<dyn PacketSession>> {
             Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    /// Keeps the waker of a polled send, and none for a send future.
+    #[derive(Default)]
+    struct Kept(std::sync::Mutex<Vec<std::task::Waker>>);
+
+    impl PacketSession for Kept {
+        fn poll_send(
+            &self,
+            cx: &mut Context<'_>,
+            _pkt: &mut PacketBuf,
+            _dst: &Address,
+        ) -> Poll<io::Result<()>> {
+            concord_common::sync::lock(&self.0).push(cx.waker().clone());
+            Poll::Pending
+        }
+
+        fn send<'a>(
+            &'a self,
+            _pkt: &'a mut PacketBuf,
+            _dst: &'a Address,
+        ) -> concord_common::SendFuture<'a> {
+            let mut held = Vec::new();
+            Box::pin(std::future::poll_fn(move |cx| {
+                held.push(cx.waker().clone());
+                Poll::Pending
+            }))
+        }
+
+        fn poll_recv(
+            &self,
+            _cx: &mut Context<'_>,
+            _buf: &mut PacketBuf,
+        ) -> Poll<io::Result<Address>> {
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_send_withdraws_its_waiter_through_the_meter() {
+        struct Unwoken;
+        #[allow(
+            clippy::manual_noop_waker,
+            reason = "the test counts who holds the waker"
+        )]
+        impl std::task::Wake for Unwoken {
+            fn wake(self: Arc<Self>) {}
+        }
+
+        let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
+        let socket = Address::new("192.0.2.1", 53);
+        let named = Address::new("example.com", 53);
+        for (aimed, dst) in [
+            (socket.clone(), socket.clone()),
+            (named.clone(), named.clone()),
+            (socket, named),
+        ] {
+            let state = FlowState::new(FlowMeta {
+                dscp: 0,
+                network: Network::Udp,
+                inbound: InboundInfo::new(InboundKind::Inner),
+                src: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+                dst: aimed.clone(),
+            });
+            let record = Arc::new(concord_common::ConnRecord::new(
+                state.conn_meta(String::new()),
+                Box::new([]),
+                Box::new([]),
+                Arc::from(""),
+                Arc::from(""),
+                false,
+                0,
+            ));
+            let session = MeteredSession {
+                inner: Arc::new(Kept::default()),
+                registration: table.register(record, 0),
+                aimed: (aimed.clone(), aimed),
+            };
+            let waiter = Arc::new(Unwoken);
+            let waker = std::task::Waker::from(waiter.clone());
+            let mut pkt = PacketBuf::from_slice(b"waits");
+            let mut send = session.send(&mut pkt, &dst);
+            assert!(
+                send.as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            assert!(Arc::strong_count(&waiter) > 2);
+            drop((send, waker));
+            assert_eq!(Arc::strong_count(&waiter), 1);
         }
     }
 

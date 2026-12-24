@@ -1,11 +1,13 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use concord_common::addr::unmap;
+use concord_common::packet::SendFuture;
 use concord_common::sync::lock;
+use concord_common::waiters::{Ticket, Waiters, send_future};
 use concord_common::{
     Address, FlowHandler, InboundInfo, InboundKind, PacketBuf, UdpAssoc, UdpFlow, UdpPayload,
     UdpReply, next_conn,
@@ -25,7 +27,7 @@ use crate::socks5::{
     REP_NOT_ALLOWED, UdpBindTarget, Writer, addr_len, decode_udp, write_addr,
 };
 use crate::spec::{Authenticated, Policy};
-use crate::udp::{DRAIN_BATCH, poll_try_send, queue_waker, wake_all};
+use crate::udp::{DRAIN_BATCH, poll_try_send};
 
 pub(crate) const ASSOC_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) const MAX_ASSOCS: usize = 16_384;
@@ -81,7 +83,7 @@ fn open_assoc(handler: Arc<dyn FlowHandler>) -> Arc<dyn UdpAssoc> {
 struct RelayOut {
     socket: Weak<UdpSocket>,
     deadline: Mutex<Instant>,
-    waiters: Mutex<Vec<Waker>>,
+    waiters: Waiters,
     want_write: Notify,
     tunnel_assoc: Arc<dyn UdpAssoc>,
 }
@@ -95,7 +97,7 @@ impl RelayOut {
         Arc::new(Self {
             socket: Arc::downgrade(socket),
             deadline: Mutex::new(idle_deadline()),
-            waiters: Mutex::new(Vec::new()),
+            waiters: Waiters::default(),
             want_write: Notify::new(),
             tunnel_assoc,
         })
@@ -106,7 +108,7 @@ impl RelayOut {
     fn stop(&self) {
         *lock(&self.deadline) = Instant::now();
         self.tunnel_assoc.close();
-        wake_all(&self.waiters);
+        self.waiters.wake_all();
     }
 
     async fn idle_expired(&self) {
@@ -134,6 +136,7 @@ impl RelayOut {
     fn poll_send(
         &self,
         cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
         data: &[u8],
         target: SocketAddr,
     ) -> Poll<io::Result<()>> {
@@ -145,7 +148,7 @@ impl RelayOut {
         };
         let mut notify_writer = false;
         let poll = poll_try_send(socket.try_send_to(data, target), || {
-            notify_writer = queue_waker(&mut lock(&self.waiters), cx.waker());
+            notify_writer = self.waiters.register(ticket, cx.waker());
         });
         if matches!(poll, Poll::Ready(Ok(()))) {
             *deadline = idle_deadline();
@@ -160,11 +163,11 @@ impl RelayOut {
 
     async fn drive_writable(&self, socket: &UdpSocket) {
         loop {
-            while lock(&self.waiters).is_empty() {
+            while !self.waiters.awaited() {
                 self.want_write.notified().await;
             }
             let _ = socket.writable().await;
-            wake_all(&self.waiters);
+            self.waiters.wake_all();
             consume_budget().await;
         }
     }
@@ -182,6 +185,22 @@ impl UdpReply for SocksUdpReply {
         payload: &[u8],
         from: &Address,
     ) -> Poll<io::Result<()>> {
+        self.poll_with(cx, None, payload, from)
+    }
+
+    fn write_back<'a>(&'a self, payload: &'a [u8], from: &'a Address) -> SendFuture<'a> {
+        send_future(move |cx, ticket| self.poll_with(cx, ticket, payload, from))
+    }
+}
+
+impl SocksUdpReply {
+    fn poll_with(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
+        payload: &[u8],
+        from: &Address,
+    ) -> Poll<io::Result<()>> {
         let Some(out) = self.out.upgrade() else {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         };
@@ -194,7 +213,7 @@ impl UdpReply for SocksUdpReply {
         let mut writer = Writer::new(packet.prepend(header));
         writer.put(&[0, 0, 0]);
         write_addr(&mut writer, from);
-        out.poll_send(cx, packet.as_slice(), self.client)
+        out.poll_send(cx, ticket, packet.as_slice(), self.client)
     }
 }
 
@@ -486,6 +505,7 @@ mod tests {
     use std::error::Error as _;
     use std::future::poll_fn;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::task::Waker;
 
     use concord_common::Tasks;
     use tokio::io::AsyncWriteExt;
@@ -851,6 +871,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_dropped_write_back_withdraws_its_waiter() {
+        struct Unwoken;
+        #[allow(
+            clippy::manual_noop_waker,
+            reason = "the test counts who holds the waker"
+        )]
+        impl std::task::Wake for Unwoken {
+            fn wake(self: Arc<Self>) {}
+        }
+
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let out = RelayOut::new(&socket, open_assoc(Arc::new(Capture::default())));
+        let reply = SocksUdpReply {
+            out: Arc::downgrade(&out),
+            client: "127.0.0.1:9".parse().unwrap(),
+        };
+        socket.writable().await.unwrap();
+        let _ = socket.try_io(tokio::io::Interest::WRITABLE, || {
+            Err::<(), _>(io::ErrorKind::WouldBlock.into())
+        });
+        let waiter = Arc::new(Unwoken);
+        let waker = Waker::from(waiter.clone());
+        let from = reply_source();
+        let mut write = reply.write_back(b"reply", &from);
+        let polled = write.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(polled.is_pending());
+        assert!(Arc::strong_count(&waiter) > 2);
+        drop((write, waker));
+        assert_eq!(Arc::strong_count(&waiter), 1);
+    }
+
+    #[tokio::test]
     async fn relay_out_stop_refuses_sends_before_it_closes_the_tunnel_assoc() {
         struct OrderProbe {
             close_calls: AtomicUsize,
@@ -872,7 +924,7 @@ mod tests {
                 let cx = &mut Context::from_waker(Waker::noop());
                 let target = "127.0.0.1:53".parse().unwrap();
                 assert!(matches!(
-                    out.poll_send(cx, b"late", target),
+                    out.poll_send(cx, None, b"late", target),
                     Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::BrokenPipe
                 ));
             }

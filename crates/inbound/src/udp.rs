@@ -1,12 +1,13 @@
 use std::io;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use concord_common::Tasks;
+use concord_common::packet::SendFuture;
 use concord_common::serve::{DatagramSeal, DatagramService, HeldUdp};
-use concord_common::sync::lock;
+use concord_common::waiters::{Ticket, Waiters, send_future};
 use concord_common::{Address, InboundInfo, InboundKind, PacketBuf, UdpFlow, UdpPayload, UdpReply};
 use tokio::task::coop::consume_budget;
 use tokio_util::sync::CancellationToken;
@@ -31,26 +32,13 @@ pub(crate) fn poll_try_send(
     }
 }
 
-pub(crate) fn queue_waker(waiters: &mut Vec<Waker>, waker: &Waker) -> bool {
-    let first = waiters.is_empty();
-    if !waiters.iter().any(|queued| queued.will_wake(waker)) {
-        waiters.push(waker.clone());
-    }
-    first
-}
-
-pub(crate) fn wake_all(waiters: &Mutex<Vec<Waker>>) {
-    let woken = std::mem::take(&mut *lock(waiters));
-    woken.into_iter().for_each(Waker::wake);
-}
-
 /// The one UDP socket of a listener. Many flows write back through it, and a
 /// tokio socket keeps only the latest waker per direction, so a send that would
 /// block parks its waker here and a single task wakes them all.
 pub(crate) struct UdpOut {
     socket: HeldUdp,
     v6: bool,
-    waiters: Mutex<Vec<Waker>>,
+    waiters: Waiters,
     tasks: Tasks,
 }
 
@@ -63,7 +51,7 @@ impl UdpOut {
         Arc::new(UdpOut {
             socket,
             v6,
-            waiters: Mutex::new(Vec::new()),
+            waiters: Waiters::default(),
             tasks,
         })
     }
@@ -71,6 +59,7 @@ impl UdpOut {
     fn poll_send(
         self: &Arc<Self>,
         cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
         data: &[u8],
         target: SocketAddr,
     ) -> Poll<io::Result<()>> {
@@ -81,17 +70,16 @@ impl UdpOut {
             (_, target) => target,
         };
         poll_try_send(self.socket.socket().try_send_to(data, target), || {
-            self.park(cx.waker());
+            self.park(ticket, cx.waker());
         })
     }
 
-    fn park(self: &Arc<Self>, waker: &Waker) {
-        let first = queue_waker(&mut lock(&self.waiters), waker);
-        if first {
+    fn park(self: &Arc<Self>, ticket: Option<&mut Ticket>, waker: &Waker) {
+        if self.waiters.register(ticket, waker) {
             let out = self.clone();
             self.tasks.spawn(async move {
                 let _ = out.socket.socket().writable().await;
-                wake_all(&out.waiters);
+                out.waiters.wake_all();
             });
         }
     }
@@ -99,7 +87,7 @@ impl UdpOut {
 
 impl Drop for UdpOut {
     fn drop(&mut self) {
-        wake_all(&self.waiters);
+        self.waiters.wake_all();
     }
 }
 
@@ -109,6 +97,20 @@ struct RawReply {
     client: SocketAddr,
 }
 
+impl RawReply {
+    fn poll_with(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
+        payload: &[u8],
+    ) -> Poll<io::Result<()>> {
+        let Some(out) = self.out.upgrade() else {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        };
+        out.poll_send(cx, ticket, payload, self.client)
+    }
+}
+
 impl UdpReply for RawReply {
     fn poll_write_back(
         &self,
@@ -116,10 +118,11 @@ impl UdpReply for RawReply {
         payload: &[u8],
         _from: &Address,
     ) -> Poll<io::Result<()>> {
-        let Some(out) = self.out.upgrade() else {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        };
-        out.poll_send(cx, payload, self.client)
+        self.poll_with(cx, None, payload)
+    }
+
+    fn write_back<'a>(&'a self, payload: &'a [u8], _from: &'a Address) -> SendFuture<'a> {
+        send_future(move |cx, ticket| self.poll_with(cx, ticket, payload))
     }
 }
 
@@ -129,10 +132,11 @@ struct SealedReply {
     seal: Arc<dyn DatagramSeal>,
 }
 
-impl UdpReply for SealedReply {
-    fn poll_write_back(
+impl SealedReply {
+    fn poll_with(
         &self,
         cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
         payload: &[u8],
         from: &Address,
     ) -> Poll<io::Result<()>> {
@@ -140,9 +144,24 @@ impl UdpReply for SealedReply {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         };
         match self.seal.seal(payload, from) {
-            Ok(packet) => out.poll_send(cx, packet.as_slice(), self.client),
+            Ok(packet) => out.poll_send(cx, ticket, packet.as_slice(), self.client),
             Err(err) => Poll::Ready(Err(err)),
         }
+    }
+}
+
+impl UdpReply for SealedReply {
+    fn poll_write_back(
+        &self,
+        cx: &mut Context<'_>,
+        payload: &[u8],
+        from: &Address,
+    ) -> Poll<io::Result<()>> {
+        self.poll_with(cx, None, payload, from)
+    }
+
+    fn write_back<'a>(&'a self, payload: &'a [u8], from: &'a Address) -> SendFuture<'a> {
+        send_future(move |cx, ticket| self.poll_with(cx, ticket, payload, from))
     }
 }
 
@@ -267,9 +286,11 @@ fn deliver(
     reason = "test sockets bind loopback directly"
 )]
 mod tests {
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::Wake;
 
+    use concord_common::sync::lock;
     use tokio::net::UdpSocket;
 
     use super::*;
@@ -299,7 +320,7 @@ mod tests {
         let stop = CancellationToken::new();
         let out = UdpOut::new(socket, Tasks::current(Default::default(), stop.clone()));
         let woken = Arc::new(Counter::default());
-        out.park(&Waker::from(woken.clone()));
+        out.park(None, &Waker::from(woken.clone()));
         drop(out);
         assert!(futures_util::poll!(&mut released).is_pending());
         stop.cancel();
@@ -403,14 +424,53 @@ mod tests {
         );
     }
 
+    struct Plain;
+
+    impl DatagramSeal for Plain {
+        fn seal(&self, payload: &[u8], _from: &Address) -> io::Result<PacketBuf> {
+            Ok(PacketBuf::from_slice(payload))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_write_back_withdraws_its_waiter() {
+        let out = out().await;
+        let socket = out.socket.socket();
+        socket.writable().await.unwrap();
+        let _ = socket.try_io(tokio::io::Interest::WRITABLE, || {
+            Err::<(), _>(io::ErrorKind::WouldBlock.into())
+        });
+        let client: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let from = Address::Socket(client);
+        let raw = RawReply {
+            out: Arc::downgrade(&out),
+            client,
+        };
+        let sealed = SealedReply {
+            out: Arc::downgrade(&out),
+            client,
+            seal: Arc::new(Plain),
+        };
+        for reply in [&raw as &dyn UdpReply, &sealed] {
+            let waiter = Arc::new(Counter::default());
+            let waker = Waker::from(waiter.clone());
+            let mut write = reply.write_back(b"reply", &from);
+            let polled = write.as_mut().poll(&mut Context::from_waker(&waker));
+            assert!(polled.is_pending());
+            assert!(Arc::strong_count(&waiter) > 2);
+            drop((write, waker));
+            assert_eq!(Arc::strong_count(&waiter), 1);
+        }
+    }
+
     #[tokio::test]
     async fn every_parked_sender_is_woken_once_the_socket_is_writable() {
         let out = out().await;
         let (first, second) = (Arc::new(Counter::default()), Arc::new(Counter::default()));
         let (first_waker, second_waker) = (Waker::from(first.clone()), Waker::from(second.clone()));
-        out.park(&first_waker);
-        out.park(&first_waker);
-        out.park(&second_waker);
+        out.park(None, &first_waker);
+        out.park(None, &first_waker);
+        out.park(None, &second_waker);
         for _ in 0..100 {
             if first.0.load(Ordering::SeqCst) > 0 && second.0.load(Ordering::SeqCst) > 0 {
                 break;
@@ -419,7 +479,7 @@ mod tests {
         }
         assert_eq!(first.0.load(Ordering::SeqCst), 1);
         assert_eq!(second.0.load(Ordering::SeqCst), 1);
-        assert!(lock(&out.waiters).is_empty());
+        assert!(!out.waiters.awaited());
     }
 
     #[tokio::test]
@@ -428,7 +488,7 @@ mod tests {
         let counter = Arc::new(Counter::default());
         let waker = Waker::from(counter.clone());
         for round in 1..=2 {
-            out.park(&waker);
+            out.park(None, &waker);
             for _ in 0..100 {
                 if counter.0.load(Ordering::SeqCst) >= round {
                     break;
@@ -437,37 +497,6 @@ mod tests {
             }
             assert_eq!(counter.0.load(Ordering::SeqCst), round);
         }
-    }
-
-    #[test]
-    fn wake_all_releases_waiters_lock_before_invoking_wakers() {
-        use std::sync::atomic::AtomicBool;
-
-        struct TryLockWaker {
-            waiters: Arc<Mutex<Vec<Waker>>>,
-            unlocked: AtomicBool,
-        }
-
-        impl Wake for TryLockWaker {
-            fn wake(self: Arc<Self>) {
-                if self.waiters.try_lock().is_ok() {
-                    self.unlocked.store(true, Ordering::SeqCst);
-                }
-            }
-        }
-
-        let waiters = Arc::new(Mutex::new(Vec::new()));
-        let probe = Arc::new(TryLockWaker {
-            waiters: waiters.clone(),
-            unlocked: AtomicBool::new(false),
-        });
-        lock(&waiters).push(Waker::from(probe.clone()));
-        wake_all(&waiters);
-        assert!(
-            probe.unlocked.load(Ordering::SeqCst),
-            "wake_all must release waiters lock before invoking Waker::wake"
-        );
-        assert!(lock(&waiters).is_empty());
     }
 
     #[tokio::test]
