@@ -359,6 +359,35 @@ async fn dial_plain(
     }
 }
 
+/// One attempt through `decision`'s leaf without mutating `flow`, returning any direct IP reached.
+pub(crate) async fn dial_once_detached(
+    runtime: &Runtime,
+    flow: &FlowState,
+    decision: &mut Decision,
+    dst: &Address,
+    deadline: Instant,
+) -> io::Result<(BoxStream, Option<std::net::IpAddr>)> {
+    let attempt = async {
+        let prepared = prepare(runtime, flow, decision, dst.clone()).await?;
+        let reached = OnceLock::new();
+        let mut cx = prepared.dial_cx(flow, decision, deadline)?;
+        cx.reached = Some(&reached);
+        let stream = decision.leaf.connect(&cx, prepared.dst()).await?;
+        let direct_ip = decision
+            .leaf
+            .info()
+            .kind
+            .is_direct()
+            .then(|| reached.get().copied().or(prepared.dst().ip()))
+            .flatten();
+        Ok((stream, direct_ip))
+    };
+    match timeout_at(deadline, attempt).await {
+        Ok(result) => result,
+        Err(_) => Err(io::Error::from(io::ErrorKind::TimedOut)),
+    }
+}
+
 /// One attempt through `decision`'s leaf, which becomes the network's when it takes the
 /// attempt's target.
 pub(crate) async fn dial_once(
@@ -368,21 +397,11 @@ pub(crate) async fn dial_once(
     dst: &Address,
     deadline: Instant,
 ) -> io::Result<BoxStream> {
-    let attempt = async {
-        let prepared = prepare(runtime, flow, decision, dst.clone()).await?;
-        let reached = OnceLock::new();
-        let mut cx = prepared.dial_cx(flow, decision, deadline)?;
-        cx.reached = Some(&reached);
-        let stream = decision.leaf.connect(&cx, prepared.dst()).await?;
-        if decision.leaf.info().kind.is_direct() {
-            flow.dst_ip = reached.get().copied().or(prepared.dst().ip());
-        }
-        Ok(stream)
-    };
-    match timeout_at(deadline, attempt).await {
-        Ok(result) => result,
-        Err(_) => Err(io::Error::from(io::ErrorKind::TimedOut)),
+    let (stream, direct_ip) = dial_once_detached(runtime, flow, decision, dst, deadline).await?;
+    if let Some(ip) = direct_ip {
+        flow.dst_ip = Some(ip);
     }
+    Ok(stream)
 }
 
 pub(crate) fn inner_flow(dst: &Address, network: Network, proxy: Option<&str>) -> FlowState {

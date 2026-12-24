@@ -14,11 +14,15 @@ use crate::flow::FlowState;
 use crate::route::Decision;
 use crate::runtime::{Inner, Runtime};
 use crate::table::Tracked;
-use crate::tcp::{DIAL_TIMEOUT, Dialed, FailedDial, dial_once};
+use crate::tcp::{DIAL_TIMEOUT, Dialed, FailedDial, dial_once_detached};
 
 /// The first attempt plus at most four more.
 const MAX_ATTEMPTS: usize = 5;
 const TLS_RECORD: u8 = 0x16;
+/// Stagger delay before racing a second diverse-IP node in parallel when no learned RTO exists yet.
+const STAGGER_DEFAULT: Duration = Duration::from_millis(2500);
+/// Upper bound on stagger delay so a stalled primary still gets a parallel challenger before timeout.
+const STAGGER_MAX: Duration = Duration::from_secs(4);
 
 pub(crate) struct SmartMeter<'a> {
     pub tracked: &'a Arc<Tracked>,
@@ -66,11 +70,6 @@ fn attempt_deadline(started: Instant, overall: Instant, budget: Option<Duration>
         Some(budget) => overall.min(started + budget),
         None => overall,
     }
-}
-
-/// An attempt that only ran out of its own shortened budget says "slower than usual", not "broken".
-fn budget_ran_out(err: &io::Error, deadline: Instant, overall: Instant, now: Instant) -> bool {
-    err.kind() == io::ErrorKind::TimedOut && deadline < overall && now >= deadline
 }
 
 /// What a dial's failure is judged against, read as the dial begins.
@@ -190,8 +189,207 @@ impl Attempt<'_> {
     }
 }
 
-/// Dials a flow whose chain has a smart group, redialling the group's next member after a
-/// node-level failure within the same overall time.
+fn stagger_deadline(
+    started: Instant,
+    overall: Instant,
+    budget: Option<Duration>,
+    can_race: bool,
+) -> Instant {
+    if !can_race {
+        return overall;
+    }
+    let delay = budget.unwrap_or(STAGGER_DEFAULT).min(STAGGER_MAX);
+    attempt_deadline(started, overall, Some(delay))
+}
+
+fn next_smart_decision(
+    outbounds: &Outbounds,
+    base: &Decision,
+    flow: &FlowState,
+    tried: &[Arc<str>],
+) -> Option<(Decision, Arc<str>)> {
+    let (
+        Resolved::Route {
+            leaf,
+            chain,
+            provider_chain,
+            exit_group,
+            ..
+        },
+        member,
+    ) = outbounds.smart_retry(&base.chain, &flow.meta, flow.host.as_deref(), tried)?
+    else {
+        return None;
+    };
+    let mut next = base.clone();
+    next.leaf = leaf;
+    next.chain = chain;
+    next.provider_chain = provider_chain;
+    next.exit_group = exit_group;
+    Some((next, member))
+}
+
+struct AttemptMeta {
+    tap: Option<SmartFlow>,
+    started: Instant,
+    before: Before,
+}
+
+impl AttemptMeta {
+    fn start(
+        inner: &Inner,
+        outbounds: &Outbounds,
+        decision: &Decision,
+        site: Option<&Arc<str>>,
+    ) -> Self {
+        Self {
+            tap: site.and_then(|s| outbounds.smart_flow(&decision.chain, s)),
+            started: Instant::now(),
+            before: Before::now(inner, outbounds),
+        }
+    }
+
+    fn into_slow(self, decision: &Decision) -> Slow {
+        Slow {
+            chain: decision.chain.clone(),
+            kind: decision.leaf.info().kind,
+            elapsed: self.started.elapsed(),
+            before: self.before,
+        }
+    }
+}
+
+async fn run_attempt(
+    runtime: &Runtime,
+    flow: &FlowState,
+    mut decision: Decision,
+    dst: &Address,
+    deadline: Instant,
+) -> (io::Result<(BoxStream, Option<std::net::IpAddr>)>, Decision) {
+    let outcome = dial_once_detached(runtime, flow, &mut decision, dst, deadline).await;
+    (outcome, decision)
+}
+
+enum RaceOutcome {
+    Connected {
+        stream: BoxStream,
+        direct_ip: Option<std::net::IpAddr>,
+        decision: Decision,
+        tap: Option<SmartFlow>,
+        elapsed: Duration,
+    },
+    Failed {
+        decision: Decision,
+        err: io::Error,
+    },
+}
+
+struct RacePrimary<'a, F> {
+    fut: std::pin::Pin<&'a mut F>,
+    base: &'a Decision,
+    meta: AttemptMeta,
+}
+
+struct Challenger {
+    decision: Decision,
+    meta: AttemptMeta,
+}
+
+async fn race_with_challenger<F>(
+    attempt: &Attempt<'_>,
+    flow: &FlowState,
+    dst: &Address,
+    overall: Instant,
+    primary: RacePrimary<'_, F>,
+    challenger: Challenger,
+    slow: &mut Vec<Slow>,
+) -> RaceOutcome
+where
+    F: Future<Output = (io::Result<(BoxStream, Option<std::net::IpAddr>)>, Decision)>,
+{
+    let RacePrimary {
+        mut fut,
+        base: base1,
+        meta: meta1,
+    } = primary;
+    let Challenger {
+        decision: dec2,
+        meta: meta2,
+    } = challenger;
+    let mut fut2 = std::pin::pin!(run_attempt(attempt.runtime, flow, dec2, dst, overall));
+    let (res, dec, first_won) = tokio::select! {
+        (res1, dec1) = &mut fut => (res1, dec1, true),
+        (res2, dec2) = &mut fut2 => (res2, dec2, false),
+    };
+    if first_won {
+        match res {
+            Ok((stream, direct_ip)) => {
+                return RaceOutcome::Connected {
+                    stream,
+                    direct_ip,
+                    decision: dec,
+                    tap: meta1.tap,
+                    elapsed: meta1.started.elapsed(),
+                };
+            }
+            Err(err1) => {
+                attempt.report_failure(&dec, &err1, meta1.started.elapsed(), meta1.before);
+                let (res2, dec2) = fut2.await;
+                return match res2 {
+                    Ok((stream, direct_ip)) => RaceOutcome::Connected {
+                        stream,
+                        direct_ip,
+                        decision: dec2,
+                        tap: meta2.tap,
+                        elapsed: meta2.started.elapsed(),
+                    },
+                    Err(err2) => {
+                        attempt.report_failure(&dec2, &err2, meta2.started.elapsed(), meta2.before);
+                        RaceOutcome::Failed {
+                            decision: dec2,
+                            err: err2,
+                        }
+                    }
+                };
+            }
+        }
+    }
+    match res {
+        Ok((stream, direct_ip)) => {
+            slow.push(meta1.into_slow(base1));
+            RaceOutcome::Connected {
+                stream,
+                direct_ip,
+                decision: dec,
+                tap: meta2.tap,
+                elapsed: meta2.started.elapsed(),
+            }
+        }
+        Err(err2) => {
+            attempt.report_failure(&dec, &err2, meta2.started.elapsed(), meta2.before);
+            let (res1, dec1) = fut.await;
+            match res1 {
+                Ok((stream, direct_ip)) => RaceOutcome::Connected {
+                    stream,
+                    direct_ip,
+                    decision: dec1,
+                    tap: meta1.tap,
+                    elapsed: meta1.started.elapsed(),
+                },
+                Err(err1) => {
+                    attempt.report_failure(&dec1, &err1, meta1.started.elapsed(), meta1.before);
+                    RaceOutcome::Failed {
+                        decision: dec1,
+                        err: err1,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Dials a flow whose chain has a smart group, launching a parallel challenger on a diverse
+/// server when the primary exceeds its stagger threshold without aborting the primary in flight.
 pub(crate) async fn dial(
     inner: &Inner,
     runtime: &Runtime,
@@ -214,82 +412,131 @@ pub(crate) async fn dial(
     let mut attempts = 1;
     let mut slow = Vec::new();
     loop {
-        let tap = site
-            .as_ref()
-            .and_then(|site| outbounds.smart_flow(&decision.chain, site));
-        let started = Instant::now();
-        let budget = if attempts < MAX_ATTEMPTS {
-            outbounds.smart_attempt_budget(
-                &decision.chain,
-                &flow.meta,
-                flow.host.as_deref(),
-                &tried,
-            )
-        } else {
-            None
+        let meta1 = AttemptMeta::start(inner, outbounds, &decision, site.as_ref());
+        let can_race = attempts < MAX_ATTEMPTS
+            && outbounds.smart_can_race(&decision.chain, &flow.meta, flow.host.as_deref(), &tried);
+        let budget = can_race
+            .then(|| {
+                outbounds.smart_attempt_budget(
+                    &decision.chain,
+                    &flow.meta,
+                    flow.host.as_deref(),
+                    &tried,
+                )
+            })
+            .flatten();
+        let stagger_at = stagger_deadline(meta1.started, overall, budget, can_race);
+        let base_decision = decision.clone();
+        let mut fut1 = std::pin::pin!(run_attempt(runtime, flow, decision, dst, overall));
+        let solo = tokio::select! {
+            done = &mut fut1 => Some(done),
+            () = tokio::time::sleep_until(stagger_at), if stagger_at < overall => None,
         };
-        let deadline = attempt_deadline(started, overall, budget);
-        let before = Before::now(inner, outbounds);
-        let outcome = dial_once(runtime, flow, &mut decision, dst, deadline).await;
-        let elapsed = started.elapsed();
-        let err = match outcome {
-            Ok(remote) => {
+        let (last_decision, err) = match solo {
+            Some((Ok((remote, direct_ip)), dec1)) => {
+                if let Some(ip) = direct_ip {
+                    flow.dst_ip = Some(ip);
+                }
                 attempt.settle(slow, true);
-                return Ok(attempt.connected(remote, decision, tap, elapsed));
+                return Ok(attempt.connected(remote, dec1, meta1.tap, meta1.started.elapsed()));
             }
-            Err(err) => err,
+            Some((Err(err), dec1)) => {
+                attempt.report_failure(&dec1, &err, meta1.started.elapsed(), meta1.before);
+                (dec1, err)
+            }
+            None => {
+                if let Some((dec2, member2)) =
+                    next_smart_decision(outbounds, &base_decision, flow, &tried)
+                {
+                    tracing::debug!(
+                        "[{}] stagger-racing {} alongside {} --> {} (attempt {})",
+                        flow.network_name(),
+                        member2,
+                        base_decision.chain_text(),
+                        flow.remote_text(),
+                        attempts + 1
+                    );
+                    tried.push(member2);
+                    attempts += 1;
+                    let meta2 = AttemptMeta::start(inner, outbounds, &dec2, site.as_ref());
+                    match race_with_challenger(
+                        &attempt,
+                        flow,
+                        dst,
+                        overall,
+                        RacePrimary {
+                            fut: fut1.as_mut(),
+                            base: &base_decision,
+                            meta: meta1,
+                        },
+                        Challenger {
+                            decision: dec2,
+                            meta: meta2,
+                        },
+                        &mut slow,
+                    )
+                    .await
+                    {
+                        RaceOutcome::Connected {
+                            stream,
+                            direct_ip,
+                            decision: won_dec,
+                            tap,
+                            elapsed,
+                        } => {
+                            if let Some(ip) = direct_ip {
+                                flow.dst_ip = Some(ip);
+                            }
+                            attempt.settle(slow, true);
+                            return Ok(attempt.connected(stream, won_dec, tap, elapsed));
+                        }
+                        RaceOutcome::Failed { decision: dec, err } => (dec, err),
+                    }
+                } else {
+                    match fut1.await {
+                        (Ok((remote, direct_ip)), dec1) => {
+                            if let Some(ip) = direct_ip {
+                                flow.dst_ip = Some(ip);
+                            }
+                            attempt.settle(slow, true);
+                            return Ok(attempt.connected(
+                                remote,
+                                dec1,
+                                meta1.tap,
+                                meta1.started.elapsed(),
+                            ));
+                        }
+                        (Err(err), dec1) => {
+                            attempt.report_failure(
+                                &dec1,
+                                &err,
+                                meta1.started.elapsed(),
+                                meta1.before,
+                            );
+                            (dec1, err)
+                        }
+                    }
+                }
+            }
         };
 
-        let now = Instant::now();
         let can_retry =
-            attempts < MAX_ATTEMPTS && now < overall && Outbounds::smart_retryable(&err);
-        let quiet = can_retry && budget_ran_out(&err, deadline, overall, now);
-        if !quiet {
-            attempt.report_failure(&decision, &err, elapsed, before);
-        }
-        let next = if can_retry {
-            match outbounds.smart_retry(&decision.chain, &flow.meta, flow.host.as_deref(), &tried) {
-                Some((
-                    Resolved::Route {
-                        leaf,
-                        chain,
-                        provider_chain,
-                        exit_group,
-                        ..
-                    },
-                    member,
-                )) => Some((leaf, chain, provider_chain, exit_group, member)),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let Some((leaf, chain, provider_chain, exit_group, member)) = next else {
+            attempts < MAX_ATTEMPTS && Instant::now() < overall && Outbounds::smart_retryable(&err);
+        let Some((next_dec, member)) = can_retry
+            .then(|| next_smart_decision(outbounds, &last_decision, flow, &tried))
+            .flatten()
+        else {
             attempt.settle(slow, false);
-            if quiet {
-                attempt.report_failure(&decision, &err, elapsed, before);
-            }
-            return Err(FailedDial::logged(flow, decision, err));
+            return Err(FailedDial::logged(flow, last_decision, err));
         };
         tracing::debug!(
             "[{}] dial {} --> {} error: {err}, retry through {member} (attempt {})",
             flow.network_name(),
-            decision.chain_text(),
+            last_decision.chain_text(),
             flow.remote_text(),
             attempts + 1
         );
-        if quiet {
-            slow.push(Slow {
-                chain: decision.chain.clone(),
-                kind: decision.leaf.info().kind,
-                elapsed,
-                before,
-            });
-        }
-        decision.leaf = leaf;
-        decision.chain = chain;
-        decision.provider_chain = provider_chain;
-        decision.exit_group = exit_group;
+        decision = next_dec;
         tried.push(member);
         attempts += 1;
     }
@@ -361,16 +608,21 @@ mod tests {
     }
 
     #[test]
-    fn only_a_timeout_at_a_shortened_deadline_is_slow_not_broken() {
-        let now = Instant::now();
-        let overall = now + Duration::from_secs(5);
-        let timed_out = io::Error::from(io::ErrorKind::TimedOut);
-        let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
-        let early = now + Duration::from_secs(1);
-        let later = early + Duration::from_millis(1);
-        assert!(budget_ran_out(&timed_out, early, overall, later));
-        assert!(!budget_ran_out(&timed_out, overall, overall, overall));
-        assert!(!budget_ran_out(&timed_out, early, overall, now));
-        assert!(!budget_ran_out(&refused, early, overall, later));
+    fn stagger_deadline_uses_default_or_bounded_budget_when_racing() {
+        let started = Instant::now();
+        let overall = started + Duration::from_secs(5);
+        assert_eq!(stagger_deadline(started, overall, None, false), overall);
+        assert_eq!(
+            stagger_deadline(started, overall, None, true),
+            started + STAGGER_DEFAULT
+        );
+        assert_eq!(
+            stagger_deadline(started, overall, Some(Duration::from_secs(2)), true),
+            started + Duration::from_secs(2)
+        );
+        assert_eq!(
+            stagger_deadline(started, overall, Some(Duration::from_secs(9)), true),
+            started + STAGGER_MAX
+        );
     }
 }

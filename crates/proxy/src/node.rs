@@ -8,7 +8,7 @@ use concord_common::{
 };
 use concord_config::proxy::{CommonOpts, IpVersionPref, ProxyDef};
 use concord_net::dial_stream;
-use concord_tls::{TlsConn, TlsConnector};
+use concord_tls::{FragmentStream, TlsConn, TlsConnector, TlsFragmentOptions};
 use concord_transport::{DialScope, TransportStack};
 
 pub(crate) fn join_host_port(host: &str, port: u16) -> String {
@@ -193,6 +193,7 @@ pub(crate) struct Link {
     pub(crate) server: Address,
     /// Boxed because most nodes of a large profile have none.
     pub(crate) tls: Option<Box<TlsConnector>>,
+    pub(crate) raw_fragment: Option<TlsFragmentOptions>,
     pub(crate) sni_fallback: String,
     pub(crate) stack: TransportStack,
     pub(crate) transport_host: String,
@@ -205,6 +206,7 @@ impl Link {
             egress: Egress::new(&def.name, &def.common),
             server: Address::new(server, port),
             tls: None,
+            raw_fragment: None,
             sni_fallback: server.to_string(),
             stack: TransportStack::new(Vec::new(), tasks.clone()),
             transport_host: server.to_string(),
@@ -232,7 +234,13 @@ impl Link {
                 cx.mark(ConnStep::Tls);
                 Box::new(secured)
             }
-            None => dial().await?,
+            None => {
+                let raw = dial().await?;
+                match &self.raw_fragment {
+                    Some(opts) => FragmentStream::wrap(raw, opts.clone()),
+                    None => raw,
+                }
+            }
         };
         self.stack
             .apply(secured, &self.transport_host, &scope)

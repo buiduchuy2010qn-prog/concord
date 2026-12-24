@@ -86,6 +86,7 @@ pub struct TlsFragmentOpts {
     pub length: String,
     pub interval: String,
     pub max_split: u16,
+    pub mode: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -329,6 +330,8 @@ pub struct SsOpts {
     pub udp_over_tcp: bool,
     pub udp_over_tcp_version: u8,
     pub client_fingerprint: String,
+    pub decoy: Option<DecoyOpts>,
+    pub fragment: Option<TlsFragmentOpts>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -617,6 +620,8 @@ pub struct SnellOpts {
     pub shadow_tls: Option<ShadowTlsOpts>,
     pub jls: Option<JlsPlugin>,
     pub client_fingerprint: String,
+    pub decoy: Option<DecoyOpts>,
+    pub fragment: Option<TlsFragmentOpts>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

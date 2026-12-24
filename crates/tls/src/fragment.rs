@@ -13,11 +13,19 @@ const TLS_HANDSHAKE_RECORD: u8 = 0x16;
 const TLS_CLIENT_HELLO: u8 = 0x01;
 const TLS_RECORD_HEADER: usize = 5;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FragmentMode {
+    #[default]
+    Tls,
+    Tcp,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TlsFragmentOptions {
     pub lengths: Vec<(u16, u16)>,
     pub intervals_ms: Vec<(u16, u16)>,
     pub max_split: u16,
+    pub mode: FragmentMode,
 }
 
 impl Default for TlsFragmentOptions {
@@ -26,8 +34,13 @@ impl Default for TlsFragmentOptions {
             lengths: vec![(50, 100)],
             intervals_ms: vec![(10, 20)],
             max_split: 0,
+            mode: FragmentMode::Tls,
         }
     }
+}
+
+fn all_zero_intervals(intervals: &[(u16, u16)]) -> bool {
+    !intervals.is_empty() && intervals.iter().all(|&(lo, hi)| lo == 0 && hi == 0)
 }
 
 pub fn parse_range_list(raw: &str, default: (u16, u16)) -> Vec<(u16, u16)> {
@@ -113,7 +126,40 @@ fn split_client_hello(data: &[u8], opts: &TlsFragmentOptions) -> Option<(Vec<Vec
         return None;
     }
     let tail = data.get(rec_end..).unwrap_or_default().to_vec();
+    if all_zero_intervals(&opts.intervals_ms) {
+        let total = records.iter().map(Vec::len).sum::<usize>() + tail.len();
+        let mut merged = Vec::with_capacity(total);
+        for rec in records {
+            merged.extend_from_slice(&rec);
+        }
+        merged.extend_from_slice(&tail);
+        return Some((vec![merged], Vec::new()));
+    }
     Some((records, tail))
+}
+
+fn split_raw_tcp(data: &[u8], opts: &TlsFragmentOptions) -> Option<Vec<Vec<u8>>> {
+    if data.len() < 2 {
+        return None;
+    }
+    let mut chunks = Vec::new();
+    let mut off = 0usize;
+    let mut step = 0usize;
+    while off < data.len() {
+        if opts.max_split > 0 && chunks.len().saturating_add(1) >= usize::from(opts.max_split) {
+            chunks.push(data.get(off..)?.to_vec());
+            break;
+        }
+        let target = usize::from(pick_range(&opts.lengths, step, (50, 100))).max(1);
+        let end = off.saturating_add(target).min(data.len());
+        chunks.push(data.get(off..end)?.to_vec());
+        off = end;
+        step = step.saturating_add(1);
+    }
+    if chunks.len() < 2 {
+        return None;
+    }
+    Some(chunks)
 }
 
 struct PendingFragments {
@@ -126,7 +172,7 @@ struct PendingFragments {
     delay: Option<Pin<Box<Sleep>>>,
 }
 
-pub(crate) struct FragmentStream {
+pub struct FragmentStream {
     inner: BoxStream,
     opts: TlsFragmentOptions,
     done: bool,
@@ -134,7 +180,7 @@ pub(crate) struct FragmentStream {
 }
 
 impl FragmentStream {
-    pub(crate) fn wrap(io: BoxStream, opts: TlsFragmentOptions) -> BoxStream {
+    pub fn wrap(io: BoxStream, opts: TlsFragmentOptions) -> BoxStream {
         Box::new(Self {
             inner: io,
             opts,
@@ -211,7 +257,13 @@ impl AsyncWrite for FragmentStream {
             return this.poll_pending(cx);
         }
         if !this.done {
-            if let Some((records, tail)) = split_client_hello(buf, &this.opts) {
+            let split = match this.opts.mode {
+                FragmentMode::Tls => split_client_hello(buf, &this.opts),
+                FragmentMode::Tcp => {
+                    split_raw_tcp(buf, &this.opts).map(|chunks| (chunks, Vec::new()))
+                }
+            };
+            if let Some((records, tail)) = split {
                 this.pending = Some(PendingFragments {
                     records,
                     index: 0,
@@ -290,6 +342,7 @@ mod tests {
             lengths: vec![(20, 30)],
             intervals_ms: vec![(0, 0)],
             max_split: 0,
+            mode: FragmentMode::Tls,
         };
         let mut frag = FragmentStream::wrap(Box::new(client_io), opts);
         let writer = tokio::spawn(async move {
@@ -317,6 +370,122 @@ mod tests {
             concord_common::tls_wire::sniff_client_hello_sni(&body).ok(),
             Some(b"example.com".as_slice())
         );
+    }
+
+    struct CountingStream {
+        inner: tokio::io::DuplexStream,
+        writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl AsyncRead for CountingStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for CountingStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            let poll = Pin::new(&mut this.inner).poll_write(cx, buf);
+            if matches!(poll, Poll::Ready(Ok(n)) if n > 0) {
+                this.writes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            poll
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        }
+    }
+
+    impl Stream for CountingStream {
+        stream_policy!(inner;
+            forward: read_requirements, write_requirements, peer_addr, needs_handshake, direct;
+            default: poll_read_buffer, poll_write_buffer, tcp, into_tcp, into_split);
+    }
+
+    #[tokio::test]
+    async fn fragment_stream_merges_zero_interval_tls_records_into_one_write() {
+        let hello =
+            crate::decoy::plan::build_compact_client_hello("example.com").unwrap_or_default();
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let writes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting = CountingStream {
+            inner: client_io,
+            writes: std::sync::Arc::clone(&writes),
+        };
+        let opts = TlsFragmentOptions {
+            lengths: vec![(15, 25)],
+            intervals_ms: vec![(0, 0)],
+            max_split: 0,
+            mode: FragmentMode::Tls,
+        };
+        let mut frag = FragmentStream::wrap(Box::new(counting), opts);
+        let writer = tokio::spawn(async move {
+            frag.write_all(&hello).await.ok();
+            frag.flush().await.ok();
+            frag.shutdown().await.ok();
+        });
+        let mut got = Vec::new();
+        server_io.read_to_end(&mut got).await.ok();
+        let _ = writer.await;
+
+        assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let mut records = 0usize;
+        let mut i = 0usize;
+        while i + 5 <= got.len() {
+            assert_eq!(got.get(i), Some(&TLS_HANDSHAKE_RECORD));
+            let len = (usize::from(got.get(i + 3).copied().unwrap_or(0)) << 8)
+                | usize::from(got.get(i + 4).copied().unwrap_or(0));
+            records += 1;
+            i += 5 + len;
+        }
+        assert!(
+            records >= 2,
+            "expected merged >=2 TLS records, got {records}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fragment_stream_tcp_mode_splits_plain_http_write_without_tls_headers() {
+        let payload = b"GET /ws HTTP/1.1\r\nHost: free.example.com\r\nUpgrade: websocket\r\n\r\n";
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let writes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting = CountingStream {
+            inner: client_io,
+            writes: std::sync::Arc::clone(&writes),
+        };
+        let opts = TlsFragmentOptions {
+            lengths: vec![(10, 14)],
+            intervals_ms: vec![(0, 0)],
+            max_split: 4,
+            mode: FragmentMode::Tcp,
+        };
+        let mut frag = FragmentStream::wrap(Box::new(counting), opts);
+        let writer = tokio::spawn(async move {
+            frag.write_all(payload).await.ok();
+            frag.flush().await.ok();
+            frag.shutdown().await.ok();
+        });
+        let mut got = Vec::new();
+        server_io.read_to_end(&mut got).await.ok();
+        let _ = writer.await;
+
+        assert_eq!(got.as_slice(), payload);
+        assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 4);
     }
 
     #[test]

@@ -3,7 +3,8 @@ use std::sync::Arc;
 use concord_common::{SockOpts, SocketFactory};
 use concord_config::proxy::{DecoyOpts, TlsFragmentOpts};
 use concord_tls::{
-    DecoyDropMode, DecoyEnvLookup, DecoyMethod, DecoyOptions, TlsFragmentOptions, parse_range_list,
+    DecoyDropMode, DecoyEnvLookup, DecoyMethod, DecoyOptions, FragmentMode, TlsFragmentOptions,
+    parse_range_list,
 };
 use concord_transport::current_dial_scope;
 
@@ -94,9 +95,20 @@ pub(crate) fn map_decoy(
 
 pub(crate) fn map_fragment(fragment: Option<&TlsFragmentOpts>) -> Option<TlsFragmentOptions> {
     let opts = fragment.filter(|f| f.enable)?;
+    let mode = match opts.mode.as_str() {
+        "tcp" => FragmentMode::Tcp,
+        _ => FragmentMode::Tls,
+    };
     Some(TlsFragmentOptions {
         lengths: parse_range_list(&opts.length, (50, 100)),
         intervals_ms: parse_range_list(&opts.interval, (10, 20)),
         max_split: opts.max_split,
+        mode,
     })
+}
+
+pub(crate) fn map_raw_tcp_fragment(
+    fragment: Option<&TlsFragmentOpts>,
+) -> Option<TlsFragmentOptions> {
+    map_fragment(fragment).filter(|opts| opts.mode == FragmentMode::Tcp)
 }

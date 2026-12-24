@@ -232,6 +232,29 @@ impl Outbounds {
         on.owner.state().connect_budget(on.member)
     }
 
+    /// Whether `chain`'s innermost smart group can race a live untried backup member.
+    pub fn smart_can_race(
+        &self,
+        chain: &[Arc<str>],
+        meta: &FlowMeta,
+        host: Option<&str>,
+        tried: &[Arc<str>],
+    ) -> bool {
+        let Some(on) = self.smart_on(chain).next() else {
+            return false;
+        };
+        let members = on.group.members();
+        if pinned(on.group, &members) {
+            return false;
+        }
+        let live = on.owner.state().live_untried(
+            Stamp::now(),
+            members.nodes().iter().map(Node::name),
+            tried,
+        );
+        self.has_route(&members, &live, meta, host)
+    }
+
     pub fn smart_member(&self, chain: &[Arc<str>]) -> Option<Arc<str>> {
         self.smart_on(chain).next().map(|on| on.member.clone())
     }
@@ -248,11 +271,14 @@ impl Outbounds {
         if pinned(on.group, &members) {
             return None;
         }
+        let now = Stamp::now();
         let candidates = on.owner.candidates(on.group, &members);
-        let order = on
-            .owner
-            .state()
-            .retry_order(Stamp::now(), &candidates, tried);
+        let order = on.owner.state().retry_order(now, &candidates, tried);
+        let live =
+            on.owner
+                .state()
+                .live_untried(now, members.nodes().iter().map(Node::name), tried);
+        let order = prioritize_diverse_servers(order, &members, &live, tried);
         self.route_through(&on, &members, order, meta, host, Touch::Yes)
     }
 
@@ -307,6 +333,9 @@ impl Outbounds {
                 .map(|group| group.name().clone())
                 .or(exit_group);
             let udp = udp && !outer_groups.iter().any(|group| group.blocks_udp());
+            if meta.network == Network::Udp && !udp {
+                continue;
+            }
             let route = Resolved::Route {
                 leaf,
                 chain: walked.iter().chain(outer).cloned().collect(),
@@ -321,5 +350,76 @@ impl Outbounds {
             return Some((route, node.name().clone()));
         }
         None
+    }
+}
+
+fn server_host_key(addr: &str) -> &str {
+    let trimmed = addr.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(trimmed);
+    }
+    match trimmed.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') && port.parse::<u16>().is_ok() => host,
+        _ => trimmed,
+    }
+}
+
+fn node_server_key(node: &Node) -> Option<String> {
+    let Node::Leaf(leaf) = node else {
+        return None;
+    };
+    let host = server_host_key(&leaf.info().addr);
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+/// Keeps `retry_order` ranking while preferring untried members on a different server host/IP
+/// than already-tried members (without ever promoting ejected nodes ahead of live nodes).
+fn prioritize_diverse_servers(
+    order: Vec<usize>,
+    members: &Members,
+    live: &[usize],
+    tried: &[Arc<str>],
+) -> Vec<usize> {
+    let tried_hosts: Vec<String> = tried
+        .iter()
+        .filter_map(|name| members.find(name))
+        .filter_map(node_server_key)
+        .collect();
+    if tried_hosts.is_empty() {
+        return order;
+    }
+    let mut live_diverse = Vec::with_capacity(order.len());
+    let mut live_same = Vec::new();
+    let mut ejected_diverse = Vec::new();
+    let mut ejected_same = Vec::new();
+    for idx in order {
+        let same_host = members
+            .nodes()
+            .get(idx)
+            .and_then(node_server_key)
+            .is_some_and(|host| tried_hosts.iter().any(|seen| seen == &host));
+        match (live.contains(&idx), same_host) {
+            (true, false) => live_diverse.push(idx),
+            (true, true) => live_same.push(idx),
+            (false, false) => ejected_diverse.push(idx),
+            (false, true) => ejected_same.push(idx),
+        }
+    }
+    live_diverse.extend(live_same);
+    live_diverse.extend(ejected_diverse);
+    live_diverse.extend(ejected_same);
+    live_diverse
+}
+
+#[cfg(test)]
+mod diverse_tests {
+    use super::server_host_key;
+
+    #[test]
+    fn server_host_key_extracts_ipv4_ipv6_and_domain() {
+        assert_eq!(server_host_key("1.2.3.4:443"), "1.2.3.4");
+        assert_eq!(server_host_key("[2001:db8::1]:443"), "2001:db8::1");
+        assert_eq!(server_host_key("edge.example.com:8443"), "edge.example.com");
+        assert_eq!(server_host_key("2001:db8::1"), "2001:db8::1");
     }
 }

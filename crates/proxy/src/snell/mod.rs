@@ -38,6 +38,7 @@ pub(crate) use self::v6_profile::Profile as V6Profile;
 use crate::ctx::{BuildCtx, BuildError};
 use crate::link::shadow_tls_layer;
 use crate::node::{Link, info_for};
+use crate::tlsmap_evasion::map_raw_tcp_fragment;
 
 pub(crate) const PROTOCOL: u8 = 1;
 #[cfg(feature = "server")]
@@ -225,6 +226,7 @@ pub(crate) fn build(
         }
     };
     let link = Link {
+        raw_fragment: map_raw_tcp_fragment(opts.fragment.as_ref()),
         stack: TransportStack::new(layers, ctx.tasks.clone()),
         transport_host,
         ..Link::plain(def, &opts.server, opts.port, &ctx.tasks)

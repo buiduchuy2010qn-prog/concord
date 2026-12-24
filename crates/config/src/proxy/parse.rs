@@ -531,6 +531,8 @@ fn parse_snell(f: &mut Fields<'_>) -> R<SnellOpts> {
         version: f.u32("version")?,
         reuse: f.boolean("reuse")?,
         client_fingerprint: f.string("client-fingerprint")?,
+        decoy: decoy_opts(f)?,
+        fragment: tls_fragment_opts(f)?,
         ..SnellOpts::default()
     };
     if out.version == 6 {

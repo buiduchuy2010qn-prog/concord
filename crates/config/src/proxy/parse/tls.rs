@@ -276,7 +276,13 @@ pub(super) fn tls_fragment_opts(f: &mut Fields<'_>) -> R<Option<TlsFragmentOpts>
     let length = frag.string("length")?;
     let interval = frag.string("interval")?;
     let max_split_raw = frag.i64("max-split")?;
+    let mode = frag.string("mode")?.trim().to_ascii_lowercase();
     frag.finish()?;
+    if !matches!(mode.as_str(), "" | "tls" | "tcp") {
+        return Err(Fail::Hard(ConfigError::new(
+            "tls-fragment.mode must be tls or tcp",
+        )));
+    }
     if !enable {
         return Ok(None);
     }
@@ -294,6 +300,11 @@ pub(super) fn tls_fragment_opts(f: &mut Fields<'_>) -> R<Option<TlsFragmentOpts>
             interval
         },
         max_split,
+        mode: if mode.is_empty() {
+            "tls".to_string()
+        } else {
+            mode
+        },
     }))
 }
 

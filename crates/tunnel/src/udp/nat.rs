@@ -436,6 +436,8 @@ pub(super) fn bind_flow_to_session(
     })
 }
 
+const MAX_UDP_SMART_ATTEMPTS: usize = 3;
+
 pub(super) async fn connect(inner: &Arc<Inner>, init: &mut FlowInit) -> io::Result<()> {
     let live = init.runtime.live();
     let mut decision = route(&mut init.state, &init.runtime, &live, Touch::Yes)
@@ -445,24 +447,87 @@ pub(super) async fn connect(inner: &Arc<Inner>, init: &mut FlowInit) -> io::Resu
         })?;
 
     let deadline = Instant::now() + ASSOCIATE_TIMEOUT;
-    let preparing = datagram_target(&init.runtime, &init.state, &mut decision, deadline);
-    let (target, queries) =
-        concord_common::query_trail::traced(timeout_at(deadline, preparing)).await;
-    init.state.note_queries(queries);
-    let (target, via) = target??;
-    let spec = session::SessionSpec {
-        state: &init.state,
-        conn: init.id.conn,
-        decision: &decision,
-        live: &live,
-        reply: &init.reply,
-        scope: init.scope.as_ref(),
-        target,
-        via,
-        closes: init.epoch.closes,
-        deadline,
+    let outbounds = &init.runtime.outbounds;
+    let mut tried: Vec<Arc<str>> = if decision.smart {
+        outbounds
+            .smart_member(&decision.chain)
+            .into_iter()
+            .collect()
+    } else {
+        Vec::new()
     };
-    connect_and_flush(inner, &init.runtime, &init.flow, &init.id, &spec).await
+    let mut attempts = 1usize;
+
+    loop {
+        let preparing = datagram_target(&init.runtime, &init.state, &mut decision, deadline);
+        let (target_res, queries) =
+            concord_common::query_trail::traced(timeout_at(deadline, preparing)).await;
+        init.state.note_queries(queries);
+        let outcome = match target_res {
+            Ok(Ok((target, via))) => {
+                let spec = session::SessionSpec {
+                    state: &init.state,
+                    conn: init.id.conn,
+                    decision: &decision,
+                    live: &live,
+                    reply: &init.reply,
+                    scope: init.scope.as_ref(),
+                    target,
+                    via,
+                    closes: init.epoch.closes,
+                    deadline,
+                };
+                connect_and_flush(inner, &init.runtime, &init.flow, &init.id, &spec).await
+            }
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(io::Error::from(io::ErrorKind::TimedOut)),
+        };
+        let Err(err) = outcome else {
+            return Ok(());
+        };
+        let can_retry = decision.smart
+            && attempts < MAX_UDP_SMART_ATTEMPTS
+            && Instant::now() < deadline
+            && concord_group::Outbounds::smart_retryable(&err);
+        let next = if can_retry {
+            match outbounds.smart_retry(
+                &decision.chain,
+                &init.state.meta,
+                init.state.host.as_deref(),
+                &tried,
+            ) {
+                Some((
+                    concord_group::Resolved::Route {
+                        leaf,
+                        chain,
+                        provider_chain,
+                        exit_group,
+                        ..
+                    },
+                    member,
+                )) => Some((leaf, chain, provider_chain, exit_group, member)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let Some((leaf, chain, provider_chain, exit_group, member)) = next else {
+            return Err(err);
+        };
+        tracing::debug!(
+            "[UDP] smart retry {} --> {} via {} (attempt {}) after: {err}",
+            decision.chain_text(),
+            init.state.remote_text(),
+            member,
+            attempts + 1
+        );
+        decision.leaf = leaf;
+        decision.chain = chain;
+        decision.provider_chain = provider_chain;
+        decision.exit_group = exit_group;
+        tried.push(member);
+        attempts += 1;
+    }
 }
 
 pub(super) async fn connect_and_flush(

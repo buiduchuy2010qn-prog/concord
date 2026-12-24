@@ -139,32 +139,32 @@ pub(crate) struct DecoyStream {
 }
 
 impl DecoyStream {
-    /// Wraps `io` when it is a bare eligible TCP socket on a supported OS; otherwise returns `io`
-    /// unchanged so chained/non-TCP transports continue to work cleanly.
-    pub(crate) fn wrap(
+    /// Wraps `io` when it is a bare eligible TCP socket on a supported OS; otherwise returns
+    /// `Err(io)` unchanged so callers can fall back cleanly to TLS fragmentation.
+    pub(crate) fn try_wrap(
         io: BoxStream,
         opt: DecoyOptions,
         env: Option<Arc<dyn DecoyEnvLookup>>,
         tasks: Tasks,
-    ) -> BoxStream {
+    ) -> Result<BoxStream, BoxStream> {
         if !DECOY_SUPPORTED {
-            return io;
+            return Err(io);
         }
         let Some(tcp) = io.tcp() else {
             tracing::debug!("decoy222: skipping non-TCP stream");
-            return io;
+            return Err(io);
         };
         let Ok(sock) = clone_borrowed_tcp(raw_socket_of(tcp)) else {
-            return io;
+            return Err(io);
         };
         if let Err(err) = tcp_is_eligible_for_decoy(&sock) {
             tracing::debug!("decoy222: skipping ineligible TCP socket: {err}");
-            return io;
+            return Err(io);
         }
         let (Ok(local), Ok(remote)) = (sock.local_addr(), sock.peer_addr()) else {
-            return io;
+            return Err(io);
         };
-        Box::new(Self {
+        Ok(Box::new(Self {
             inner: io,
             sock: Some(sock),
             local,
@@ -178,7 +178,17 @@ impl DecoyStream {
             sid: None,
             sid_buf: [0u8; 80],
             sid_seen: 0,
-        })
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wrap(
+        io: BoxStream,
+        opt: DecoyOptions,
+        env: Option<Arc<dyn DecoyEnvLookup>>,
+        tasks: Tasks,
+    ) -> BoxStream {
+        Self::try_wrap(io, opt, env, tasks).unwrap_or_else(|io| io)
     }
 
     fn start_job(&mut self, data: Vec<u8>, skip: usize, first: bool) -> io::Result<()> {

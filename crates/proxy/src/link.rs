@@ -6,7 +6,7 @@ use concord_config::proxy::{
     GrpcOpts, H2Opts, HttpOpts, ProxyDef, ShadowTlsLayer, ShadowTlsOpts, TlsOpts, Transport,
     WsOpts, XhttpDownload as XhttpDownloadOpts, XhttpOpts, XhttpReuse,
 };
-use concord_tls::TlsConnector;
+use concord_tls::{FragmentStream, TlsConnector, TlsFragmentOptions};
 use concord_transport::{
     DialFn, GrpcOptions, GunClient, H2Options, HttpOptions, Layer, ShadowTlsClient,
     ShadowTlsOptions, TransportStack, WS_ALPN, WsOptions, XhttpClient, XhttpDial, XhttpDownload,
@@ -18,6 +18,7 @@ mod xhttp_quic;
 use crate::ctx::{BuildCtx, BuildError};
 use crate::node::{Egress, Link};
 use crate::tlsmap::{TlsSpec, connector, has_client_fingerprint, tls_options};
+use crate::tlsmap_evasion::map_raw_tcp_fragment;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Flavor {
@@ -372,6 +373,9 @@ pub(crate) fn build_link(spec: LinkSpec<'_>, ctx: &BuildCtx) -> Result<Link, Bui
         Transport::H2(h2) => Some(Layer::H2(h2_options(h2))),
         Transport::Grpc(grpc) => {
             let secure = secure_for(alpn.clone(), &sni)?;
+            let raw_fragment = (!tls_on)
+                .then(|| map_raw_tcp_fragment(tls.fragment.as_ref()))
+                .flatten();
             let target = (&egress, &server_addr, ctx);
             let authority = if tls.server_name.is_empty() && !trojan {
                 format!("{server}:{port}")
@@ -379,7 +383,15 @@ pub(crate) fn build_link(spec: LinkSpec<'_>, ctx: &BuildCtx) -> Result<Link, Bui
                 plain_sni.clone()
             };
             let alpn_req = (!reality).then_some("h2");
-            let layer = grpc_layer(grpc, authority, secure, &sni, alpn_req, target);
+            let layer = grpc_layer(
+                grpc,
+                authority,
+                secure,
+                raw_fragment,
+                &sni,
+                alpn_req,
+                target,
+            );
             Some(layer)
         }
         Transport::Xhttp(xhttp) => {
@@ -394,11 +406,15 @@ pub(crate) fn build_link(spec: LinkSpec<'_>, ctx: &BuildCtx) -> Result<Link, Bui
     } else {
         secure_for(alpn, &sni)?
     };
-    let (tls, stack) = Secure::place(secure, stack);
+    let (tls_conn, stack) = Secure::place(secure, stack);
+    let raw_fragment = (!tls_on)
+        .then(|| map_raw_tcp_fragment(tls.fragment.as_ref()))
+        .flatten();
     let link = Link {
         egress,
         server: server_addr,
-        tls,
+        tls: tls_conn,
+        raw_fragment,
         sni_fallback: sni,
         stack,
         transport_host,
@@ -434,8 +450,12 @@ pub(crate) fn simple_link(
     };
     let stack = TransportStack::new(Vec::new(), ctx.tasks.clone());
     let (secured, stack) = Secure::place(secured, stack);
+    let raw_fragment = (!tls.enabled)
+        .then(|| map_raw_tcp_fragment(tls.fragment.as_ref()))
+        .flatten();
     let mut link = Link {
         tls: secured,
+        raw_fragment,
         sni_fallback: sni,
         stack,
         ..Link::plain(def, server, port, &ctx.tasks)
@@ -446,18 +466,28 @@ pub(crate) fn simple_link(
     Ok(link)
 }
 
+fn fragment_dial(raw: DialFn, opts: TlsFragmentOptions) -> DialFn {
+    Arc::new(move || {
+        let fut = raw();
+        let opts = opts.clone();
+        Box::pin(async move { Ok(FragmentStream::wrap(fut.await?, opts)) })
+    })
+}
+
 fn grpc_layer(
     grpc: &GrpcOpts,
     authority: String,
     secure: Option<Secure>,
+    raw_fragment: Option<TlsFragmentOptions>,
     sni: &str,
     required_alpn: Option<&'static str>,
     (egress, server, ctx): (&Egress, &Address, &BuildCtx),
 ) -> Layer {
     let raw = dial_server(egress.clone(), server.clone());
-    let dial = match secure {
-        Some(secure) => secure.wrap(raw, sni.to_string(), required_alpn),
-        None => raw,
+    let dial = match (secure, raw_fragment) {
+        (Some(secure), _) => secure.wrap(raw, sni.to_string(), required_alpn),
+        (None, Some(opts)) => fragment_dial(raw, opts),
+        (None, None) => raw,
     };
     Layer::Grpc(GunClient::new(
         grpc_options(grpc, authority),
@@ -541,6 +571,10 @@ fn xhttp_dial(
     }
     let raw = dial_server(egress, Address::new(server, port));
     if !tls.enabled {
+        let raw = match map_raw_tcp_fragment(tls.fragment.as_ref()) {
+            Some(opts) => fragment_dial(raw, opts),
+            None => raw,
+        };
         return Ok((XhttpDial::Tcp(raw), http1));
     }
     let sni = if tls.server_name.is_empty() {

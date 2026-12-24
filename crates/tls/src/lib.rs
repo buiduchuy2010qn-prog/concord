@@ -37,7 +37,7 @@ pub use decoy::{DecoyDropMode, DecoyEnvLookup, DecoyMethod, DecoyOptions, is_val
 pub use ech::EchLookup;
 pub use error::TlsError;
 pub use fingerprints::{ClientFingerprint, FingerprintSpec};
-pub use fragment::{TlsFragmentOptions, parse_range_list};
+pub use fragment::{FragmentMode, FragmentStream, TlsFragmentOptions, parse_range_list};
 pub use jls::JlsAuth;
 pub use options::{REALITY_SHORT_ID_LEN, RealityOptions, TlsOptions};
 pub use policy::CertPolicy;

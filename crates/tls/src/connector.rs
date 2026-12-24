@@ -82,16 +82,21 @@ impl TlsEvasion {
     }
 
     fn wrap(&self, io: BoxStream) -> BoxStream {
-        if let Some(decoy) = &self.decoy
+        let io = if let Some(decoy) = &self.decoy
             && let Some(tasks) = &self.tasks
         {
-            return crate::decoy::DecoyStream::wrap(
+            match crate::decoy::DecoyStream::try_wrap(
                 io,
                 decoy.clone(),
                 self.decoy_env.clone(),
                 tasks.clone(),
-            );
-        }
+            ) {
+                Ok(wrapped) => return wrapped,
+                Err(original) => original,
+            }
+        } else {
+            io
+        };
         if let Some(fragment) = &self.fragment {
             return crate::fragment::FragmentStream::wrap(io, fragment.clone());
         }
@@ -511,5 +516,62 @@ impl DecoyHandshake {
             .connect(io, &name, sealer)
             .await
             .map_err(|err| relabel(err, "shadow-tls"))
+    }
+}
+
+#[cfg(test)]
+mod evasion_tests {
+    use super::*;
+    use crate::{DecoyDropMode, DecoyMethod, DecoyOptions, FragmentMode, TlsFragmentOptions};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn decoy_on_non_tcp_stream_falls_back_to_fragment_stream() {
+        let evasion = TlsEvasion {
+            decoy: Some(DecoyOptions {
+                sni: "www.example.com".into(),
+                method: DecoyMethod::Hello,
+                drop: DecoyDropMode::Auto,
+                strict: false,
+                hex: Vec::new(),
+            }),
+            decoy_env: None,
+            fragment: Some(TlsFragmentOptions {
+                lengths: vec![(15, 25)],
+                intervals_ms: vec![(0, 0)],
+                max_split: 0,
+                mode: FragmentMode::Tls,
+            }),
+            tasks: Some(concord_common::Tasks::current(
+                Default::default(),
+                Default::default(),
+            )),
+        };
+        let hello = crate::decoy::plan::build_compact_client_hello("target.example.com")
+            .unwrap_or_default();
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let mut wrapped = evasion.wrap(Box::new(client_io));
+        let writer = tokio::spawn(async move {
+            let _ = wrapped.write_all(&hello).await;
+            let _ = wrapped.flush().await;
+            let _ = wrapped.shutdown().await;
+        });
+        let mut got = Vec::new();
+        let _ = server_io.read_to_end(&mut got).await;
+        let _ = writer.await;
+
+        let mut records = 0usize;
+        let mut i = 0usize;
+        while i + 5 <= got.len() {
+            assert_eq!(got.get(i), Some(&0x16));
+            let len = (usize::from(got.get(i + 3).copied().unwrap_or(0)) << 8)
+                | usize::from(got.get(i + 4).copied().unwrap_or(0));
+            records += 1;
+            i += 5 + len;
+        }
+        assert!(
+            records >= 2,
+            "expected FragmentStream fallback when DecoyStream skips non-TCP stream, got {records}"
+        );
     }
 }

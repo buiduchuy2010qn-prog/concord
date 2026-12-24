@@ -66,6 +66,7 @@ fn rule_request(flow: &FlowState, state: &RouteState) -> RuleScriptRequest {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct MatchedRule {
     pub type_name: Arc<str>,
     pub payload: Arc<str>,
@@ -73,6 +74,7 @@ pub(crate) struct MatchedRule {
 }
 
 /// What the joined network took the flow for.
+#[derive(Clone)]
 pub(crate) enum MeshClaim {
     /// The address dialed and reported.
     Addr(IpAddr),
@@ -80,6 +82,7 @@ pub(crate) enum MeshClaim {
     Name(Arc<str>),
 }
 
+#[derive(Clone)]
 pub(crate) struct Decision {
     pub target: String,
     pub leaf: Arc<dyn Outbound>,

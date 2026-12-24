@@ -26,6 +26,7 @@ use crate::lazy::Kick;
 use crate::link::shadow_tls_layer;
 use crate::node::{Link, info_for};
 use crate::tlsmap::{TlsSpec, connector};
+use crate::tlsmap_evasion::map_raw_tcp_fragment;
 use crate::uot;
 
 struct Shadowsocks {
@@ -121,6 +122,8 @@ fn plugin_link(def: &ProxyDef, opts: &SsOpts, ctx: &BuildCtx) -> Result<Link, Bu
                     name_cert_verify: plugin.name_cert_verify.clone(),
                     client_fingerprint: "none".to_string(),
                     ech: plugin.ech.clone(),
+                    decoy: opts.decoy.clone(),
+                    fragment: opts.fragment.clone(),
                     ..TlsOpts::default()
                 };
                 let spec = TlsSpec {
@@ -165,13 +168,22 @@ fn plugin_link(def: &ProxyDef, opts: &SsOpts, ctx: &BuildCtx) -> Result<Link, Bu
             vec![shadow_tls_layer(plugin, &opts.client_fingerprint, ctx)?]
         }
     };
-    Ok(Link {
+    let raw_fragment = tls
+        .is_none()
+        .then(|| map_raw_tcp_fragment(opts.fragment.as_ref()))
+        .flatten();
+    let mut link = Link {
         tls: tls.map(Box::new),
+        raw_fragment,
         sni_fallback: sni,
         stack: TransportStack::new(layers, ctx.tasks.clone()),
         transport_host,
         ..Link::plain(def, &opts.server, opts.port, &ctx.tasks)
-    })
+    };
+    if opts.decoy.is_some() && !link.egress.is_via() {
+        link.egress.disable_tfo_and_mptcp();
+    }
+    Ok(link)
 }
 
 pub(crate) fn build(
