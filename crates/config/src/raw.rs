@@ -256,6 +256,7 @@ impl RawConfig {
 
     pub fn from_document(mut doc: ParsedDocument) -> Result<RawConfig> {
         strip_anchored_templates(&mut doc.root, &doc.anchored);
+        crate::flclash_transform::apply(&mut doc.root);
         let mut raw = RawConfig::bare();
         let mut scalars = Map::new();
         raw.lines = doc.lines;

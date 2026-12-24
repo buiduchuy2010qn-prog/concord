@@ -23,6 +23,94 @@ use crate::error::{GeoUpdateError, WriteError};
 use crate::route::RouteCounters;
 
 const GEO_TIMEOUT: Duration = Duration::from_secs(90);
+const GITHUB_RELEASES_API_TIMEOUT: Duration = Duration::from_secs(20);
+const GITHUB_RELEASES_API_LIMIT: u64 = 512 * 1024;
+const MAX_GITHUB_FALLBACK_CANDIDATES: usize = 3;
+
+/// Parses `https://github.com/<owner>/<repo>/releases/latest/download/<asset>` so a broken or
+/// incomplete latest release can automatically fall back to a previous release tag.
+fn parse_github_latest_release_url(raw: &str) -> Option<(String, String, String)> {
+    let parsed = url::Url::parse(raw).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if !host.eq_ignore_ascii_case("github.com") {
+        return None;
+    }
+    let segments: Vec<&str> = parsed.path_segments()?.collect();
+    if segments.len() != 6 {
+        return None;
+    }
+    let owner = *segments.first()?;
+    let repo = *segments.get(1)?;
+    let releases = *segments.get(2)?;
+    let latest = *segments.get(3)?;
+    let download = *segments.get(4)?;
+    let asset = *segments.get(5)?;
+    if owner.is_empty()
+        || repo.is_empty()
+        || asset.is_empty()
+        || releases != "releases"
+        || latest != "latest"
+        || download != "download"
+    {
+        return None;
+    }
+    Some((owner.to_string(), repo.to_string(), asset.to_string()))
+}
+
+fn extract_previous_release_asset_urls(
+    json_bytes: &[u8],
+    asset_name: &str,
+    primary_url: &str,
+) -> Vec<String> {
+    let Ok(releases) = serde_json::from_slice::<Vec<serde_json::Value>>(json_bytes) else {
+        return Vec::new();
+    };
+    let mut urls = Vec::new();
+    let mut skipped_latest_with_asset = false;
+    for release in releases {
+        let Some(obj) = release.as_object() else {
+            continue;
+        };
+        if obj.get("draft").and_then(serde_json::Value::as_bool) == Some(true) {
+            continue;
+        }
+        let Some(assets) = obj.get("assets").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        let matching_url = assets.iter().find_map(|asset| {
+            let map = asset.as_object()?;
+            let name = map.get("name")?.as_str()?;
+            if name != asset_name {
+                return None;
+            }
+            let download_url = map.get("browser_download_url")?.as_str()?;
+            if !download_url.starts_with("https://") || download_url == primary_url {
+                return None;
+            }
+            Some(download_url.to_string())
+        });
+        let Some(download_url) = matching_url else {
+            // Latest release did not publish this asset at all, so the very next release that
+            // has it is already the previous valid release.
+            skipped_latest_with_asset = true;
+            continue;
+        };
+        if !skipped_latest_with_asset {
+            skipped_latest_with_asset = true;
+            continue;
+        }
+        if !urls.contains(&download_url) {
+            urls.push(download_url);
+            if urls.len() >= MAX_GITHUB_FALLBACK_CANDIDATES {
+                break;
+            }
+        }
+    }
+    urls
+}
 /// Rounds of fetching geo files and parsing again; each round can only add the files a rule-set needs.
 pub(super) const GEO_REPARSES: usize = 2;
 
@@ -215,11 +303,56 @@ impl GeoUpdater {
         fetcher: &dyn Fetcher,
     ) -> Result<(Arc<HomeDir>, Spilled), GeoUpdateError> {
         let home = self.home()?;
-        let request = geo_request(urls.url(file));
-        let spilled = download_spilled_ok(fetcher, request, &home, home.root())
-            .await
-            .map_err(|source| GeoUpdateError::Download { what, source })?;
-        Ok((home, spilled))
+        let primary_url = urls.url(file);
+        match download_spilled_ok(fetcher, geo_request(primary_url), &home, home.root()).await {
+            Ok(spilled) => Ok((home, spilled)),
+            Err(primary_err) => {
+                if let Some((owner, repo, asset_name)) =
+                    parse_github_latest_release_url(primary_url)
+                {
+                    let api_url =
+                        format!("https://api.github.com/repos/{owner}/{repo}/releases?per_page=5");
+                    let api_request = FetchRequest {
+                        url: api_url,
+                        headers: vec![(
+                            "Accept".to_string(),
+                            "application/vnd.github+json".to_string(),
+                        )],
+                        via_proxy: None,
+                        limit: GITHUB_RELEASES_API_LIMIT,
+                        timeout: GITHUB_RELEASES_API_TIMEOUT,
+                    };
+                    if let Ok(api_spilled) =
+                        download_spilled_ok(fetcher, api_request, &home, home.root()).await
+                        && let Ok(bytes) = api_spilled.bytes_bounded(GITHUB_RELEASES_API_LIMIT)
+                    {
+                        for fallback_url in extract_previous_release_asset_urls(
+                            bytes.as_ref(),
+                            &asset_name,
+                            primary_url,
+                        ) {
+                            tracing::warn!(
+                                "Geo download failed for {what} ({primary_err}); retrying previous GitHub release asset {fallback_url}"
+                            );
+                            if let Ok(spilled) = download_spilled_ok(
+                                fetcher,
+                                geo_request(&fallback_url),
+                                &home,
+                                home.root(),
+                            )
+                            .await
+                            {
+                                return Ok((home, spilled));
+                            }
+                        }
+                    }
+                }
+                Err(GeoUpdateError::Download {
+                    what,
+                    source: primary_err,
+                })
+            }
+        }
     }
 
     /// The file's modified time and length; `None` when it is absent.
@@ -1165,5 +1298,163 @@ mod tests {
             saw_dat,
             "GeoUpdateError::Invalid lost DatError source: {inv_err}"
         );
+    }
+
+    #[test]
+    fn github_latest_release_url_parser_and_fallback_extractor() {
+        let latest =
+            "https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/geosite.dat";
+        assert_eq!(
+            parse_github_latest_release_url(latest),
+            Some((
+                "MetaCubeX".to_string(),
+                "meta-rules-dat".to_string(),
+                "geosite.dat".to_string(),
+            ))
+        );
+        assert_eq!(
+            parse_github_latest_release_url(
+                "https://github.com/MetaCubeX/meta-rules-dat/releases/download/v1/geosite.dat"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_github_latest_release_url("https://example.com/geosite.dat"),
+            None
+        );
+
+        let releases_json = br#"[
+            {
+                "tag_name": "v2026.12.25",
+                "draft": false,
+                "assets": [
+                    {"name": "geosite.dat", "browser_download_url": "https://github.com/MetaCubeX/meta-rules-dat/releases/download/v2026.12.25/geosite.dat"}
+                ]
+            },
+            {
+                "tag_name": "v2026.12.24-draft",
+                "draft": true,
+                "assets": [
+                    {"name": "geosite.dat", "browser_download_url": "https://github.com/MetaCubeX/meta-rules-dat/releases/download/draft/geosite.dat"}
+                ]
+            },
+            {
+                "tag_name": "v2026.12.20",
+                "draft": false,
+                "assets": [
+                    {"name": "geosite.dat", "browser_download_url": "https://github.com/MetaCubeX/meta-rules-dat/releases/download/v2026.12.20/geosite.dat"}
+                ]
+            }
+        ]"#;
+        let urls = extract_previous_release_asset_urls(releases_json, "geosite.dat", latest);
+        assert_eq!(
+            urls,
+            vec![
+                "https://github.com/MetaCubeX/meta-rules-dat/releases/download/v2026.12.20/geosite.dat"
+            ]
+        );
+
+        let missing_on_latest_json = br#"[
+            {
+                "tag_name": "v2026.12.25",
+                "draft": false,
+                "assets": []
+            },
+            {
+                "tag_name": "v2026.12.20",
+                "draft": false,
+                "assets": [
+                    {"name": "geosite.dat", "browser_download_url": "https://github.com/MetaCubeX/meta-rules-dat/releases/download/v2026.12.20/geosite.dat"}
+                ]
+            }
+        ]"#;
+        let urls_missing =
+            extract_previous_release_asset_urls(missing_on_latest_json, "geosite.dat", latest);
+        assert_eq!(
+            urls_missing,
+            vec![
+                "https://github.com/MetaCubeX/meta-rules-dat/releases/download/v2026.12.20/geosite.dat"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn download_geo_falls_back_to_previous_github_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink: Arc<dyn EventSink> = Arc::new(NullSink);
+        let home = Arc::new(HomeDir::new(dir.path()));
+        let store = Arc::new(GeoStore::new(dir.path()));
+        let geo = GeoUpdater::new(
+            store,
+            sink.clone(),
+            Arc::new(RouteCounters::new(sink)),
+            TaskTracker::new(),
+        );
+        geo.set_home(home);
+
+        let urls = GeoUrls {
+            geosite:
+                "https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/geosite.dat"
+                    .to_string(),
+            ..GeoUrls::default()
+        };
+
+        struct FallbackFetcher;
+        #[async_trait::async_trait]
+        impl Fetcher for FallbackFetcher {
+            async fn get_into(
+                &self,
+                request: FetchRequest,
+                sink: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
+            ) -> Result<FetchHead, FetchError> {
+                if request.url.contains("/releases/latest/download/") {
+                    return Ok(FetchHead {
+                        status: 404,
+                        headers: Vec::new(),
+                    });
+                }
+                if request
+                    .url
+                    .contains("api.github.com/repos/MetaCubeX/meta-rules-dat/releases")
+                {
+                    let body = br#"[
+                        {"tag_name":"v2","draft":false,"assets":[{"name":"geosite.dat","browser_download_url":"https://github.com/MetaCubeX/meta-rules-dat/releases/download/v2/geosite.dat"}]},
+                        {"tag_name":"v1","draft":false,"assets":[{"name":"geosite.dat","browser_download_url":"https://github.com/MetaCubeX/meta-rules-dat/releases/download/v1/geosite.dat"}]}
+                    ]"#;
+                    tokio::io::AsyncWriteExt::write_all(sink, body)
+                        .await
+                        .map_err(FetchError::from_io)?;
+                    return Ok(FetchHead {
+                        status: 200,
+                        headers: Vec::new(),
+                    });
+                }
+                if request.url.ends_with("/releases/download/v1/geosite.dat") {
+                    tokio::io::AsyncWriteExt::write_all(sink, b"prev-release-payload")
+                        .await
+                        .map_err(FetchError::from_io)?;
+                    return Ok(FetchHead {
+                        status: 200,
+                        headers: Vec::new(),
+                    });
+                }
+                Ok(FetchHead {
+                    status: 500,
+                    headers: Vec::new(),
+                })
+            }
+        }
+
+        let (_home, spilled) = geo
+            .download_geo(
+                GeoFile::GeoSite,
+                &urls,
+                "geosite".to_string(),
+                &FallbackFetcher,
+            )
+            .await
+            .unwrap();
+        let bytes = spilled.bytes_bounded(1024).unwrap();
+        assert_eq!(bytes.as_ref(), b"prev-release-payload");
     }
 }

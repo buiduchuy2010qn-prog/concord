@@ -164,6 +164,7 @@ pub fn merge_document(
             None
         }
     };
+    crate::flclash_transform::apply(&mut root);
     Ok(ParsedDocument {
         root,
         lines: merged.lines,

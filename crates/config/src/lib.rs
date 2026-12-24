@@ -6,6 +6,7 @@ pub mod dns;
 pub mod domain;
 pub mod error;
 pub mod filter;
+pub mod flclash_transform;
 pub mod general;
 pub mod geox;
 pub mod group;
