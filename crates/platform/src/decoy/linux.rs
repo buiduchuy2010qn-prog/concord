@@ -18,6 +18,7 @@ const DECOY_SETTLE_MAX: Duration = Duration::from_millis(500);
 const IP_OPTION_NOPS: [u8; 4] = [1, 1, 1, 1];
 const MD5_KEY: &[u8] = b"concord";
 
+#[cfg(not(target_os = "android"))]
 const SIOCOUTQNSD: u64 = 0x894B;
 const SO_MEMINFO: c_int = 55;
 const SK_MEMINFO_WMEM_ALLOC: usize = 2;
@@ -567,6 +568,14 @@ fn send_via_splice(out_fd: c_int, pipe: [c_int; 2], ptr: *mut u8, total: usize) 
     Ok(())
 }
 
+#[cfg(target_os = "android")]
+fn wait_unsent(_fd: c_int) -> bool {
+    // Android SELinux denies SIOCOUTQNSD (0x894B) for untrusted_app with EACCES,
+    // flooding logcat on every decoy connection while wait_sent relies on SO_MEMINFO.
+    true
+}
+
+#[cfg(not(target_os = "android"))]
 fn wait_unsent(fd: c_int) -> bool {
     let deadline = Instant::now() + DECOY_QUEUE_WAIT;
     while Instant::now() < deadline {
