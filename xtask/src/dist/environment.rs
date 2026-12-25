@@ -82,6 +82,7 @@ pub fn release(
     let release = request.plist.map_or_else(OsString::new, Into::into);
     let triple = request.target.replace('-', "_");
     let (name, value) = rustflags(
+        request.target,
         &prefixes,
         &format!("CARGO_TARGET_{}_RUSTFLAGS", triple.to_uppercase()),
         &env,
@@ -175,6 +176,7 @@ fn spellings(directory: &Path) -> Vec<String> {
 
 /// Cargo splits the target variable on whitespace, as it does `RUSTFLAGS`.
 fn rustflags(
+    target: &str,
     prefixes: &[(String, String)],
     target_variable: &str,
     env: &impl Fn(&str) -> Option<String>,
@@ -191,6 +193,13 @@ fn rustflags(
             .map(str::to_string)
             .collect(),
     };
+    if target == "aarch64-linux-android"
+        && !flags
+            .iter()
+            .any(|flag| flag.contains("max-page-size=16384"))
+    {
+        flags.push("-Clink-arg=-Wl,-z,max-page-size=16384".to_string());
+    }
     flags.extend(
         prefixes
             .iter()
@@ -453,5 +462,73 @@ mod tests {
             value(&found, "CFLAGS_x86_64_pc_windows_msvc"),
             Some("-DNDEBUG")
         );
+    }
+
+    #[test]
+    fn android_arm64_sets_16kb_page_size_flag_only_for_arm64_android() {
+        let rust_flag_list = |found: &[(String, OsString)], var: &str| -> Vec<String> {
+            if let Some(encoded) = value(found, "CARGO_ENCODED_RUSTFLAGS") {
+                encoded.split('\x1f').map(str::to_string).collect()
+            } else {
+                value(found, var)
+                    .unwrap()
+                    .split(' ')
+                    .map(str::to_string)
+                    .collect()
+            }
+        };
+
+        let arm64 = changes("aarch64-linux-android", "/w", &[]);
+        let flags = rust_flag_list(&arm64, "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS");
+        assert!(
+            flags
+                .iter()
+                .any(|w| w == "-Clink-arg=-Wl,-z,max-page-size=16384"),
+            "{flags:?}"
+        );
+
+        let dedup = changes(
+            "aarch64-linux-android",
+            "/w",
+            &[(
+                "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS",
+                "-Clink-arg=-Wl,-z,max-page-size=16384",
+            )],
+        );
+        let dedup_flags = rust_flag_list(&dedup, "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS");
+        assert_eq!(
+            dedup_flags
+                .iter()
+                .filter(|w| w.contains("max-page-size=16384"))
+                .count(),
+            1,
+            "{dedup_flags:?}"
+        );
+
+        for (target, var) in [
+            (
+                "x86_64-unknown-linux-gnu",
+                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+            ),
+            (
+                "aarch64-apple-darwin",
+                "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS",
+            ),
+            (
+                "x86_64-pc-windows-msvc",
+                "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS",
+            ),
+            (
+                "armv7-linux-androideabi",
+                "CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS",
+            ),
+        ] {
+            let found = changes(target, "/w", &[]);
+            let other = rust_flag_list(&found, var);
+            assert!(
+                !other.iter().any(|w| w.contains("max-page-size=16384")),
+                "{target}: {other:?}"
+            );
+        }
     }
 }

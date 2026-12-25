@@ -780,6 +780,65 @@ fn geosite_reads_the_dat() {
 }
 
 #[test]
+fn a_domain_regex_ignores_the_case_of_pattern_and_name() {
+    let kit = Kit::new();
+    let entries = [r"DOMAIN-REGEX,^Set\.Example\.COM$"].map(String::from);
+    let parsed = RuleSet::from_entries(Behavior::Classical, &entries, &kit.env(8));
+    kit.sets
+        .declare("set", Behavior::Classical)
+        .store(parsed.set);
+    let line = [
+        r"DOMAIN-REGEX,^Inline\.Example\.COM$,INLINE",
+        "RULE-SET,set,SET",
+        "MATCH,W",
+    ];
+    let program = kit.compile(&line, 8);
+    for (host, want) in [
+        ("inline.example.com", pick(0, "INLINE")),
+        ("Inline.Example.COM", pick(0, "INLINE")),
+        ("INLINE.example.com", pick(0, "INLINE")),
+        ("set.example.com", pick(1, "SET")),
+        ("Set.Example.COM", pick(1, "SET")),
+        ("SET.example.com", pick(1, "SET")),
+    ] {
+        assert_eq!(
+            accepted(&kit, &program, &Flow::domain(host)),
+            want,
+            "{host}"
+        );
+    }
+}
+
+/// mihomo lower-cases the name (`component/geodata/router/condition.go:118`) and compiles these
+/// with their case, so one that spells a capital without `(?i)` matches no name.
+#[test]
+fn a_geosite_regexp_meets_the_name_in_lower_case() {
+    let kit = Kit::new();
+    let domains: &[(i32, &str, &[&str])] = &[
+        (1, r"^lower[0-9]\.example\.com$", &[]),
+        (1, r"(?i)^Either\.example\.com$", &[]),
+        (1, r"^Capital\.example\.com$", &[]),
+    ];
+    std::fs::write(kit.dir.path().join("GeoSite.dat"), site("cn", domains)).unwrap();
+    let program = kit.compile(&["GEOSITE,cn,CN", "MATCH,W"], 8);
+    for (host, matched) in [
+        ("lower1.example.com", true),
+        ("LOWER1.Example.com", true),
+        ("either.example.com", true),
+        ("EITHER.example.com", true),
+        ("capital.example.com", false),
+        ("Capital.example.com", false),
+    ] {
+        let want = if matched { pick(0, "CN") } else { pick(1, "W") };
+        assert_eq!(
+            accepted(&kit, &program, &Flow::domain(host)),
+            want,
+            "{host}"
+        );
+    }
+}
+
+#[test]
 fn a_hyphen_after_a_class_escape_is_a_literal_inline_and_in_a_rule_set() {
     let kit = Kit::new();
     let entries = [r"DOMAIN-REGEX,^int[\w-\.]+iqiyi\.com$"].map(String::from);

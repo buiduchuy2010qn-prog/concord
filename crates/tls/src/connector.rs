@@ -89,6 +89,7 @@ impl TlsEvasion {
                 io,
                 decoy.clone(),
                 self.decoy_env.clone(),
+                self.fragment.clone(),
                 tasks.clone(),
             ) {
                 Ok(wrapped) => return wrapped,

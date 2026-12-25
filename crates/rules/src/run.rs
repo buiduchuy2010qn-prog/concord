@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 use concord_common::{FlowMeta, RouteState};
 use smallvec::SmallVec;
 
-use crate::eval::{Ev, Node, Yield};
+use crate::eval::{Ev, Names, Node, Yield};
 use crate::observed::Observed;
 use crate::prog::{Op, Prog, host_holds};
 use crate::program::{MatchCtx, RouteProgram, RuleRef, Step};
@@ -237,9 +237,11 @@ impl<'p> Run<'p> {
         track: &mut T,
     ) -> Step<'p> {
         let program = self.program;
+        let names = Names::of(state);
         let mut ev = Ev::new(
             flow,
             state,
+            &names,
             ctx.geo,
             ctx.dscp,
             std::mem::take(&mut self.replay),

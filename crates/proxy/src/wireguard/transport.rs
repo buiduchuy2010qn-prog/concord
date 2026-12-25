@@ -7,11 +7,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 
 use arc_swap::ArcSwap;
+use bytes::BytesMut;
 use concord_common::{
     Address, Datagram, PacketBuf, PacketSession, RecvBatch, recv_packet, send_packet,
 };
 use concord_platform::{UDP_BATCH, UdpBatch};
-use gotatun::packet::{Packet, PacketBufPool};
+use gotatun::packet::{Packet, PacketBufPool, WgData};
 use gotatun::udp::{UdpRecv, UdpSend, UdpTransportFactory, UdpTransportFactoryParams};
 use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
@@ -63,6 +64,7 @@ pub(super) struct Wire {
     reserved: Arc<Reserved>,
     amnezia: Option<Arc<Amnezia>>,
     broken: Arc<Breaker>,
+    largest: usize,
 }
 
 pub(super) struct WireFactory(Option<Wire>);
@@ -73,12 +75,18 @@ impl WireFactory {
         reserved: Arc<Reserved>,
         amnezia: Option<Arc<Amnezia>>,
         broken: Arc<Breaker>,
+        mtu: usize,
     ) -> Self {
+        let pad = amnezia
+            .as_ref()
+            .map_or(0, |amnezia| amnezia.transport_pad());
         WireFactory(Some(Wire {
             carrier,
             reserved,
             amnezia,
             broken,
+            // A peer pads what it sends to 16 bytes, up to its own MTU.
+            largest: mtu.next_multiple_of(16) + WgData::OVERHEAD + pad,
         }))
     }
 }
@@ -108,6 +116,8 @@ pub(super) struct WireRecv {
     carrier: Carrier,
     amnezia: Option<Arc<Amnezia>>,
     broken: Arc<Breaker>,
+    /// The longest datagram a packet of this node's MTU makes.
+    largest: usize,
 }
 
 impl UdpTransportFactory for WireFactory {
@@ -152,6 +162,7 @@ impl Wire {
                 carrier: self.carrier,
                 amnezia: self.amnezia,
                 broken: self.broken,
+                largest: self.largest,
             },
         )
     }
@@ -301,9 +312,55 @@ impl UdpSend for WireSend {
     }
 }
 
+fn copied(pool: &PacketBufPool, data: &[u8]) -> Packet {
+    let mut packet = pool.get();
+    let Some(slot) = packet.get_mut(..data.len()) else {
+        return Packet::copy_from(data);
+    };
+    slot.copy_from_slice(data);
+    packet.truncate(data.len());
+    packet
+}
+
 fn clear_reserved(packet: &mut Packet) {
     if let Some(slot) = packet.get_mut(1..HEADER_LEN) {
         slot.fill(0);
+    }
+}
+
+impl WireRecv {
+    async fn recv_socket(
+        &self,
+        sockets: &[Arc<UdpSocket>],
+        pool: &PacketBufPool,
+    ) -> io::Result<(Packet, SocketAddr)> {
+        let mut packet = pool.get();
+        if packet.len() < self.largest {
+            packet = Packet::from_bytes(BytesMut::zeroed(self.largest));
+        }
+        loop {
+            let result = poll_fn(|cx| {
+                let mut buf = ReadBuf::new(&mut packet);
+                for socket in sockets {
+                    if let Poll::Ready(result) = socket.poll_recv_from(cx, &mut buf) {
+                        return Poll::Ready(result.map(|from| (buf.filled().len(), from)));
+                    }
+                }
+                Poll::Pending
+            })
+            .await;
+            match result {
+                Ok((len, from)) => {
+                    packet.truncate(len);
+                    return Ok((packet, from));
+                }
+                // Windows reports an ICMP port unreachable for an earlier datagram as a read error.
+                Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {}
+                // WSAEMSGSIZE: the datagram was longer than the buffer.
+                Err(err) if cfg!(windows) && err.raw_os_error() == Some(10040) => {}
+                Err(err) => return Err(err),
+            }
+        }
     }
 }
 
@@ -335,14 +392,9 @@ impl UdpRecv for WireRecv {
             .await
             .inspect_err(|_| self.broken.trip())?;
             for (data, from) in batch.iter() {
-                let mut packet = pool.get();
-                let len = data.len().min(packet.len());
-                if let Some((dst, src)) = packet.get_mut(..len).zip(data.get(..len)) {
-                    dst.copy_from_slice(src);
-                    packet.truncate(len);
-                    clear_reserved(&mut packet);
-                    packets.push((packet, from));
-                }
+                let mut packet = copied(pool, data);
+                clear_reserved(&mut packet);
+                packets.push((packet, from));
             }
         } else {
             packets.push(self.recv_from(pool).await?);
@@ -352,46 +404,17 @@ impl UdpRecv for WireRecv {
 
     async fn recv_from(&mut self, pool: &mut PacketBufPool) -> io::Result<(Packet, SocketAddr)> {
         loop {
-            let mut packet = pool.get();
             let received = match &self.carrier {
-                Carrier::Sockets(sockets) => loop {
-                    let result = poll_fn(|cx| {
-                        let mut buf = ReadBuf::new(&mut packet);
-                        for socket in sockets {
-                            if let Poll::Ready(result) = socket.poll_recv_from(cx, &mut buf) {
-                                return Poll::Ready(result.map(|from| (buf.filled().len(), from)));
-                            }
-                        }
-                        Poll::Pending
-                    })
-                    .await;
-                    // Windows reports an ICMP port unreachable for an earlier datagram as a read error.
-                    if result
-                        .as_ref()
-                        .is_err_and(|err| err.kind() == io::ErrorKind::ConnectionReset)
-                    {
-                        continue;
-                    }
-                    break result;
+                Carrier::Sockets(sockets) => self.recv_socket(sockets, pool).await,
+                Carrier::Session(session) => match recv_packet(&**session).await {
+                    Ok((data, Address::Socket(from))) => Ok((copied(pool, data.as_slice()), from)),
+                    Ok(_) => continue,
+                    Err(err) => Err(err),
                 },
-                Carrier::Session(session) => {
-                    recv_packet(&**session)
-                        .await
-                        .and_then(|(data, from)| match from {
-                            Address::Socket(from) if data.len() <= packet.len() => {
-                                if let Some(slot) = packet.get_mut(..data.len()) {
-                                    slot.copy_from_slice(data.as_slice());
-                                }
-                                Ok((data.len(), from))
-                            }
-                            _ => Err(io::Error::from(io::ErrorKind::InvalidData)),
-                        })
-                }
             };
-            let (len, from) = received.inspect_err(|_| {
+            let (mut packet, from) = received.inspect_err(|_| {
                 self.broken.trip();
             })?;
-            packet.truncate(len);
             if let Some(amnezia) = &self.amnezia {
                 match amnezia.unframe(&mut packet, from) {
                     Some(kept) => {
@@ -429,6 +452,7 @@ mod tests {
             reserved,
             amnezia: None,
             broken: Arc::default(),
+            largest: 0,
         };
         let (send, mut recv) = wire.split();
 
@@ -518,6 +542,7 @@ mod tests {
             reserved: Arc::new(ArcSwap::from_pointee(HashMap::new())),
             amnezia: None,
             broken: Arc::default(),
+            largest: 0,
         };
         let (send, _recv) = wire.split();
         assert_eq!(send.max_number_of_packets_to_send(), SEND_BATCH);
@@ -555,6 +580,7 @@ mod tests {
             reserved: Arc::new(ArcSwap::from_pointee(HashMap::new())),
             amnezia: None,
             broken: Arc::default(),
+            largest: 0,
         };
         let (_send, mut recv) = wire.split();
         for tag in 0..4u8 {
@@ -577,6 +603,88 @@ mod tests {
             assert_eq!(*from, theirs.local_addr().unwrap());
             assert_eq!(&packet[..], &[4, 0, 0, 0, u8::try_from(i).unwrap()]);
         }
+    }
+
+    async fn received(recv: &mut WireRecv) -> (Packet, SocketAddr) {
+        let mut packets = Vec::new();
+        let mut pool = PacketBufPool::new(1);
+        let mut batch = RecvBatch::default();
+        let receiving = recv.recv_many_from(&mut batch, &mut pool, &mut packets);
+        tokio::time::timeout(std::time::Duration::from_secs(10), receiving)
+            .await
+            .unwrap()
+            .unwrap();
+        packets.remove(0)
+    }
+
+    fn receiver(carrier: Carrier, mtu: usize) -> (WireRecv, Arc<Breaker>) {
+        let broken = Arc::<Breaker>::default();
+        let factory = WireFactory::new(carrier, Arc::default(), None, broken.clone(), mtu);
+        (factory.0.unwrap().split().1, broken)
+    }
+
+    #[tokio::test]
+    async fn a_full_packet_padded_by_a_peer_of_a_larger_mtu_is_received_whole() {
+        let ours = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let theirs = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let to = ours.local_addr().unwrap();
+        let (mut recv, _) = receiver(Carrier::Sockets(vec![ours]), 9000);
+        let mut datagram = vec![7; 9008 + WgData::OVERHEAD];
+        datagram[..4].copy_from_slice(&[4, 0, 0, 0]);
+        theirs.send_to(&datagram, to).await.unwrap();
+        let (packet, _) = received(&mut recv).await;
+        assert_eq!(packet[..], datagram[..]);
+    }
+
+    #[tokio::test]
+    async fn a_datagram_longer_than_the_buffer_leaves_the_tunnel_up() {
+        let ours = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let theirs = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let to = ours.local_addr().unwrap();
+        let (mut recv, broken) = receiver(Carrier::Sockets(vec![ours]), 1408);
+        theirs.send_to(&[4; 8000], to).await.unwrap();
+        theirs.send_to(&[4, 0, 0, 0, 9], to).await.unwrap();
+        while received(&mut recv).await.0[..] != [4, 0, 0, 0, 9] {}
+        assert!(!broken.tripped());
+    }
+
+    /// Hands out what it holds, then waits.
+    struct Arrived(std::sync::Mutex<Vec<Address>>);
+
+    impl PacketSession for Arrived {
+        fn poll_send_with(
+            &self,
+            _: &mut std::task::Context<'_>,
+            _: Option<&mut concord_common::waiters::Ticket>,
+            _: &mut PacketBuf,
+            _: &Address,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_recv(
+            &self,
+            _: &mut std::task::Context<'_>,
+            packet: &mut PacketBuf,
+        ) -> Poll<io::Result<Address>> {
+            let Some(from) = concord_common::sync::lock(&self.0).pop() else {
+                return Poll::Pending;
+            };
+            *packet = PacketBuf::take();
+            packet.extend_from_slice(&[4, 0, 0, 0, 9]);
+            Poll::Ready(Ok(from))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_datagram_whose_source_is_a_name_is_dropped_alone() {
+        let peer: SocketAddr = "198.51.100.10:51820".parse().unwrap();
+        let arrived = vec![Address::Socket(peer), Address::new("peer.example", 51820)];
+        let session = Arc::new(Arrived(std::sync::Mutex::new(arrived)));
+        let (mut recv, broken) = receiver(Carrier::Session(session), 1408);
+        let (packet, from) = received(&mut recv).await;
+        assert_eq!((&packet[..], from), (&[4, 0, 0, 0, 9][..], peer));
+        assert!(!broken.tripped());
     }
 
     #[tokio::test]
@@ -614,6 +722,7 @@ mod tests {
             reserved: Arc::default(),
             amnezia: None,
             broken: Arc::clone(&broken),
+            largest: 0,
         };
         let (send, _recv) = wire.split();
         let peer: SocketAddr = "198.51.100.10:51820".parse().unwrap();

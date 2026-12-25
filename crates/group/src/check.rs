@@ -1,9 +1,12 @@
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use concord_common::sync::lock;
 use concord_config::filter::{Matcher, compile_pattern};
+use futures_util::FutureExt;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::sync::Notify;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use tokio_util::sync::CancellationToken;
@@ -83,6 +86,7 @@ pub struct Check {
     base: Instant,
     last_touch: AtomicU64,
     kick: Notify,
+    loaded: CancellationToken,
     round: tokio::sync::Mutex<Memo>,
 }
 
@@ -119,6 +123,7 @@ impl Check {
             base: Instant::now(),
             last_touch: AtomicU64::new(0),
             kick: Notify::new(),
+            loaded: CancellationToken::new(),
             round: tokio::sync::Mutex::new(Memo::default()),
         })
     }
@@ -141,8 +146,38 @@ impl Check {
         self.last_touch.store(millis + 1, Ordering::Relaxed);
     }
 
-    pub(crate) fn kick(&self) {
-        self.kick.notify_one();
+    pub(crate) fn nodes_loaded(&self) {
+        self.loaded.cancel();
+        if self.period().is_some() {
+            self.kick.notify_one();
+        }
+    }
+
+    /// Until a provider behind a listed group loads, that group may be tested as its empty fallback.
+    fn nested_loads(&self) -> Vec<CancellationToken> {
+        let mut pending: Vec<Node> = self.static_list().map_or_else(Vec::new, |own| own.to_vec());
+        let mut seen = HashSet::new();
+        let mut loads = Vec::new();
+        while let Some(node) = pending.pop() {
+            let Node::Group(group) = node else {
+                continue;
+            };
+            if !seen.insert(group.name().clone()) {
+                continue;
+            }
+            for check in group.checks() {
+                match &check.source {
+                    Source::Static { nodes, .. } => pending.extend(nodes.iter().cloned()),
+                    Source::Provider(_) if check.loaded.is_cancelled() => {}
+                    Source::Provider(_) => loads.push(check.loaded.clone()),
+                }
+            }
+        }
+        loads
+    }
+
+    async fn forget_round(&self) {
+        self.round.lock().await.at = None;
     }
 
     fn skip_for_laziness(&self) -> bool {
@@ -274,7 +309,7 @@ impl Check {
 
     /// Callers arriving while a round runs wait for it and share its result,
     /// and one arriving within a second of its end reuses it; a round that
-    /// started before the nodes were replaced does not count.
+    /// started before the nodes were replaced, or that `forget_round` cleared, does not count.
     pub async fn check(&self, owner: &Outbounds) {
         loop {
             let (version, nodes) = self.nodes();
@@ -308,10 +343,13 @@ pub(crate) async fn process(
     stop: CancellationToken,
     period: Duration,
 ) {
+    let loads = check.nested_loads().into_iter();
+    let mut loads: FuturesUnordered<_> = loads.map(CancellationToken::cancelled_owned).collect();
     let mut ticker = interval_at(Instant::now() + period, period);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut first = true;
     loop {
+        let mut reuse = true;
         if !first {
             tokio::select! {
                 _ = stop.cancelled() => return,
@@ -321,6 +359,10 @@ pub(crate) async fn process(
                     }
                 }
                 _ = check.kick.notified() => {}
+                Some(()) = loads.next() => {
+                    while let Some(Some(())) = loads.next().now_or_never() {}
+                    reuse = false;
+                }
             }
         }
         first = false;
@@ -329,7 +371,12 @@ pub(crate) async fn process(
         };
         tokio::select! {
             _ = stop.cancelled() => return,
-            _ = check.check(&outbounds) => {}
+            () = async {
+                if !reuse {
+                    check.forget_round().await;
+                }
+                check.check(&outbounds).await;
+            } => {}
         }
     }
 }

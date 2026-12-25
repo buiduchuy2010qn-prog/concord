@@ -45,6 +45,7 @@ struct Activity {
     waiting_mono_ms: AtomicU64,
     waiting_wall_ms: AtomicU64,
     tx_bytes: AtomicU64,
+    tx_since_last_rx: AtomicU64,
     rx_bytes: AtomicU64,
     probing: AtomicBool,
     created: Instant,
@@ -56,6 +57,7 @@ impl Activity {
             waiting_mono_ms: AtomicU64::new(0),
             waiting_wall_ms: AtomicU64::new(0),
             tx_bytes: AtomicU64::new(0),
+            tx_since_last_rx: AtomicU64::new(0),
             rx_bytes: AtomicU64::new(0),
             probing: AtomicBool::new(false),
             created: Instant::now(),
@@ -68,6 +70,8 @@ impl Activity {
 
     fn on_outbound(&self, bytes: usize) {
         self.tx_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.tx_since_last_rx
+            .fetch_add(bytes as u64, Ordering::Relaxed);
         let mono = self.elapsed_mono_ms().max(1);
         if self
             .waiting_mono_ms
@@ -82,11 +86,13 @@ impl Activity {
 
     fn on_inbound(&self, bytes: usize) {
         self.rx_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.tx_since_last_rx.store(0, Ordering::Release);
         self.waiting_mono_ms.store(0, Ordering::Release);
         self.probing.store(false, Ordering::Release);
     }
 
     fn rearm(&self, now_mono: u64, now_wall: u64) {
+        self.tx_since_last_rx.store(0, Ordering::Release);
         self.waiting_mono_ms
             .store(now_mono.max(1), Ordering::Release);
         self.waiting_wall_ms.store(now_wall, Ordering::Release);
@@ -109,8 +115,7 @@ struct StallSample {
     wait_wall: u64,
     now_mono: u64,
     now_wall: u64,
-    tx_bytes: u64,
-    rx_bytes: u64,
+    tx_since_last_rx: u64,
     probing: bool,
 }
 
@@ -123,7 +128,7 @@ fn evaluate_stall(s: StallSample) -> StallDecision {
     if wall_elapsed.abs_diff(mono_elapsed) > DOZE_SKEW_TOLERANCE_MS {
         return StallDecision::ResetDozeSkew;
     }
-    if s.tx_bytes >= DATA_CHECK_BYTES && s.rx_bytes == 0 && mono_elapsed >= STALL_PROBE_AFTER_MS {
+    if s.tx_since_last_rx >= DATA_CHECK_BYTES && mono_elapsed >= STALL_PROBE_AFTER_MS {
         return StallDecision::Stalled;
     }
     if mono_elapsed >= STALL_TIMEOUT_MS {
@@ -385,6 +390,7 @@ async fn stall_watch(
         let now_mono = activity.elapsed_mono_ms();
         let now_wall = unix_wall_ms();
         let tx = activity.tx_bytes.load(Ordering::Relaxed);
+        let tx_since_last_rx = activity.tx_since_last_rx.load(Ordering::Acquire);
         let rx = activity.rx_bytes.load(Ordering::Relaxed);
         let probing = activity.probing.load(Ordering::Acquire);
         let sample = StallSample {
@@ -392,8 +398,7 @@ async fn stall_watch(
             wait_wall,
             now_mono,
             now_wall,
-            tx_bytes: tx,
-            rx_bytes: rx,
+            tx_since_last_rx,
             probing,
         };
         match evaluate_stall(sample) {
@@ -413,8 +418,9 @@ async fn stall_watch(
             }
             StallDecision::Stalled => {
                 tracing::warn!(
-                    "MASQUE tunnel stalled ({}ms without inbound reply, tx={}B, rx={}B); closing for reconnect",
+                    "MASQUE tunnel stalled ({}ms without inbound reply, tx_window={}B, tx={}B, rx={}B); closing for reconnect",
                     now_mono.saturating_sub(wait_mono),
+                    tx_since_last_rx,
                     tx,
                     rx
                 );
@@ -663,57 +669,75 @@ mod stall_tests {
 
     #[test]
     fn evaluate_stall_idle_active_probe_timeout_doze_and_data_check() {
-        let mk = |wait_mono, wait_wall, now_mono, now_wall, tx_bytes, rx_bytes, probing| {
+        let mk = |wait_mono, wait_wall, now_mono, now_wall, tx_since_last_rx, probing| {
             evaluate_stall(StallSample {
                 wait_mono,
                 wait_wall,
                 now_mono,
                 now_wall,
-                tx_bytes,
-                rx_bytes,
+                tx_since_last_rx,
                 probing,
             })
         };
+        assert_eq!(mk(0, 1000, 10_000, 10_000, 0, false), StallDecision::Idle);
         assert_eq!(
-            mk(0, 1000, 10_000, 10_000, 0, 0, false),
-            StallDecision::Idle
-        );
-        assert_eq!(
-            mk(1000, 50_000, 3_500, 52_500, 500, 0, false),
+            mk(1000, 50_000, 3_500, 52_500, 500, false),
             StallDecision::Active
         );
         assert_eq!(
-            mk(1000, 50_000, 4_000, 53_000, 500, 0, false),
+            mk(1000, 50_000, 4_000, 53_000, 500, false),
             StallDecision::Probe
         );
         assert_eq!(
-            mk(1000, 50_000, 4_500, 53_500, 500, 0, true),
+            mk(1000, 50_000, 4_500, 53_500, 500, true),
             StallDecision::Active
         );
         assert_eq!(
-            mk(1000, 50_000, 7_000, 56_000, 500, 0, true),
+            mk(1000, 50_000, 7_000, 56_000, 500, true),
             StallDecision::Stalled
         );
         // Android Doze: monotonic advanced 2s while wall clock jumped 25s -> reset instead of stall.
         assert_eq!(
-            mk(1000, 50_000, 3_000, 75_000, 500, 0, false),
+            mk(1000, 50_000, 3_000, 75_000, 500, false),
             StallDecision::ResetDozeSkew
         );
-        // 100 KB sent with zero inbound reply after 3s -> immediate stall teardown.
+        // 100 KB sent without any inbound reply in the current window after 3s -> immediate stall teardown.
         assert_eq!(
-            mk(1000, 50_000, 4_000, 53_000, DATA_CHECK_BYTES, 0, false),
+            mk(1000, 50_000, 4_000, 53_000, DATA_CHECK_BYTES, false),
             StallDecision::Stalled
         );
     }
 
     #[test]
-    fn activity_resets_waiting_window_on_inbound_packet() {
+    fn activity_resets_waiting_window_and_detects_mid_session_blackhole() {
         let activity = Activity::new();
-        activity.on_outbound(1200);
+        activity.on_outbound(DATA_CHECK_BYTES as usize);
         assert_ne!(activity.waiting_mono_ms.load(Ordering::Acquire), 0);
+        assert_eq!(
+            activity.tx_since_last_rx.load(Ordering::Acquire),
+            DATA_CHECK_BYTES
+        );
+        // Receiving an inbound packet clears both the wait timer and per-window tx counter.
         activity.on_inbound(64);
         assert_eq!(activity.waiting_mono_ms.load(Ordering::Acquire), 0);
+        assert_eq!(activity.tx_since_last_rx.load(Ordering::Acquire), 0);
         assert_eq!(activity.rx_bytes.load(Ordering::Relaxed), 64);
+
+        // Mid-session blackhole (rx_bytes > 0) still trips DATA_CHECK after 100 KB outbound.
+        activity.on_outbound(DATA_CHECK_BYTES as usize);
+        assert_eq!(
+            activity.tx_since_last_rx.load(Ordering::Acquire),
+            DATA_CHECK_BYTES
+        );
+        let decision = evaluate_stall(StallSample {
+            wait_mono: 10_000,
+            wait_wall: 50_000,
+            now_mono: 10_000 + STALL_PROBE_AFTER_MS,
+            now_wall: 50_000 + STALL_PROBE_AFTER_MS,
+            tx_since_last_rx: activity.tx_since_last_rx.load(Ordering::Acquire),
+            probing: false,
+        });
+        assert_eq!(decision, StallDecision::Stalled);
     }
 
     #[test]

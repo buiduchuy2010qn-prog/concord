@@ -351,6 +351,9 @@ fn v_share_query(f: Fields<'_>) -> Query {
         write_decoy_query(&mut query, f.sub("decoy-opts"));
     }
     set_if(&mut query, "sni", f.str("servername"));
+    if f.flag("skip-cert-verify") {
+        set(&mut query, "allowInsecure", "1");
+    }
     if f.flag("packet-addr") {
         set(&mut query, "packetEncoding", "packet");
     } else if !f.flag("xudp") {
@@ -422,13 +425,19 @@ fn trojan(f: Fields<'_>) -> String {
     match network.as_str() {
         "ws" | "httpupgrade" => {
             let opts = f.sub("ws-opts");
-            if !opts.sub("headers").str("Host").is_empty()
-                || (network == "httpupgrade" && opts.flag("v2ray-http-upgrade-fast-open"))
-            {
+            if network == "httpupgrade" && opts.flag("v2ray-http-upgrade-fast-open") {
                 return String::new();
             }
             set(&mut query, "type", &network);
             set_if(&mut query, "path", opts.str("path"));
+            let headers = opts.sub("headers");
+            let host = headers.str("Host");
+            let host = if host.is_empty() {
+                headers.str("host")
+            } else {
+                host
+            };
+            set_if(&mut query, "host", host);
         }
         "grpc" => {
             set(&mut query, "type", "grpc");

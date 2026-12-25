@@ -68,6 +68,19 @@ fn format_float(f: f64) -> String {
     }
 }
 
+fn go_float(text: &str) -> Option<f64> {
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    match unsigned {
+        ".inf" | ".Inf" | ".INF" if text.starts_with('-') => Some(f64::NEG_INFINITY),
+        ".inf" | ".Inf" | ".INF" => Some(f64::INFINITY),
+        ".nan" | ".NaN" | ".NAN" => Some(f64::NAN),
+        _ if unsigned.starts_with(|c: char| c.is_ascii_digit() || c == '.') => {
+            text.parse().ok().filter(|number: &f64| number.is_finite())
+        }
+        _ => None,
+    }
+}
+
 pub fn to_i128(value: &Value) -> Option<i128> {
     match value {
         Value::Number(n) => n
@@ -75,7 +88,12 @@ pub fn to_i128(value: &Value) -> Option<i128> {
             .map(i128::from)
             .or_else(|| n.as_u64().map(i128::from))
             .or_else(|| n.as_f64().map(|f| f as i128)),
-        Value::String(s) => parse_int_base0(s.trim()),
+        // The YAML reader keeps `30.0` and `1e3` as text, quoted or not; go-yaml reads the plain
+        // ones as floats, which mihomo takes for an integer.
+        Value::String(s) => parse_int_base0(s.trim()).or_else(|| {
+            let whole = go_float(s.trim()).filter(|f| f.fract() == 0.0)?;
+            Some(whole as i128)
+        }),
         _ => None,
     }
 }
@@ -515,5 +533,72 @@ pub fn value_to_strings(value: &Value) -> Vec<String> {
     match value {
         Value::Array(items) => items.iter().filter_map(scalar_text).collect(),
         other => scalar_text(other).into_iter().collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::proxy::Transport;
+    use crate::{Capabilities, LoadOptions, ProxyKind, load_str};
+
+    #[test]
+    fn to_i128_reads_whole_numbers_written_as_floats() {
+        assert_eq!(to_i128(&json!("30.0")), Some(30));
+        assert_eq!(to_i128(&json!("1e3")), Some(1000));
+        assert_eq!(to_i128(&json!("-5.0")), Some(-5));
+        assert_eq!(to_i128(&json!("+2e2")), Some(200));
+        assert_eq!(to_i128(&json!("30.5")), None);
+        assert_eq!(to_i128(&json!(".inf")), None);
+        assert_eq!(to_i128(&json!(".nan")), None);
+        assert_eq!(to_i128(&json!("not-a-number")), None);
+    }
+
+    #[test]
+    fn an_integer_written_as_a_float_is_read_and_text_keeps_its_spelling() {
+        let options = LoadOptions {
+            capabilities: Capabilities::full(),
+            ..LoadOptions::default()
+        };
+        let load = |period: &str| {
+            let text = format!(
+                "proxies:
+  - {{name: 1.10, type: ss, server: a.test, port: 443.0, cipher: aes-128-gcm, password: 30.0}}
+  - name: v
+    type: vless
+    server: a.test
+    port: 443
+    uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+    tls: true
+    network: xhttp
+    reality-opts: {{public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA, short-id: 1e10}}
+    xhttp-opts: {{path: /, reuse-settings: {{h-keep-alive-period: {period}}}}}
+"
+            );
+            load_str(&text, &options)
+        };
+        for (written, expected) in [("30.0", 30), ("30.5", 30), ("1e3", 1000), ("\"30.0\"", 30)] {
+            let profile = load(written).unwrap_or_else(|err| panic!("{written}: {err}"));
+            let [ss, vless] = profile.proxies.as_slice() else {
+                panic!("{written}: {:?}", profile.proxies);
+            };
+            let (ProxyKind::Ss(ss_opts), ProxyKind::Vless(vless)) = (&ss.kind, &vless.kind) else {
+                panic!("{written}: {:?}", profile.proxies);
+            };
+            assert_eq!(
+                (ss.name.as_str(), ss_opts.password.as_str(), ss_opts.port),
+                ("1.10", "30.0", 443)
+            );
+            assert_eq!(vless.tls.reality.as_ref().unwrap().short_id, "1e10");
+            let Transport::Xhttp(xhttp) = &vless.transport else {
+                panic!("{written}: {:?}", vless.transport);
+            };
+            let period = xhttp.reuse.as_ref().unwrap().h_keep_alive_period;
+            assert_eq!(period, expected, "{written}");
+        }
+        let err = load("\"30.5\"").unwrap_err().to_string();
+        assert!(err.contains("h-keep-alive-period"), "{err}");
     }
 }

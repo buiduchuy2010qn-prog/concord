@@ -175,6 +175,14 @@ pub fn c_compiler(
         }
         "windows" if target.arch == "arm64" => ("aarch64-w64-mingw32-clang".into(), Vec::new()),
         "windows" => ("gcc".into(), Vec::new()),
+        "android" if target.arch == "arm64" => {
+            link_flags = Some("-Wl,-z,max-page-size=16384".to_string());
+            match named {
+                Some(program) => (program.to_os_string(), Vec::new()),
+                None if native => ("cc".into(), Vec::new()),
+                None => return Err("it names no C compiler for cgo".into()),
+            }
+        }
         _ => match named {
             Some(program) => (program.to_os_string(), Vec::new()),
             None if native => ("cc".into(), Vec::new()),

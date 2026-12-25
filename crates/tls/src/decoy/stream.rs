@@ -93,6 +93,7 @@ struct JobArgs {
     local: SocketAddr,
     remote: SocketAddr,
     opt: DecoyOptions,
+    fragment: Option<crate::TlsFragmentOptions>,
     env: Option<(Arc<dyn SocketFactory>, SockOpts)>,
 }
 
@@ -128,6 +129,7 @@ pub(crate) struct DecoyStream {
     local: SocketAddr,
     remote: SocketAddr,
     opt: DecoyOptions,
+    fragment: Option<crate::TlsFragmentOptions>,
     env: Option<Arc<dyn DecoyEnvLookup>>,
     tasks: Tasks,
     phase: Phase,
@@ -145,6 +147,7 @@ impl DecoyStream {
         io: BoxStream,
         opt: DecoyOptions,
         env: Option<Arc<dyn DecoyEnvLookup>>,
+        fragment: Option<crate::TlsFragmentOptions>,
         tasks: Tasks,
     ) -> Result<BoxStream, BoxStream> {
         if !DECOY_SUPPORTED {
@@ -170,6 +173,7 @@ impl DecoyStream {
             local,
             remote,
             opt,
+            fragment,
             env,
             tasks,
             phase: Phase::First,
@@ -188,7 +192,7 @@ impl DecoyStream {
         env: Option<Arc<dyn DecoyEnvLookup>>,
         tasks: Tasks,
     ) -> BoxStream {
-        Self::try_wrap(io, opt, env, tasks).unwrap_or_else(|io| io)
+        Self::try_wrap(io, opt, env, None, tasks).unwrap_or_else(|io| io)
     }
 
     fn start_job(&mut self, data: Vec<u8>, skip: usize, first: bool) -> io::Result<()> {
@@ -208,6 +212,7 @@ impl DecoyStream {
             local: self.local,
             remote: self.remote,
             opt: self.opt.clone(),
+            fragment: self.fragment.clone(),
             env,
         };
         let handle = self.tasks.spawn_blocking(move || run_decoy_job(args));
@@ -301,20 +306,62 @@ fn write_all_std(sock: &mut std::net::TcpStream, bytes: &[u8]) -> io::Result<()>
     Ok(())
 }
 
+struct FallbackData<'a> {
+    prefix: &'a [u8],
+    payload: &'a [u8],
+    original_len: usize,
+}
+
+fn write_fragmented_std(
+    sock: &mut std::net::TcpStream,
+    records: &[Vec<u8>],
+    tail: &[u8],
+    opts: &crate::TlsFragmentOptions,
+) -> io::Result<()> {
+    for (idx, rec) in records.iter().enumerate() {
+        write_all_std(sock, rec)?;
+        if idx + 1 < records.len() {
+            let delay_ms = crate::fragment::pick_interval_ms(opts, idx);
+            if delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(u64::from(delay_ms)));
+            }
+        }
+    }
+    if !tail.is_empty() {
+        write_all_std(sock, tail)?;
+    }
+    Ok(())
+}
+
 fn unchanged(
     mut sock: std::net::TcpStream,
-    write_data: &[u8],
-    original_len: usize,
+    data: FallbackData<'_>,
     strict: bool,
+    fragment: Option<&crate::TlsFragmentOptions>,
     why: &str,
 ) -> io::Result<DecoyOutcome> {
     if strict {
         return Err(io::Error::other(format!("decoy222 strict: {why}")));
     }
+    if !data.prefix.is_empty() {
+        write_all_std(&mut sock, data.prefix)?;
+    }
+    if let Some(opts) = fragment
+        && let Some((records, tail)) = crate::fragment::split_for_fallback(data.payload, opts)
+    {
+        tracing::warn!("decoy222: falling back to TLS fragment, {why}");
+        write_fragmented_std(&mut sock, &records, &tail, opts)?;
+        return Ok(DecoyOutcome {
+            original_len: data.original_len,
+            cleanup: None,
+            watch: None,
+            advance_after_first: false,
+        });
+    }
     tracing::warn!("decoy222: sent unchanged, {why}");
-    write_all_std(&mut sock, write_data)?;
+    write_all_std(&mut sock, data.payload)?;
     Ok(DecoyOutcome {
-        original_len,
+        original_len: data.original_len,
         cleanup: None,
         watch: None,
         advance_after_first: false,
@@ -323,17 +370,38 @@ fn unchanged(
 
 fn run_decoy_job(mut args: JobArgs) -> io::Result<DecoyOutcome> {
     let original_len = args.data.len();
+    let pre = args.data.get(..args.skip).unwrap_or_default();
     let payload = args.data.get(args.skip..).unwrap_or_default();
     let plan = match build_decoy_plan(payload, &args.opt) {
         Ok(p) => p,
         Err(why) => {
-            return unchanged(args.sock, &args.data, original_len, args.opt.strict, why);
+            return unchanged(
+                args.sock,
+                FallbackData {
+                    prefix: pre,
+                    payload,
+                    original_len,
+                },
+                args.opt.strict,
+                args.fragment.as_ref(),
+                why,
+            );
         }
     };
     if let Some(why) = plan.fallback_why
         && args.opt.strict
     {
-        return unchanged(args.sock, &args.data, original_len, true, why);
+        return unchanged(
+            args.sock,
+            FallbackData {
+                prefix: pre,
+                payload,
+                original_len,
+            },
+            true,
+            None,
+            why,
+        );
     }
     let key = if args.opt.drop == DecoyDropMode::Auto {
         ttl_key(args.local, args.remote)
@@ -343,14 +411,17 @@ fn run_decoy_job(mut args: JobArgs) -> io::Result<DecoyOutcome> {
     let Some(drop) = pick_drop(&args, &key) else {
         return unchanged(
             args.sock,
-            &args.data,
-            original_len,
+            FallbackData {
+                prefix: pre,
+                payload,
+                original_len,
+            },
             args.opt.strict,
+            args.fragment.as_ref(),
             "no usable drop mode",
         );
     };
     let before = tcp_snapshot(&args.sock);
-    let pre = args.data.get(..args.skip).unwrap_or_default();
     if !pre.is_empty() {
         write_all_std(&mut args.sock, pre)?;
     }
@@ -407,9 +478,13 @@ fn run_decoy_job(mut args: JobArgs) -> io::Result<DecoyOutcome> {
             let rest = args.data.get(args.skip..).unwrap_or_default();
             unchanged(
                 args.sock,
-                rest,
-                original_len,
+                FallbackData {
+                    prefix: &[],
+                    payload: rest,
+                    original_len,
+                },
                 args.opt.strict,
+                args.fragment.as_ref(),
                 &err.source.to_string(),
             )
         }
@@ -702,6 +777,7 @@ mod tests {
                 strict: false,
                 hex: Vec::new(),
             },
+            fragment: None,
             env: None,
             tasks: Tasks::new(
                 Default::default(),
@@ -817,6 +893,56 @@ mod tests {
         assert!(
             !cache.works(key, DecoyDrop::KIND_TTL),
             "clean_ack reaching server must not be cleared by worked() on server reply"
+        );
+    }
+
+    #[test]
+    fn unchanged_runtime_fallback_applies_tls_fragment_when_configured() {
+        use std::io::Read;
+        let hello =
+            super::super::plan::build_compact_client_hello("fallback.example.com").unwrap();
+        let (client, mut server) = concord_test_support::std_tcp_pair();
+        let frag = crate::TlsFragmentOptions {
+            lengths: vec![(15, 25)],
+            intervals_ms: vec![(0, 0)],
+            max_split: 0,
+            mode: crate::FragmentMode::Tls,
+        };
+        let outcome = unchanged(
+            client,
+            FallbackData {
+                prefix: &[],
+                payload: &hello,
+                original_len: hello.len(),
+            },
+            false,
+            Some(&frag),
+            "no usable drop mode",
+        )
+        .unwrap();
+        assert_eq!(outcome.original_len, hello.len());
+        assert!(!outcome.advance_after_first);
+
+        let mut got = Vec::new();
+        server.read_to_end(&mut got).unwrap();
+        let mut records = 0usize;
+        let mut body = Vec::new();
+        let mut i = 0usize;
+        while i + 5 <= got.len() {
+            assert_eq!(got[i], 0x16);
+            let len = (usize::from(got[i + 3]) << 8) | usize::from(got[i + 4]);
+            body.extend_from_slice(&got[i + 5..i + 5 + len]);
+            records += 1;
+            i += 5 + len;
+        }
+        assert_eq!(i, got.len());
+        assert!(
+            records >= 2,
+            "runtime decoy fallback must split ClientHello into >=2 TLS records, got {records}"
+        );
+        assert_eq!(
+            concord_common::tls_wire::sniff_client_hello_sni(&body).ok(),
+            Some(b"fallback.example.com".as_slice())
         );
     }
 }

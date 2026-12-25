@@ -1,6 +1,7 @@
 //! Single-condition evaluation: the compiled form of a rule's condition and the
 //! per-step context it runs in.
 
+use std::borrow::Cow;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -133,7 +134,26 @@ pub(crate) fn inbound_bit(kind: InboundKind) -> u32 {
     1 << kind as u32
 }
 
+/// A flow's names as domain rules compare them: in lower case, like the rules' own.
+pub(crate) struct Names<'a> {
+    host: Cow<'a, str>,
+    dialed: Cow<'a, str>,
+    http: Cow<'a, str>,
+}
+
+impl<'a> Names<'a> {
+    pub(crate) fn of(state: &'a RouteState) -> Self {
+        let lower = |name: Option<&'a str>| lowercase(name.unwrap_or(""));
+        Names {
+            host: lower(state.host.as_deref()),
+            dialed: lower(state.dialed.as_deref()),
+            http: lower(state.http.as_deref().map(|http| &*http.host)),
+        }
+    }
+}
+
 pub(crate) struct Ev<'a> {
+    names: &'a Names<'a>,
     pub flow: &'a FlowMeta,
     pub state: &'a RouteState,
     pub geo: &'a GeoStore,
@@ -156,13 +176,9 @@ pub(crate) struct Ev<'a> {
 impl<'a> Ev<'a> {
     /// The names besides `host` an `extended-matching` rule is matched against.
     pub(crate) fn other_hosts(&self) -> [Option<&'a str>; 2] {
-        let state = self.state;
         let host = self.host;
-        let other = |name: Option<&'a str>| name.filter(|name| !name.is_empty() && *name != host);
-        [
-            other(state.dialed.as_deref()),
-            other(state.http.as_deref().map(|http| &*http.host)),
-        ]
+        let other = |name: &'a str| Some(name).filter(|name| !name.is_empty() && *name != host);
+        [other(&self.names.dialed), other(&self.names.http)]
     }
 
     #[allow(
@@ -172,6 +188,7 @@ impl<'a> Ev<'a> {
     pub(crate) fn new(
         flow: &'a FlowMeta,
         state: &'a RouteState,
+        names: &'a Names<'a>,
         geo: &'a GeoStore,
         dscp: u8,
         replay: u32,
@@ -182,9 +199,10 @@ impl<'a> Ev<'a> {
         Ev {
             flow,
             state,
+            names,
             geo,
             dscp,
-            host: state.host.as_deref().unwrap_or(""),
+            host: &names.host,
             observed,
             url_set,
             url_hits,

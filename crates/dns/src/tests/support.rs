@@ -502,7 +502,7 @@ pub fn parse(bytes: &[u8]) -> Message {
     Message::from_vec(bytes).unwrap()
 }
 
-fn quic_server_config(alpn: &[u8]) -> quinn::ServerConfig {
+pub fn quic_server_config(alpn: &[u8]) -> quinn::ServerConfig {
     use quinn::crypto::rustls::QuicServerConfig;
     let (mut tls, _) = concord_test_support::localhost_tls(&[&rustls::version::TLS13]);
     tls.alpn_protocols = vec![alpn.to_vec()];
@@ -515,8 +515,6 @@ pub async fn serve_h3(handler: Handler) -> Server {
 }
 
 pub async fn serve_h3_with(handler: Handler, transport: quinn::TransportConfig) -> Server {
-    use base64::Engine;
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let mut config = quic_server_config(b"h3");
     config.transport_config(Arc::new(transport));
     let endpoint = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
@@ -538,24 +536,31 @@ pub async fn serve_h3_with(handler: Handler, transport: quinn::TransportConfig) 
                     let (handler, counter) = (Arc::clone(&handler), Arc::clone(&counter));
                     tokio::spawn(async move {
                         let (request, mut stream) = resolver.resolve_request().await.unwrap();
-                        let query = request.uri().query().unwrap().strip_prefix("dns=").unwrap();
-                        let req =
-                            Message::from_vec(&URL_SAFE_NO_PAD.decode(query).unwrap()).unwrap();
                         counter.fetch_add(1, Ordering::SeqCst);
-                        let bytes = handler(&req).unwrap().to_vec().unwrap();
-                        let response = http::Response::builder()
-                            .header("content-type", "application/dns-message")
-                            .body(())
-                            .unwrap();
-                        stream.send_response(response).await.unwrap();
-                        stream.send_data(bytes.into()).await.unwrap();
-                        stream.finish().await.unwrap();
+                        answer_h3(&request, &mut stream, &handler).await;
                     });
                 }
             });
         }
     });
     Server { addr, hits }
+}
+
+pub type H3Stream = h3::server::RequestStream<h3_quinn::BidiStream<bytes::Bytes>, bytes::Bytes>;
+
+pub async fn answer_h3(request: &http::Request<()>, stream: &mut H3Stream, handler: &Handler) {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let query = request.uri().query().unwrap().strip_prefix("dns=").unwrap();
+    let req = Message::from_vec(&URL_SAFE_NO_PAD.decode(query).unwrap()).unwrap();
+    let bytes = handler(&req).unwrap().to_vec().unwrap();
+    let response = http::Response::builder()
+        .header("content-type", "application/dns-message")
+        .body(())
+        .unwrap();
+    stream.send_response(response).await.unwrap();
+    stream.send_data(bytes.into()).await.unwrap();
+    stream.finish().await.unwrap();
 }
 
 pub async fn serve_quic(handler: Handler) -> Server {

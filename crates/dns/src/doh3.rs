@@ -25,6 +25,12 @@ struct Session {
     requests: Requests,
 }
 
+impl Session {
+    fn takes_queries(&self) -> bool {
+        self.conn.close_reason().is_none() && !self.requests.peer_going_away()
+    }
+}
+
 /// `https://` over HTTP/3.
 pub(crate) struct Doh3Client {
     target: DohTarget,
@@ -121,13 +127,13 @@ impl Client for Doh3Client {
         let mut resp = by_deadline(
             cx,
             self.session.exchange(
-                |session| session.conn.close_reason().is_none(),
+                Session::takes_queries,
                 || self.dial(cx),
                 async |session| {
                     let answer = self.round_trip(session.requests.clone(), &bytes).await?;
                     checked_with_id(&query, answer)
                 },
-                close,
+                retire,
             ),
         )
         .await?;
@@ -148,6 +154,12 @@ fn close(session: Option<Arc<Session>>) {
     if let Some(session) = session {
         session.conn.close(0u32.into(), b"");
     }
+}
+
+/// A server that is going away still answers the queries it took (RFC 9114 section 5.2), and
+/// the last of them to let go of the session closes it.
+fn retire(session: Option<Arc<Session>>) {
+    close(session.filter(|session| !session.requests.peer_going_away()));
 }
 
 /// `prefer-h3`: the first answer decides, as mihomo's probe of QUIC against TLS does.
@@ -230,3 +242,6 @@ impl Client for PreferH3Client {
         *choice = Arc::new(None);
     }
 }
+
+#[cfg(test)]
+mod tests;

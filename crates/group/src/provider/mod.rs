@@ -408,9 +408,7 @@ impl ProxyProvider {
         let version = self.nodes.load().version().wrapping_add(1);
         self.nodes
             .store(Arc::new(ProviderNodes::new(version, items)));
-        if self.check.period().is_some() {
-            self.check.kick();
-        }
+        self.check.nodes_loaded();
         self.shared.route.moved();
         self.shared.request_refresh();
     }

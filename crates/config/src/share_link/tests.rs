@@ -342,8 +342,6 @@ fn links_leave_out_what_no_link_carries() {
             "realm-opts": {"enable": true}}),
         json!({"name": "shadow-tls", "type": "ss", "server": "a.example", "port": 443, "cipher": "aes-128-gcm",
             "password": "p", "plugin": "shadow-tls", "plugin-opts": {"host": "cdn.example", "password": "x"}}),
-        json!({"name": "trojan ws host", "type": "trojan", "server": "a.example", "port": 443, "password": "p",
-            "network": "ws", "ws-opts": {"path": "/ws", "headers": {"Host": "cdn.example"}}}),
         json!({"name": "trojan httpupgrade fast open", "type": "trojan", "server": "a.example", "port": 443,
             "password": "p", "network": "ws",
             "ws-opts": {"path": "/up", "v2ray-http-upgrade": true, "v2ray-http-upgrade-fast-open": true}}),
@@ -915,4 +913,69 @@ fn trojan_ws_and_httpupgrade_preserve_host_header_and_modern_user_agent() {
     let no_host = decode_link("trojan://secret@e.example:443?type=ws&path=/ws#trojan-plain");
     assert_eq!(no_host.len(), 1);
     assert!(no_host[0]["ws-opts"]["headers"].get("Host").is_none());
+}
+
+#[test]
+fn vless_allow_insecure_and_insecure_params_round_trip() {
+    let uri = "vless://b831381d-6324-4d53-ad4f-8cda48b30811@host.example:443?security=tls&sni=m.tiktok.com&allowInsecure=1#t";
+    let decoded = decode_link(uri);
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decoded[0]["skip-cert-verify"], true);
+    let encoded = encode_link(&decoded[0]);
+    assert!(encoded.contains("allowInsecure=1"), "{encoded}");
+    let reparsed = decode_link(&encoded);
+    assert_eq!(reparsed.len(), 1);
+    assert_eq!(reparsed[0]["skip-cert-verify"], true);
+    assert_eq!(reparsed[0]["servername"], "m.tiktok.com");
+
+    for variant in [
+        "vless://u@host.example:443?security=tls&sni=m.tiktok.com&allowInsecure=TRUE#v1",
+        "vless://u@host.example:443?security=tls&sni=m.tiktok.com&allowInsecure=Yes#v2",
+        "vless://u@host.example:443?security=tls&sni=m.tiktok.com&insecure=1#v3",
+        "vless://u@host.example:443?security=tls&sni=m.tiktok.com&insecure=true#v4",
+        "vmess://u@host.example:443?security=tls&sni=m.tiktok.com&insecure=YES#v5",
+    ] {
+        let got = decode_link(variant);
+        assert_eq!(got.len(), 1, "{variant}");
+        assert_eq!(got[0]["skip-cert-verify"], true, "{variant}");
+    }
+
+    let safe = decode_link(
+        "vless://u@host.example:443?security=tls&sni=m.tiktok.com&allowInsecure=0&insecure=false#safe",
+    );
+    assert_eq!(safe.len(), 1);
+    assert!(safe[0].get("skip-cert-verify").is_none());
+}
+
+#[test]
+fn trojan_ws_and_httpupgrade_host_round_trip() {
+    let ws_uri = "trojan://pass@host.example:443?type=ws&host=nen.vn&path=/ws#t";
+    let decoded = decode_link(ws_uri);
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decoded[0]["network"], "ws");
+    assert_eq!(decoded[0]["ws-opts"]["path"], "/ws");
+    assert_eq!(decoded[0]["ws-opts"]["headers"]["Host"], "nen.vn");
+
+    let encoded = encode_link(&decoded[0]);
+    assert!(encoded.starts_with("trojan://pass@host.example:443?"), "{encoded}");
+    assert!(encoded.contains("host=nen.vn"), "{encoded}");
+    assert!(encoded.contains("type=ws"), "{encoded}");
+
+    let reparsed = decode_link(&encoded);
+    assert_eq!(reparsed.len(), 1);
+    assert_eq!(reparsed[0]["ws-opts"]["headers"]["Host"], "nen.vn");
+    assert_eq!(reparsed[0]["ws-opts"]["path"], "/ws");
+
+    check(
+        json!({"name": "trojan up host", "type": "trojan", "server": "host.example", "port": 443,
+            "password": "pass", "network": "ws",
+            "ws-opts": {"path": "/up", "v2ray-http-upgrade": true, "headers": {"Host": "nen.vn"}}}),
+        "trojan://",
+        &[
+            ("network", "ws"),
+            ("ws-opts.path", "/up"),
+            ("ws-opts.v2ray-http-upgrade", "true"),
+            ("ws-opts.headers.Host", "nen.vn"),
+        ],
+    );
 }

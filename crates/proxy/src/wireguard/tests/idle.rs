@@ -104,6 +104,7 @@ async fn memory_pair(
             Default::default(),
             None,
             Default::default(),
+            1408,
         ))
         .with_ip_pair(wired.send, wired.recv)
         .with_private_key(server_secret)

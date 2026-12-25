@@ -348,6 +348,11 @@ impl Amnezia {
         }
     }
 
+    /// The bytes put before each data message.
+    pub(super) fn transport_pad(&self) -> usize {
+        self.settings.pad.get(TRANSPORT).copied().unwrap_or(0)
+    }
+
     pub(super) fn set_endpoint(&self, peer: usize, endpoint: SocketAddr) {
         let mut map = (**self.endpoints.load()).clone();
         map.retain(|_, held| *held != peer);

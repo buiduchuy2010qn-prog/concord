@@ -571,6 +571,39 @@ async fn a_provider_s_task_ends_when_the_engine_stops() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_fallback_tests_a_listed_group_again_once_its_provider_loads() {
+    let rig = Rig::new(&format!(
+        "{HTTP_PROVIDER}  - {{name: f, type: fallback, proxies: [g, spare], url: '{TEST_URL}', interval: 3600}}
+proxies:
+  - {{name: spare, type: direct}}
+"
+    ));
+    rig.book
+        .get("COMPATIBLE")
+        .fail
+        .store(true, Ordering::SeqCst);
+    let held = rig
+        .fetcher
+        .serve_held("http://sub.test/list", &list(&["n1"]));
+    let fallback = rig.out.group("f").unwrap();
+    let flow = Rig::flow("example.com");
+    let stop = CancellationToken::new();
+    rig.out.start_background(stop.clone(), answered());
+    held.entered.notified().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        fallback.now(&flow),
+        "spare",
+        "the first round does not wait"
+    );
+    held.release.notify_one();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(names(&rig, "g"), ["n1"]);
+    assert_eq!(fallback.now(&flow), "g");
+    stop.cancel();
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_file_written_as_initial_load_reports_failure_is_still_noticed() {
     let rig = Rig::new(FILE_PROVIDER);
     let path = rig.out.provider("p").unwrap().path();

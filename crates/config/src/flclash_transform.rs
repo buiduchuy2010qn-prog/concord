@@ -235,11 +235,11 @@ pub fn apply(root: &mut Map<String, Value>) {
     if smart_group_upgrade {
         upgrade_proxy_groups_to_smart(root);
     }
-    if let Some(evasion) = tls_evasion.as_ref() {
-        apply_tls_evasion(root, evasion);
-    }
     if let Some(sni) = sni_override.as_deref() {
         apply_sni_override(root, sni);
+    }
+    if let Some(evasion) = tls_evasion.as_ref() {
+        apply_tls_evasion(root, evasion);
     }
 }
 
@@ -742,15 +742,18 @@ fn apply_evasion_to_target(
         target.remove("tfo");
         target.remove("mptcp");
     } else {
-        let hex = if spec.decoy_method == "hex" {
-            spec.decoy_hex.as_str()
+        let (hex, decoy_sni) = if spec.decoy_method == "hex" {
+            // Never fall back to auto SNI when hex mode is explicitly chosen with empty/invalid hex.
+            if spec.decoy_hex.is_empty() {
+                ("", String::new())
+            } else {
+                (spec.decoy_hex.as_str(), String::new())
+            }
         } else {
-            ""
-        };
-        let decoy_sni = if !hex.is_empty() {
-            String::new()
-        } else {
-            pick_decoy_sni(target, spec, fallback_server, fallback_servername)
+            (
+                "",
+                pick_decoy_sni(target, spec, fallback_server, fallback_servername),
+            )
         };
         if !hex.is_empty() || !decoy_sni.is_empty() {
             let mut decoy = Map::new();
@@ -970,6 +973,7 @@ proxies:
     uuid: 11111111-1111-1111-1111-111111111111
     tls: true
     servername: www.microsoft.com
+    tfo: true
     reality-opts:
       public-key: abcdef
   - name: "Plain-SS"
@@ -1059,9 +1063,9 @@ x-flclash-transform:
             vless.get("skip-cert-verify").and_then(|v| v.as_bool()),
             Some(true)
         );
-        assert!(vless.get("decoy-opts").is_some());
+        // SNI override runs before TLS evasion, so zero-rated override prevents non-zero-rated decoy SNI.
+        assert!(vless.get("decoy-opts").is_none());
         assert!(vless.get("tls-fragment").is_some());
-        assert!(vless.get("tfo").is_none());
 
         let reality = raw
             .proxies
@@ -1072,6 +1076,8 @@ x-flclash-transform:
             reality.get("servername").and_then(|v| v.as_str()),
             Some("www.microsoft.com")
         );
+        assert!(reality.get("decoy-opts").is_some());
+        assert!(reality.get("tfo").is_none());
 
         let ss = raw
             .proxies
@@ -1109,6 +1115,98 @@ x-flclash-transform:
         let raw = RawConfig::from_document(merged).unwrap();
         let node = &raw.proxies[0];
         assert!(node.get("decoy-opts").is_none());
+        assert!(node.get("tls-fragment").is_some());
+    }
+
+    #[test]
+    fn hex_decoy_method_with_empty_or_short_hex_does_not_emit_decoy_opts() {
+        let base_profile = r#"
+proxies:
+  - name: "Node-Hex"
+    type: vless
+    server: vps.example.net
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    tls: true
+    servername: m.cdn.example.com
+"#;
+        for bad_hex in ["", "aabbcc", "0x1122334455", "zzzzzzzzzzzz"] {
+            let overlay = format!(
+                r#"
+x-flclash-transform:
+  tls-evasion:
+    auto-decoy-sni: true
+    decoy-method: hex
+    decoy-hex: "{bad_hex}"
+    tls-fragment: true
+"#
+            );
+            let merged = merge_document(base_profile.as_bytes(), &overlay, None).unwrap();
+            let raw = RawConfig::from_document(merged).unwrap();
+            let node = &raw.proxies[0];
+            assert!(
+                node.get("decoy-opts").is_none(),
+                "bad hex {bad_hex:?} must not emit decoy-opts"
+            );
+            assert!(
+                node.get("tls-fragment").is_some(),
+                "tls-fragment must still apply when hex decoy is skipped"
+            );
+        }
+
+        let valid_overlay = r#"
+x-flclash-transform:
+  tls-evasion:
+    auto-decoy-sni: true
+    decoy-method: hex
+    decoy-hex: "0x0102 0304 0506"
+    tls-fragment: true
+"#;
+        let merged = merge_document(base_profile.as_bytes(), valid_overlay, None).unwrap();
+        let raw = RawConfig::from_document(merged).unwrap();
+        let decoy = raw.proxies[0]
+            .get("decoy-opts")
+            .and_then(|v| v.as_object())
+            .unwrap();
+        assert_eq!(decoy.get("method").and_then(|v| v.as_str()), Some("hex"));
+        assert_eq!(
+            decoy.get("hex").and_then(|v| v.as_str()),
+            Some("010203040506")
+        );
+        assert!(decoy.get("sni").is_none());
+    }
+
+    #[test]
+    fn sni_override_to_zero_rated_host_runs_before_auto_decoy_guard() {
+        let base_profile = r#"
+proxies:
+  - name: "Normal-Node"
+    type: vless
+    server: vps.example.net
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    tls: true
+    servername: normal.example.com
+"#;
+        let overlay = r#"
+x-flclash-transform:
+  sni-override: dl.kgvn.garenanow.com
+  tls-evasion:
+    auto-decoy-sni: true
+    decoy-method: hello
+    tls-fragment: true
+"#;
+        let merged = merge_document(base_profile.as_bytes(), overlay, None).unwrap();
+        let raw = RawConfig::from_document(merged).unwrap();
+        let node = &raw.proxies[0];
+        assert_eq!(
+            node.get("servername").and_then(|v| v.as_str()),
+            Some("dl.kgvn.garenanow.com")
+        );
+        assert!(
+            node.get("decoy-opts").is_none(),
+            "zero-rated sni-override must suppress non-zero-rated auto decoy SNI"
+        );
         assert!(node.get("tls-fragment").is_some());
     }
 }

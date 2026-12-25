@@ -179,8 +179,49 @@ fn only_a_darwin_target_takes_the_macos_minimum() {
             build_plan::join_command(&[alone]).unwrap(),
             "{os} {arch}"
         );
-        assert_eq!(found.link_flags, None, "{os} {arch}");
+        let expected_link_flags =
+            (os == "android" && arch == "aarch64").then_some("-Wl,-z,max-page-size=16384");
+        assert_eq!(
+            found.link_flags.as_deref(),
+            expected_link_flags,
+            "{os} {arch}"
+        );
     }
+}
+
+#[test]
+fn android_arm64_sets_16kb_page_size_cgo_ldflags() {
+    let tools = Tools::with(&["ndk-clang", "cc"]);
+    let arm64 = target("android", "aarch64");
+    let compiler = build_plan::c_compiler(
+        &arm64,
+        false,
+        Some(OsStr::new("ndk-clang")),
+        None,
+        Some(tools.path.as_os_str()),
+    )
+    .unwrap();
+    assert_eq!(
+        compiler.link_flags.as_deref(),
+        Some("-Wl,-z,max-page-size=16384")
+    );
+    let env = build_plan::go_environment(|_| None, &[], &arm64, &compiler, Path::new("/work"));
+    let ldflags = env
+        .iter()
+        .find(|(k, _)| k == "CGO_LDFLAGS")
+        .and_then(|(_, v)| v.to_str());
+    assert_eq!(ldflags, Some("-Wl,-z,max-page-size=16384"));
+
+    let linux_arm64 = target("linux", "aarch64");
+    let linux_cc = build_plan::c_compiler(
+        &linux_arm64,
+        true,
+        None,
+        None,
+        Some(tools.path.as_os_str()),
+    )
+    .unwrap();
+    assert_eq!(linux_cc.link_flags, None);
 }
 
 #[cfg(unix)]

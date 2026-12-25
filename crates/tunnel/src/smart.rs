@@ -23,6 +23,9 @@ const TLS_RECORD: u8 = 0x16;
 const STAGGER_DEFAULT: Duration = Duration::from_millis(2500);
 /// Upper bound on stagger delay so a stalled primary still gets a parallel challenger before timeout.
 const STAGGER_MAX: Duration = Duration::from_secs(4);
+/// Remaining solo grace wait for a still-pending primary when a challenger fails fast and more
+/// untried candidates exist, preserving time within `DIAL_TIMEOUT` to try node #3.
+const POST_CHALLENGER_GRACE: Duration = Duration::from_millis(500);
 
 pub(crate) struct SmartMeter<'a> {
     pub tracked: &'a Arc<Tracked>,
@@ -202,6 +205,13 @@ fn stagger_deadline(
     attempt_deadline(started, overall, Some(delay))
 }
 
+fn primary_grace_deadline(now: Instant, overall: Instant, has_more_candidates: bool) -> Instant {
+    if !has_more_candidates {
+        return overall;
+    }
+    overall.min(now + POST_CHALLENGER_GRACE)
+}
+
 fn next_smart_decision(
     outbounds: &Outbounds,
     base: &Decision,
@@ -293,6 +303,7 @@ struct RacePrimary<'a, F> {
 struct Challenger {
     decision: Decision,
     meta: AttemptMeta,
+    has_more_candidates: bool,
 }
 
 async fn race_with_challenger<F>(
@@ -315,6 +326,7 @@ where
     let Challenger {
         decision: dec2,
         meta: meta2,
+        has_more_candidates,
     } = challenger;
     let mut fut2 = std::pin::pin!(run_attempt(attempt.runtime, flow, dec2, dst, overall));
     let (res, dec, first_won) = tokio::select! {
@@ -367,20 +379,31 @@ where
         }
         Err(err2) => {
             attempt.report_failure(&dec, &err2, meta2.started.elapsed(), meta2.before);
-            let (res1, dec1) = fut.await;
-            match res1 {
-                Ok((stream, direct_ip)) => RaceOutcome::Connected {
+            let grace = primary_grace_deadline(Instant::now(), overall, has_more_candidates);
+            let primary_done = tokio::select! {
+                done = &mut fut => Some(done),
+                () = tokio::time::sleep_until(grace), if grace < overall => None,
+            };
+            match primary_done {
+                Some((Ok((stream, direct_ip)), dec1)) => RaceOutcome::Connected {
                     stream,
                     direct_ip,
                     decision: dec1,
                     tap: meta1.tap,
                     elapsed: meta1.started.elapsed(),
                 },
-                Err(err1) => {
+                Some((Err(err1), dec1)) => {
                     attempt.report_failure(&dec1, &err1, meta1.started.elapsed(), meta1.before);
                     RaceOutcome::Failed {
                         decision: dec1,
                         err: err1,
+                    }
+                }
+                None => {
+                    slow.push(meta1.into_slow(base1));
+                    RaceOutcome::Failed {
+                        decision: dec,
+                        err: io::Error::from(io::ErrorKind::TimedOut),
                     }
                 }
             }
@@ -470,6 +493,13 @@ async fn dial_inner(
                     );
                     tried.push(member2);
                     attempts += 1;
+                    let has_more_candidates = attempts < MAX_ATTEMPTS
+                        && outbounds.smart_can_race(
+                            &base_decision.chain,
+                            &flow.meta,
+                            flow.host.as_deref(),
+                            &tried,
+                        );
                     let meta2 = AttemptMeta::start(inner, outbounds, &dec2, site.as_ref());
                     match race_with_challenger(
                         &attempt,
@@ -484,6 +514,7 @@ async fn dial_inner(
                         Challenger {
                             decision: dec2,
                             meta: meta2,
+                            has_more_candidates,
                         },
                         &mut slow,
                     )
@@ -627,6 +658,22 @@ mod tests {
         assert_eq!(
             stagger_deadline(started, overall, Some(Duration::from_secs(9)), true),
             started + STAGGER_MAX
+        );
+    }
+
+    #[test]
+    fn primary_grace_deadline_caps_wait_only_when_more_candidates_exist() {
+        let now = Instant::now();
+        let overall = now + Duration::from_secs(3);
+        assert_eq!(primary_grace_deadline(now, overall, false), overall);
+        assert_eq!(
+            primary_grace_deadline(now, overall, true),
+            now + POST_CHALLENGER_GRACE
+        );
+        let tight_overall = now + Duration::from_millis(100);
+        assert_eq!(
+            primary_grace_deadline(now, tight_overall, true),
+            tight_overall
         );
     }
 }

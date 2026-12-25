@@ -146,6 +146,12 @@ where
     T: quic::OpenStreams<B>,
     B: Buf,
 {
+    /// Whether the peer sent a GOAWAY, after which [`Self::send_request`] opens no stream.
+    // Concord: lets a client leave the connection before a request is refused.
+    pub fn peer_going_away(&self) -> bool {
+        self.is_closing()
+    }
+
     /// Send an HTTP/3 request to the server
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub async fn send_request(

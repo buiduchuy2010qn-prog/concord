@@ -178,6 +178,13 @@ pub(super) fn decode_vless(
     out.push(map);
 }
 
+fn is_insecure_param(value: &str) -> bool {
+    let trimmed = value.trim();
+    truthy(trimmed)
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("yes")
+}
+
 fn v_share_link(
     names: &mut HashMap<String, u32>,
     link: &Link,
@@ -210,6 +217,9 @@ fn v_share_link(
         );
     }
     insert_text(proxy, "servername", link.get("sni"));
+    if is_insecure_param(link.get("allowInsecure")) || is_insecure_param(link.get("insecure")) {
+        proxy.insert("skip-cert-verify".into(), Value::Bool(true));
+    }
     if !link.get("pbk").is_empty() {
         let mut reality =
             into_map(json!({"public-key": link.get("pbk"), "short-id": link.get("sid")}));

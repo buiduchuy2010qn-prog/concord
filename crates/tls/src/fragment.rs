@@ -10,8 +10,10 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Sleep;
 
 const TLS_HANDSHAKE_RECORD: u8 = 0x16;
+const TLS_LEGACY_MAJOR: u8 = 0x03;
 const TLS_CLIENT_HELLO: u8 = 0x01;
 const TLS_RECORD_HEADER: usize = 5;
+const MAX_BUFFERED_TLS_RECORD: usize = 16_384 + TLS_RECORD_HEADER;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FragmentMode {
@@ -162,11 +164,24 @@ fn split_raw_tcp(data: &[u8], opts: &TlsFragmentOptions) -> Option<Vec<Vec<u8>>>
     Some(chunks)
 }
 
+pub(crate) fn split_for_fallback(
+    data: &[u8],
+    opts: &TlsFragmentOptions,
+) -> Option<(Vec<Vec<u8>>, Vec<u8>)> {
+    match opts.mode {
+        FragmentMode::Tls => split_client_hello(data, opts),
+        FragmentMode::Tcp => split_raw_tcp(data, opts).map(|chunks| (chunks, Vec::new())),
+    }
+}
+
+pub(crate) fn pick_interval_ms(opts: &TlsFragmentOptions, idx: usize) -> u16 {
+    pick_range(&opts.intervals_ms, idx, (10, 20))
+}
+
 struct PendingFragments {
     records: Vec<Vec<u8>>,
     index: usize,
     offset: usize,
-    original_len: usize,
     tail: Vec<u8>,
     tail_off: usize,
     delay: Option<Pin<Box<Sleep>>>,
@@ -176,6 +191,7 @@ pub struct FragmentStream {
     inner: BoxStream,
     opts: TlsFragmentOptions,
     done: bool,
+    tls_buf: Vec<u8>,
     pending: Option<PendingFragments>,
 }
 
@@ -185,13 +201,39 @@ impl FragmentStream {
             inner: io,
             opts,
             done: false,
+            tls_buf: Vec::new(),
             pending: None,
         })
     }
 
-    fn poll_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+    fn is_passthrough(&self) -> bool {
+        self.done && self.pending.is_none() && self.tls_buf.is_empty()
+    }
+
+    fn enqueue_pending(&mut self, records: Vec<Vec<u8>>, tail: Vec<u8>) {
+        self.pending = Some(PendingFragments {
+            records,
+            index: 0,
+            offset: 0,
+            tail,
+            tail_off: 0,
+            delay: None,
+        });
+        self.done = true;
+    }
+
+    fn flush_tls_buf_to_pending(&mut self) {
+        if !self.tls_buf.is_empty() {
+            let raw = std::mem::take(&mut self.tls_buf);
+            self.enqueue_pending(vec![raw], Vec::new());
+        } else {
+            self.done = true;
+        }
+    }
+
+    fn drain_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let Some(p) = self.pending.as_mut() else {
-            return Poll::Ready(Ok(0));
+            return Poll::Ready(Ok(()));
         };
         while let Some(rec) = p.records.get(p.index) {
             if let Some(sleep) = p.delay.as_mut() {
@@ -211,7 +253,7 @@ impl FragmentStream {
             p.index += 1;
             p.offset = 0;
             if p.index < p.records.len() {
-                let delay_ms = pick_range(&self.opts.intervals_ms, p.index - 1, (10, 20));
+                let delay_ms = pick_interval_ms(&self.opts, p.index - 1);
                 if delay_ms > 0 {
                     p.delay = Some(Box::pin(tokio::time::sleep(Duration::from_millis(
                         u64::from(delay_ms),
@@ -229,10 +271,107 @@ impl FragmentStream {
             }
             p.tail_off += n;
         }
-        let orig = p.original_len;
         self.pending = None;
-        self.done = true;
-        Poll::Ready(Ok(orig))
+        Poll::Ready(Ok(()))
+    }
+
+    /// Drives the newly buffered fragments once and immediately reports `accepted` bytes
+    /// written so callers never retry `poll_write` with the same ClientHello buffer if a
+    /// fragment delay or backpressure returns `Pending`.
+    fn kick_pending(&mut self, cx: &mut Context<'_>, accepted: usize) -> Poll<io::Result<usize>> {
+        match self.drain_pending(cx) {
+            Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(accepted)),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+        }
+    }
+
+    fn poll_write_tls(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if self.tls_buf.is_empty() {
+            if buf.first() != Some(&TLS_HANDSHAKE_RECORD) {
+                self.done = true;
+                return Pin::new(&mut self.inner).poll_write(cx, buf);
+            }
+            if buf.len() >= 2 && buf.get(1) != Some(&TLS_LEGACY_MAJOR) {
+                self.done = true;
+                return Pin::new(&mut self.inner).poll_write(cx, buf);
+            }
+            if buf.len() < TLS_RECORD_HEADER {
+                self.tls_buf.extend_from_slice(buf);
+                return Poll::Ready(Ok(buf.len()));
+            }
+            let rec_len = (usize::from(buf.get(3).copied().unwrap_or(0)) << 8)
+                | usize::from(buf.get(4).copied().unwrap_or(0));
+            let Some(rec_end) = TLS_RECORD_HEADER.checked_add(rec_len) else {
+                self.done = true;
+                return Pin::new(&mut self.inner).poll_write(cx, buf);
+            };
+            if rec_end > MAX_BUFFERED_TLS_RECORD
+                || (buf.len() > TLS_RECORD_HEADER
+                    && buf.get(TLS_RECORD_HEADER) != Some(&TLS_CLIENT_HELLO))
+            {
+                self.done = true;
+                return Pin::new(&mut self.inner).poll_write(cx, buf);
+            }
+            if buf.len() < rec_end {
+                self.tls_buf.extend_from_slice(buf);
+                return Poll::Ready(Ok(buf.len()));
+            }
+            if let Some((records, tail)) = split_client_hello(buf, &self.opts) {
+                self.enqueue_pending(records, tail);
+                return self.kick_pending(cx, buf.len());
+            }
+            self.done = true;
+            return Pin::new(&mut self.inner).poll_write(cx, buf);
+        }
+
+        let combined_len = self.tls_buf.len().saturating_add(buf.len());
+        let (b1, b3, b4, b5) = {
+            let byte_at = |idx: usize| -> Option<u8> {
+                self.tls_buf
+                    .get(idx)
+                    .or_else(|| idx.checked_sub(self.tls_buf.len()).and_then(|i| buf.get(i)))
+                    .copied()
+            };
+            (
+                byte_at(1),
+                byte_at(3),
+                byte_at(4),
+                byte_at(TLS_RECORD_HEADER),
+            )
+        };
+        if combined_len >= 2 && b1 != Some(TLS_LEGACY_MAJOR) {
+            self.flush_tls_buf_to_pending();
+            ready!(self.drain_pending(cx))?;
+            return Pin::new(&mut self.inner).poll_write(cx, buf);
+        }
+        if combined_len < TLS_RECORD_HEADER {
+            self.tls_buf.extend_from_slice(buf);
+            return Poll::Ready(Ok(buf.len()));
+        }
+        let rec_len = (usize::from(b3.unwrap_or(0)) << 8) | usize::from(b4.unwrap_or(0));
+        let rec_end = TLS_RECORD_HEADER.saturating_add(rec_len);
+        if rec_end > MAX_BUFFERED_TLS_RECORD
+            || (combined_len > TLS_RECORD_HEADER && b5 != Some(TLS_CLIENT_HELLO))
+        {
+            self.flush_tls_buf_to_pending();
+            ready!(self.drain_pending(cx))?;
+            return Pin::new(&mut self.inner).poll_write(cx, buf);
+        }
+        if combined_len < rec_end {
+            self.tls_buf.extend_from_slice(buf);
+            return Poll::Ready(Ok(buf.len()));
+        }
+        let take = rec_end.saturating_sub(self.tls_buf.len());
+        let accepted = buf.get(..take).unwrap_or_default();
+        self.tls_buf.extend_from_slice(accepted);
+        let full = std::mem::take(&mut self.tls_buf);
+        let (records, tail) =
+            split_client_hello(&full, &self.opts).unwrap_or_else(|| (vec![full], Vec::new()));
+        self.enqueue_pending(records, tail);
+        self.kick_pending(cx, accepted.len())
     }
 }
 
@@ -254,44 +393,46 @@ impl AsyncWrite for FragmentStream {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         if this.pending.is_some() {
-            return this.poll_pending(cx);
+            ready!(this.drain_pending(cx))?;
         }
         if !this.done {
-            let split = match this.opts.mode {
-                FragmentMode::Tls => split_client_hello(buf, &this.opts),
+            return match this.opts.mode {
+                FragmentMode::Tls => this.poll_write_tls(cx, buf),
                 FragmentMode::Tcp => {
-                    split_raw_tcp(buf, &this.opts).map(|chunks| (chunks, Vec::new()))
+                    if buf.is_empty() {
+                        return Poll::Ready(Ok(0));
+                    }
+                    if let Some(chunks) = split_raw_tcp(buf, &this.opts) {
+                        this.enqueue_pending(chunks, Vec::new());
+                        this.kick_pending(cx, buf.len())
+                    } else {
+                        this.done = true;
+                        Pin::new(&mut this.inner).poll_write(cx, buf)
+                    }
                 }
             };
-            if let Some((records, tail)) = split {
-                this.pending = Some(PendingFragments {
-                    records,
-                    index: 0,
-                    offset: 0,
-                    original_len: buf.len(),
-                    tail,
-                    tail_off: 0,
-                    delay: None,
-                });
-                return this.poll_pending(cx);
-            }
-            this.done = true;
         }
         Pin::new(&mut this.inner).poll_write(cx, buf)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if !this.tls_buf.is_empty() {
+            this.flush_tls_buf_to_pending();
+        }
         if this.pending.is_some() {
-            let _ = ready!(this.poll_pending(cx))?;
+            ready!(this.drain_pending(cx))?;
         }
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if !this.tls_buf.is_empty() {
+            this.flush_tls_buf_to_pending();
+        }
         if this.pending.is_some() {
-            let _ = ready!(this.poll_pending(cx))?;
+            ready!(this.drain_pending(cx))?;
         }
         Pin::new(&mut this.inner).poll_shutdown(cx)
     }
@@ -304,7 +445,7 @@ impl Stream for FragmentStream {
         own: tcp, into_tcp, into_split);
 
     fn tcp(&self) -> Option<&tokio::net::TcpStream> {
-        if self.done && self.pending.is_none() {
+        if self.is_passthrough() {
             self.inner.tcp()
         } else {
             None
@@ -312,7 +453,7 @@ impl Stream for FragmentStream {
     }
 
     fn into_tcp(self: Box<Self>) -> Result<concord_common::OwnedTcp, BoxStream> {
-        if self.done && self.pending.is_none() {
+        if self.is_passthrough() {
             self.inner.into_tcp()
         } else {
             Err(self)
@@ -320,7 +461,7 @@ impl Stream for FragmentStream {
     }
 
     fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
-        if self.done && self.pending.is_none() {
+        if self.is_passthrough() {
             self.inner.into_split()
         } else {
             split_with_lock(self)
@@ -495,5 +636,123 @@ mod tests {
             vec![(50, 100), (10, 10)]
         );
         assert_eq!(parse_range_list("invalid", (50, 100)), vec![(50, 100)]);
+    }
+
+    #[tokio::test]
+    async fn fragment_stream_delayed_write_then_flush_delivers_exact_bytes_once() {
+        let hello =
+            crate::decoy::plan::build_compact_client_hello("example.com").unwrap_or_default();
+        let after = b"post-hello-data";
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let opts = TlsFragmentOptions {
+            lengths: vec![(20, 25)],
+            intervals_ms: vec![(2, 2)],
+            max_split: 0,
+            mode: FragmentMode::Tls,
+        };
+        let mut frag = FragmentStream::wrap(Box::new(client_io), opts);
+        let hello_len = hello.len();
+        let writer = tokio::spawn(async move {
+            let n = frag.write(&hello).await.unwrap();
+            assert_eq!(n, hello_len);
+            frag.flush().await.unwrap();
+            frag.write_all(after).await.unwrap();
+            frag.flush().await.unwrap();
+            frag.shutdown().await.unwrap();
+        });
+        let mut got = Vec::new();
+        server_io.read_to_end(&mut got).await.unwrap();
+        writer.await.unwrap();
+
+        let (tls_part, tail_part) = got.split_at(got.len() - after.len());
+        assert_eq!(tail_part, after);
+        let mut records = 0usize;
+        let mut body = Vec::new();
+        let mut i = 0usize;
+        while i + 5 <= tls_part.len() {
+            assert_eq!(tls_part.get(i), Some(&TLS_HANDSHAKE_RECORD));
+            let len = (usize::from(tls_part[i + 3]) << 8) | usize::from(tls_part[i + 4]);
+            body.extend_from_slice(&tls_part[i + 5..i + 5 + len]);
+            records += 1;
+            i += 5 + len;
+        }
+        assert_eq!(i, tls_part.len(), "no trailing or duplicated TLS bytes");
+        assert!(records >= 2, "expected >=2 TLS records, got {records}");
+        assert_eq!(
+            concord_common::tls_wire::sniff_client_hello_sni(&body).ok(),
+            Some(b"example.com".as_slice())
+        );
+    }
+
+    #[tokio::test]
+    async fn fragment_stream_buffers_partial_first_tls_record_writes_and_splits() {
+        let hello =
+            crate::decoy::plan::build_compact_client_hello("example.com").unwrap_or_default();
+        let expected_body = hello[TLS_RECORD_HEADER..].to_vec();
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let opts = TlsFragmentOptions {
+            lengths: vec![(15, 20)],
+            intervals_ms: vec![(0, 0)],
+            max_split: 0,
+            mode: FragmentMode::Tls,
+        };
+        let mut frag = FragmentStream::wrap(Box::new(client_io), opts);
+        let writer = tokio::spawn(async move {
+            frag.write_all(&hello[..TLS_RECORD_HEADER]).await.unwrap();
+            frag.write_all(&hello[TLS_RECORD_HEADER..TLS_RECORD_HEADER + 12])
+                .await
+                .unwrap();
+            frag.write_all(&hello[TLS_RECORD_HEADER + 12..])
+                .await
+                .unwrap();
+            frag.flush().await.unwrap();
+            frag.shutdown().await.unwrap();
+        });
+        let mut got = Vec::new();
+        server_io.read_to_end(&mut got).await.unwrap();
+        writer.await.unwrap();
+
+        let mut records = 0usize;
+        let mut body = Vec::new();
+        let mut i = 0usize;
+        while i + 5 <= got.len() {
+            assert_eq!(got.get(i), Some(&TLS_HANDSHAKE_RECORD));
+            let len = (usize::from(got[i + 3]) << 8) | usize::from(got[i + 4]);
+            body.extend_from_slice(&got[i + 5..i + 5 + len]);
+            records += 1;
+            i += 5 + len;
+        }
+        assert_eq!(i, got.len());
+        assert!(
+            records >= 2,
+            "expected split ClientHello across writes to produce >=2 records, got {records}"
+        );
+        assert_eq!(body, expected_body);
+        assert_eq!(
+            concord_common::tls_wire::sniff_client_hello_sni(&body).ok(),
+            Some(b"example.com".as_slice())
+        );
+    }
+
+    #[tokio::test]
+    async fn fragment_stream_preserves_short_non_tls_write_starting_with_0x16() {
+        let (client_io, mut server_io) = tokio::io::duplex(256);
+        let opts = TlsFragmentOptions {
+            lengths: vec![(10, 20)],
+            intervals_ms: vec![(0, 0)],
+            max_split: 0,
+            mode: FragmentMode::Tls,
+        };
+        let mut frag = FragmentStream::wrap(Box::new(client_io), opts);
+        let writer = tokio::spawn(async move {
+            frag.write_all(&[0x16]).await.unwrap();
+            frag.write_all(b"not-tls").await.unwrap();
+            frag.flush().await.unwrap();
+            frag.shutdown().await.unwrap();
+        });
+        let mut got = Vec::new();
+        server_io.read_to_end(&mut got).await.unwrap();
+        writer.await.unwrap();
+        assert_eq!(got, b"\x16not-tls");
     }
 }
