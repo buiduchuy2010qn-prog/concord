@@ -605,7 +605,7 @@ mod tests {
         }
     }
 
-    async fn received(recv: &mut WireRecv) -> (Packet, SocketAddr) {
+    async fn received_many(recv: &mut WireRecv) -> Vec<(Packet, SocketAddr)> {
         let mut packets = Vec::new();
         let mut pool = PacketBufPool::new(1);
         let mut batch = RecvBatch::default();
@@ -614,7 +614,11 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        packets.remove(0)
+        packets
+    }
+
+    async fn received(recv: &mut WireRecv) -> (Packet, SocketAddr) {
+        received_many(recv).await.remove(0)
     }
 
     fn receiver(carrier: Carrier, mtu: usize) -> (WireRecv, Arc<Breaker>) {
@@ -644,7 +648,32 @@ mod tests {
         let (mut recv, broken) = receiver(Carrier::Sockets(vec![ours]), 1408);
         theirs.send_to(&[4; 8000], to).await.unwrap();
         theirs.send_to(&[4, 0, 0, 0, 9], to).await.unwrap();
-        while received(&mut recv).await.0[..] != [4, 0, 0, 0, 9] {}
+        let mut saw_follow_up = false;
+        while !saw_follow_up {
+            for (packet, _) in received_many(&mut recv).await {
+                if packet[..] == [4, 0, 0, 0, 9] {
+                    saw_follow_up = true;
+                }
+            }
+        }
+        assert!(!broken.tripped());
+
+        // Also verify the non-batch recv_from path whose buffer is sized to this node's MTU.
+        let mut pool = PacketBufPool::new(1);
+        theirs.send_to(&[4; 8000], to).await.unwrap();
+        theirs.send_to(&[4, 0, 0, 0, 9], to).await.unwrap();
+        loop {
+            let (packet, _) = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                recv.recv_from(&mut pool),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            if packet[..] == [4, 0, 0, 0, 9] {
+                break;
+            }
+        }
         assert!(!broken.tripped());
     }
 
