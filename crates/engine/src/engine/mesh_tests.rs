@@ -2453,6 +2453,7 @@ async fn ephemeral_in_memory_suffixes_survive_same_slot_restart_without_upstream
                 let n = att.fetch_add(1, Ordering::SeqCst) + 1;
                 if n == 1 {
                     let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
+                    *lock(&b1) = Some(bridge.clone());
                     bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
                     bridge.emit_netmap(
                         &serde_json::json!({
@@ -2462,7 +2463,6 @@ async fn ephemeral_in_memory_suffixes_survive_same_slot_restart_without_upstream
                         })
                         .to_string(),
                     );
-                    *lock(&b1) = Some(bridge);
                     Ok(node)
                 } else {
                     e2.notify_one();
