@@ -776,7 +776,7 @@ pub(crate) mod tests {
         dst.ip().map(|ip| SocketAddr::new(ip, dst.port())).unwrap()
     }
 
-    fn inner() -> (Tunnel, Arc<Inner>) {
+    pub(crate) fn inner() -> (Tunnel, Arc<Inner>) {
         let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
         let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
         let inner = tunnel.inner().clone();

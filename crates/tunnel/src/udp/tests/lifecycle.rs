@@ -87,6 +87,7 @@ pub(crate) struct GateOutbound {
     pub(super) release: Notify,
     paused: AtomicBool,
     pub(super) wires: Mutex<VecDeque<Arc<dyn PacketSession>>>,
+    pub(crate) targets: Mutex<Vec<Address>>,
     local: bool,
     /// How long a name's lookup and a session each take, when not zero.
     delay: Duration,
@@ -111,13 +112,14 @@ impl GateOutbound {
             release: Notify::new(),
             paused: AtomicBool::new(paused),
             wires: Mutex::new(wires.into_iter().collect()),
+            targets: Mutex::new(Vec::new()),
             local: false,
             delay: Duration::ZERO,
         })
     }
 
     /// A node under `name`, which dials from the device when `local`.
-    fn node(name: &str, local: bool) -> Arc<Self> {
+    pub(crate) fn node(name: &str, local: bool) -> Arc<Self> {
         let mut node = Arc::into_inner(Self::arc(false, [])).unwrap();
         node.info.name = Arc::from(name);
         node.local = local;
@@ -161,6 +163,7 @@ impl Outbound for GateOutbound {
     }
 
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
+        lock(&self.targets).push(dst.clone());
         if cx.mesh_name().is_some() && cx.mesh_name() == dst.domain() {
             return Err(io::ErrorKind::AddrNotAvailable.into());
         }
@@ -256,7 +259,7 @@ pub(super) fn test_runtime_with_sniffer(
     )
 }
 
-fn test_runtime_with_profile(
+pub(crate) fn test_runtime_with_profile(
     tunnel: &Tunnel,
     inner: &Arc<Inner>,
     outbound: Arc<dyn Outbound>,
@@ -2474,7 +2477,7 @@ impl MeshClaims for Holding {
     async fn settled(&self) {}
 }
 
-fn profile_of(yaml: &str) -> concord_config::Profile {
+pub(crate) fn profile_of(yaml: &str) -> concord_config::Profile {
     concord_config::load(yaml.as_bytes(), &Default::default()).unwrap()
 }
 
