@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use concord_common::BoxStream;
 
-use super::lifecycle::{GateOutbound, quic_dispatcher, test_runtime_with_sniffer};
+use super::lifecycle::{GateOutbound, profile_of, quic_dispatcher, test_runtime_with_profile};
 use super::*;
 use crate::intercept::{ConnInterceptor, InterceptFlow, Offer};
 use crate::sniff::testdata::QUIC_NGINX;
@@ -43,7 +43,10 @@ struct Seen {
 async fn send_to(listed: &'static str, sniffer: Dispatcher, rounds: &[&[Vec<u8>]]) -> Seen {
     let (tunnel, inner) = inner();
     let outbound = GateOutbound::arc(false, []);
-    let _runtime = test_runtime_with_sniffer(&tunnel, &inner, outbound.clone(), sniffer);
+    // A forwarded flow is sent to the name it was sniffed as, which must not be looked up
+    // on the network.
+    let hosts = profile_of(&format!("hosts: {{{SNI}: {ADDRESS}}}"));
+    let _runtime = test_runtime_with_profile(&tunnel, &inner, outbound.clone(), sniffer, hosts);
     let blocker = Arc::new(Blocker {
         listed,
         asked: Mutex::default(),

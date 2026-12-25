@@ -237,7 +237,7 @@ mod tests {
     use crate::sniff::testkit::{always, make_client_hello, make_tls_records};
     use crate::sniff::{Dispatcher, DispatcherConfig, SnifferEntry, SnifferKind};
     use crate::table::ConnTable;
-    use crate::udp::tests::lifecycle::{GateOutbound, test_runtime_with_profile};
+    use crate::udp::tests::lifecycle::{GateOutbound, profile_of, test_runtime_with_profile};
 
     struct Dials(Arc<dyn UpstreamDialer>);
 
@@ -281,7 +281,7 @@ mod tests {
             tunnel.inner(),
             outbound.clone(),
             sniffer,
-            concord_config::Profile::rejected_empty(),
+            profile_of("{}"),
         );
         tunnel.set_interceptor(Arc::new(Dials(tunnel.upstream_dialer())));
         let meta = FlowMeta {

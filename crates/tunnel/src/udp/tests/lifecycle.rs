@@ -244,19 +244,13 @@ pub(crate) fn test_runtime(
     )
 }
 
-pub(super) fn test_runtime_with_sniffer(
+fn test_runtime_with_sniffer(
     tunnel: &Tunnel,
     inner: &Arc<Inner>,
     outbound: Arc<dyn Outbound>,
     sniffer: Dispatcher,
 ) -> Arc<Runtime> {
-    test_runtime_with_profile(
-        tunnel,
-        inner,
-        outbound,
-        sniffer,
-        concord_config::Profile::rejected_empty(),
-    )
+    test_runtime_with_profile(tunnel, inner, outbound, sniffer, profile_of("{}"))
 }
 
 pub(crate) fn test_runtime_with_profile(
@@ -357,7 +351,7 @@ fn test_runtime_joined(
             mode: TunnelMode::Direct,
             ..Default::default()
         },
-        refuse_all: false,
+        refuse_all: profile.refuse_all,
     });
     tunnel.install(runtime.clone());
     tunnel.set_status(TunnelStatus::Running);
