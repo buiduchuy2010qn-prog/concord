@@ -810,6 +810,7 @@ pub(crate) mod tests {
             wake: Arc<Notify>,
             parked: Arc<Notify>,
             parked_once: bool,
+            armed: Arc<AtomicBool>,
             first_drain_gate: Option<(std_mpsc::SyncSender<()>, std_mpsc::Receiver<()>)>,
             closed: Arc<AtomicBool>,
             inline_calls: Arc<AtomicUsize>,
@@ -821,6 +822,9 @@ pub(crate) mod tests {
                 self.closed.store(true, Ordering::SeqCst);
             }
             fn drain_batches(&mut self, _visit: &mut dyn FnMut(&[&[u8]])) {
+                if !self.armed.load(Ordering::Acquire) {
+                    return;
+                }
                 if let Some((entered, release)) = self.first_drain_gate.take() {
                     let _ = entered.try_send(());
                     let _ = release.recv_timeout(Duration::from_secs(5));
@@ -834,7 +838,7 @@ pub(crate) mod tests {
                 self.wake.clone()
             }
             fn prepare_park(&mut self) -> bool {
-                if !self.parked_once {
+                if self.first_drain_gate.is_none() && !self.parked_once {
                     self.parked_once = true;
                     self.parked.notify_one();
                 }
@@ -860,6 +864,7 @@ pub(crate) mod tests {
         tokio::pin!(parked_wait);
         let (drain_entered_tx, drain_entered_rx) = std_mpsc::sync_channel(1);
         let (drain_release_tx, drain_release_rx) = std_mpsc::sync_channel(1);
+        let drain_armed = Arc::new(AtomicBool::new(false));
         let closed = Arc::new(AtomicBool::new(false));
         let inline_calls = Arc::new(AtomicUsize::new(0));
         let launch_stop = CancellationToken::new();
@@ -870,6 +875,7 @@ pub(crate) mod tests {
                 wake: bridge.readable_wake(),
                 parked: parked.clone(),
                 parked_once: false,
+                armed: drain_armed.clone(),
                 first_drain_gate: Some((drain_entered_tx, drain_release_rx)),
                 closed: closed.clone(),
                 inline_calls: inline_calls.clone(),
@@ -879,6 +885,10 @@ pub(crate) mod tests {
             &launch_stop,
         );
         let tunnel = active.tunnel().clone();
+        // Arm the drain pause only after ActiveStack::wire completes Via::carry_on/listen_tcp,
+        // otherwise holding stack.inner inside drain_batches blocks wire() until the 5s timeout.
+        drain_armed.store(true, Ordering::Release);
+        bridge.readable_wake().notify_one();
         // Control: delaying the driver's first drain proves the `prepare_park` handshake never
         // completes early (unlike `open()`, which fired synchronously before driver dispatch).
         drain_entered_rx
@@ -974,6 +984,7 @@ pub(crate) mod tests {
 
         struct PausingDrainRx {
             wake: Arc<Notify>,
+            armed: Arc<AtomicBool>,
             entered: std_mpsc::SyncSender<()>,
             release: Arc<Mutex<std_mpsc::Receiver<()>>>,
             closed: Arc<AtomicBool>,
@@ -985,6 +996,9 @@ pub(crate) mod tests {
                 self.closed.store(true, Ordering::SeqCst);
             }
             fn drain_batches(&mut self, _visit: &mut dyn FnMut(&[&[u8]])) {
+                if !self.armed.swap(false, Ordering::AcqRel) {
+                    return;
+                }
                 let _ = self.entered.try_send(());
                 let _ = lock(&self.release).recv_timeout(Duration::from_secs(5));
             }
@@ -1001,6 +1015,7 @@ pub(crate) mod tests {
         let (bridge, node) = test_bridge("ts-drain", &tracked.tasks);
         let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
         let (release_tx, release_rx) = std_mpsc::sync_channel(1);
+        let armed = Arc::new(AtomicBool::new(false));
         let closed = Arc::new(AtomicBool::new(false));
         let launch_stop = CancellationToken::new();
         let active = crate::launch::ActiveStack::wire(
@@ -1008,6 +1023,7 @@ pub(crate) mod tests {
             node.clone(),
             Box::new(PausingDrainRx {
                 wake: bridge.readable_wake(),
+                armed: armed.clone(),
                 entered: entered_tx,
                 release: Arc::new(Mutex::new(release_rx)),
                 closed: closed.clone(),
@@ -1017,6 +1033,8 @@ pub(crate) mod tests {
             &launch_stop,
         );
         let tunnel = active.tunnel().clone();
+        armed.store(true, Ordering::Release);
+        bridge.readable_wake().notify_one();
         entered_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("driver did not enter drain_batches");
@@ -1041,6 +1059,7 @@ pub(crate) mod tests {
         // Subcase B: teardown times out cleanly when driver drain does not exit within grace.
         let (entered_tx2, entered_rx2) = std_mpsc::sync_channel(1);
         let (release_tx2, release_rx2) = std_mpsc::sync_channel(1);
+        let armed2 = Arc::new(AtomicBool::new(false));
         let closed2 = Arc::new(AtomicBool::new(false));
         let launch_stop2 = CancellationToken::new();
         let active2 = crate::launch::ActiveStack::wire(
@@ -1048,6 +1067,7 @@ pub(crate) mod tests {
             node,
             Box::new(PausingDrainRx {
                 wake: bridge.readable_wake(),
+                armed: armed2.clone(),
                 entered: entered_tx2,
                 release: Arc::new(Mutex::new(release_rx2)),
                 closed: closed2.clone(),
@@ -1057,6 +1077,8 @@ pub(crate) mod tests {
             &launch_stop2,
         );
         let tunnel2 = active2.tunnel().clone();
+        armed2.store(true, Ordering::Release);
+        bridge.readable_wake().notify_one();
         entered_rx2
             .recv_timeout(Duration::from_secs(2))
             .expect("second driver did not enter drain_batches");
