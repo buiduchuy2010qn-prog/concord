@@ -2516,7 +2516,12 @@ async fn tether_tun_block_quic_drops_udp_443_and_853_and_passes_53_and_12345() {
     let mut inbound = InboundInfo::new(InboundKind::Tun);
     inbound.name = Arc::from("FlClashTether");
 
-    let send_udp = |flows: &crate::tun::TunFlows, src_port: u16, dst_port: u16| {
+    // RFC 9000 QUIC v1 Long Header Initial packet (dcid_len=8, scid_len=0).
+    let quic_initial: &[u8] = &[
+        0xC0, 0x00, 0x00, 0x00, 0x01, 0x08, 1, 2, 3, 4, 5, 6, 7, 8, 0x00, 0x00,
+    ];
+
+    let send_udp = |flows: &crate::tun::TunFlows, src_port: u16, dst_port: u16, payload: &[u8]| {
         let flow = UdpFlow {
             inbound: &inbound,
             src: SocketAddr::from(([10, 129, 0, 2], src_port)),
@@ -2524,7 +2529,7 @@ async fn tether_tun_block_quic_drops_udp_443_and_853_and_passes_53_and_12345() {
             dst: Address::Socket(SocketAddr::from(([192, 0, 2, 1], dst_port))),
             dscp: 0,
         };
-        flows.handle_udp(flow, UdpPayload::Borrowed(b"ping"), &reply);
+        flows.handle_udp(flow, UdpPayload::Borrowed(payload), &reply);
     };
 
     let blocking = crate::tun::TunFlows {
@@ -2534,28 +2539,35 @@ async fn tether_tun_block_quic_drops_udp_443_and_853_and_passes_53_and_12345() {
         device: Default::default(),
         block_quic: true,
     };
-    send_udp(&blocking, 40_001, 443);
+    send_udp(&blocking, 40_001, 443, quic_initial);
     assert!(
         tokio::time::timeout(Duration::from_millis(150), dials.recv())
             .await
             .is_err(),
-        "UDP 443 must be dropped when block_quic is true"
+        "QUIC Initial on UDP 443 must be dropped when block_quic is true"
     );
 
-    send_udp(&blocking, 40_002, 853);
+    send_udp(&blocking, 40_002, 853, quic_initial);
     assert!(
         tokio::time::timeout(Duration::from_millis(150), dials.recv())
             .await
             .is_err(),
-        "UDP 853 (DoQ) must be dropped when block_quic is true"
+        "QUIC Initial on UDP 853 (DoQ) must be dropped when block_quic is true"
     );
 
-    send_udp(&blocking, 40_003, 53);
+    // Non-QUIC UDP on 443 (e.g., WireGuard/VoIP) must still pass when block_quic is true.
+    send_udp(&blocking, 40_007, 443, b"ping");
+    tokio::time::timeout(Duration::from_secs(5), dials.recv())
+        .await
+        .expect("non-QUIC UDP 443 must pass when block_quic is true")
+        .unwrap();
+
+    send_udp(&blocking, 40_003, 53, quic_initial);
     tokio::time::timeout(Duration::from_secs(5), dials.recv())
         .await
         .expect("UDP 53 must pass when block_quic is true")
         .unwrap();
-    send_udp(&blocking, 40_004, 12_345);
+    send_udp(&blocking, 40_004, 12_345, quic_initial);
     tokio::time::timeout(Duration::from_secs(5), dials.recv())
         .await
         .expect("UDP 12345 must pass when block_quic is true")
@@ -2568,12 +2580,12 @@ async fn tether_tun_block_quic_drops_udp_443_and_853_and_passes_53_and_12345() {
         device: Default::default(),
         block_quic: false,
     };
-    send_udp(&allowing, 40_005, 443);
+    send_udp(&allowing, 40_005, 443, quic_initial);
     tokio::time::timeout(Duration::from_secs(5), dials.recv())
         .await
         .expect("UDP 443 must pass when block_quic is false")
         .unwrap();
-    send_udp(&allowing, 40_006, 853);
+    send_udp(&allowing, 40_006, 853, quic_initial);
     tokio::time::timeout(Duration::from_secs(5), dials.recv())
         .await
         .expect("UDP 853 must pass when block_quic is false")
