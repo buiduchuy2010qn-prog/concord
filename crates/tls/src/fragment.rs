@@ -381,7 +381,16 @@ impl AsyncRead for FragmentStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+        let this = self.get_mut();
+        if !this.tls_buf.is_empty() {
+            this.flush_tls_buf_to_pending();
+        }
+        if this.pending.is_some()
+            && let Poll::Ready(Err(err)) = this.drain_pending(cx)
+        {
+            return Poll::Ready(Err(err));
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
     }
 }
 
@@ -754,5 +763,84 @@ mod tests {
         server_io.read_to_end(&mut got).await.unwrap();
         writer.await.unwrap();
         assert_eq!(got, b"\x16not-tls");
+    }
+
+    #[tokio::test]
+    async fn fragment_stream_delayed_write_then_read_without_flush_completes_tls_handshake() {
+        let hello =
+            crate::decoy::plan::build_compact_client_hello("example.com").unwrap_or_default();
+        let expected_body_len = hello.len() - TLS_RECORD_HEADER;
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let opts = TlsFragmentOptions {
+            lengths: vec![(15, 20)],
+            intervals_ms: vec![(2, 3)],
+            max_split: 0,
+            mode: FragmentMode::Tls,
+        };
+        let mut frag = FragmentStream::wrap(Box::new(client_io), opts);
+
+        let server = tokio::spawn(async move {
+            let mut body = Vec::new();
+            let mut records = 0usize;
+            while body.len() < expected_body_len {
+                let mut hdr = [0u8; 5];
+                server_io.read_exact(&mut hdr).await.unwrap();
+                assert_eq!(hdr[0], TLS_HANDSHAKE_RECORD);
+                let len = (usize::from(hdr[3]) << 8) | usize::from(hdr[4]);
+                let mut chunk = vec![0u8; len];
+                server_io.read_exact(&mut chunk).await.unwrap();
+                body.extend_from_slice(&chunk);
+                records += 1;
+            }
+            assert!(records >= 2, "expected >=2 TLS records, got {records}");
+            assert_eq!(
+                concord_common::tls_wire::sniff_client_hello_sni(&body).ok(),
+                Some(b"example.com".as_slice())
+            );
+            server_io.write_all(b"SERVER_HELLO_OK").await.unwrap();
+            server_io.flush().await.unwrap();
+        });
+
+        // Mimic TLS/HTTP callers that write ClientHello and immediately poll_read without flush().
+        tokio::time::timeout(Duration::from_secs(5), async {
+            frag.write_all(&hello).await.unwrap();
+            let mut reply = [0u8; 15];
+            frag.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"SERVER_HELLO_OK");
+        })
+        .await
+        .expect("poll_read must drive pending delayed fragments instead of deadlocking");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fragment_stream_tcp_mode_delayed_write_then_read_without_flush_completes() {
+        let req = b"GET /ws HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let opts = TlsFragmentOptions {
+            lengths: vec![(6, 10)],
+            intervals_ms: vec![(2, 3)],
+            max_split: 0,
+            mode: FragmentMode::Tcp,
+        };
+        let mut frag = FragmentStream::wrap(Box::new(client_io), opts);
+
+        let server = tokio::spawn(async move {
+            let mut got = vec![0u8; req.len()];
+            server_io.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, req);
+            server_io.write_all(b"HTTP/1.1 101").await.unwrap();
+            server_io.flush().await.unwrap();
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            frag.write_all(req).await.unwrap();
+            let mut reply = [0u8; 12];
+            frag.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"HTTP/1.1 101");
+        })
+        .await
+        .expect("TCP fragment poll_read must finish draining delayed chunks");
+        server.await.unwrap();
     }
 }

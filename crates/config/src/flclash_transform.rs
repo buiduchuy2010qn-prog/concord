@@ -422,10 +422,10 @@ fn upgrade_proxy_groups_to_smart(root: &mut Map<String, Value>) {
             .and_then(Value::as_array)
             .is_some_and(|arr| !arr.is_empty());
         let mut real_member_count = 0usize;
-        if let Some(members) = group.get_mut("proxies").and_then(Value::as_array_mut)
+        let mut replacement_members: Option<Vec<Value>> = None;
+        if let Some(members) = group.get("proxies").and_then(Value::as_array)
             && !members.is_empty()
         {
-            let original_len = members.len();
             let filtered: Vec<Value> = members
                 .iter()
                 .filter(|item| {
@@ -436,17 +436,20 @@ fn upgrade_proxy_groups_to_smart(root: &mut Map<String, Value>) {
                 })
                 .cloned()
                 .collect();
-            if !filtered.is_empty() {
-                real_member_count = filtered.len();
-                if filtered.len() < original_len {
-                    *members = filtered;
-                }
-            } else {
-                real_member_count = original_len;
+            real_member_count = filtered.len();
+            if filtered.len() < members.len() {
+                replacement_members = Some(filtered);
             }
         }
         if real_member_count < 2 && !has_providers {
             continue;
+        }
+        if let Some(filtered) = replacement_members {
+            if filtered.is_empty() {
+                group.shift_remove("proxies");
+            } else {
+                group.insert("proxies".to_string(), Value::Array(filtered));
+            }
         }
         group.insert("type".to_string(), Value::String("smart".to_string()));
     }
@@ -1208,5 +1211,99 @@ x-flclash-transform:
             "zero-rated sni-override must suppress non-zero-rated auto decoy SNI"
         );
         assert!(node.get("tls-fragment").is_some());
+    }
+
+    #[test]
+    fn smart_group_upgrade_skips_dummy_only_and_single_real_groups_without_mutating() {
+        let base_profile = r#"
+proxies:
+  - name: "Hạn sử dụng: 2027-01-01"
+    type: vless
+    server: 1.2.3.4
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+  - name: "Dummy Local"
+    type: vless
+    server: 127.0.0.1
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+  - name: "Node-A"
+    type: vless
+    server: 10.1.0.1
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+proxy-providers:
+  sub:
+    type: file
+    path: ./sub.yaml
+proxy-groups:
+  - name: "OnlyDummies"
+    type: url-test
+    proxies:
+      - "Hạn sử dụng: 2027-01-01"
+      - "Dummy Local"
+  - name: "OneRealOneDummy"
+    type: fallback
+    proxies:
+      - "Hạn sử dụng: 2027-01-01"
+      - "Node-A"
+  - name: "DummyPlusProvider"
+    type: url-test
+    proxies:
+      - "Hạn sử dụng: 2027-01-01"
+    use:
+      - sub
+"#;
+        let overlay = r#"
+x-flclash-transform:
+  smart-group-upgrade: true
+"#;
+        let merged = merge_document(base_profile.as_bytes(), overlay, None).unwrap();
+        let raw = RawConfig::from_document(merged).unwrap();
+
+        let only_dummies = raw
+            .proxy_groups
+            .iter()
+            .find(|g| g.get("name").and_then(|v| v.as_str()) == Some("OnlyDummies"))
+            .unwrap();
+        assert_eq!(
+            only_dummies.get("type").and_then(|v| v.as_str()),
+            Some("url-test")
+        );
+        assert_eq!(
+            only_dummies
+                .get("proxies")
+                .and_then(|v| v.as_array())
+                .map(Vec::len),
+            Some(2)
+        );
+
+        let one_real = raw
+            .proxy_groups
+            .iter()
+            .find(|g| g.get("name").and_then(|v| v.as_str()) == Some("OneRealOneDummy"))
+            .unwrap();
+        assert_eq!(
+            one_real.get("type").and_then(|v| v.as_str()),
+            Some("fallback")
+        );
+        assert_eq!(
+            one_real
+                .get("proxies")
+                .and_then(|v| v.as_array())
+                .map(Vec::len),
+            Some(2)
+        );
+
+        let provider_group = raw
+            .proxy_groups
+            .iter()
+            .find(|g| g.get("name").and_then(|v| v.as_str()) == Some("DummyPlusProvider"))
+            .unwrap();
+        assert_eq!(
+            provider_group.get("type").and_then(|v| v.as_str()),
+            Some("smart")
+        );
+        assert!(provider_group.get("proxies").is_none());
     }
 }

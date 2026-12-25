@@ -124,7 +124,8 @@ pub(super) fn decode_trojan(
         "port": link.port,
         "password": link.username(),
         "udp": true,
-        "skip-cert-verify": truthy(link.get("allowInsecure")),
+        "skip-cert-verify": is_insecure_param(link.get("allowInsecure"))
+            || is_insecure_param(link.get("insecure")),
     }));
     insert_text(&mut map, "sni", link.get("sni"));
     insert_alpn(&mut map, link.get("alpn"));
@@ -180,9 +181,7 @@ pub(super) fn decode_vless(
 
 fn is_insecure_param(value: &str) -> bool {
     let trimmed = value.trim();
-    truthy(trimmed)
-        || trimmed.eq_ignore_ascii_case("true")
-        || trimmed.eq_ignore_ascii_case("yes")
+    truthy(trimmed) || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("yes")
 }
 
 fn v_share_link(

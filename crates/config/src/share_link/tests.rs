@@ -957,7 +957,10 @@ fn trojan_ws_and_httpupgrade_host_round_trip() {
     assert_eq!(decoded[0]["ws-opts"]["headers"]["Host"], "nen.vn");
 
     let encoded = encode_link(&decoded[0]);
-    assert!(encoded.starts_with("trojan://pass@host.example:443?"), "{encoded}");
+    assert!(
+        encoded.starts_with("trojan://pass@host.example:443?"),
+        "{encoded}"
+    );
     assert!(encoded.contains("host=nen.vn"), "{encoded}");
     assert!(encoded.contains("type=ws"), "{encoded}");
 
@@ -978,4 +981,27 @@ fn trojan_ws_and_httpupgrade_host_round_trip() {
             ("ws-opts.headers.Host", "nen.vn"),
         ],
     );
+}
+
+#[test]
+fn trojan_insecure_and_allow_insecure_variants_decode_and_round_trip() {
+    for variant in [
+        "trojan://pass@host.example:443?sni=cdn.example&insecure=1#t1",
+        "trojan://pass@host.example:443?sni=cdn.example&insecure=true#t2",
+        "trojan://pass@host.example:443?sni=cdn.example&allowInsecure=YES#t3",
+    ] {
+        let got = decode_link(variant);
+        assert_eq!(got.len(), 1, "{variant}");
+        assert_eq!(got[0]["skip-cert-verify"], true, "{variant}");
+        let encoded = encode_link(&got[0]);
+        assert!(
+            encoded.contains("allowInsecure=1"),
+            "{variant} -> {encoded}"
+        );
+    }
+    let safe = decode_link(
+        "trojan://pass@host.example:443?sni=cdn.example&allowInsecure=0&insecure=false#safe",
+    );
+    assert_eq!(safe.len(), 1);
+    assert_eq!(safe[0]["skip-cert-verify"], false);
 }
