@@ -185,16 +185,6 @@ impl DecoyStream {
         }))
     }
 
-    #[cfg(test)]
-    pub(crate) fn wrap(
-        io: BoxStream,
-        opt: DecoyOptions,
-        env: Option<Arc<dyn DecoyEnvLookup>>,
-        tasks: Tasks,
-    ) -> BoxStream {
-        Self::try_wrap(io, opt, env, None, tasks).unwrap_or_else(|io| io)
-    }
-
     fn start_job(&mut self, data: Vec<u8>, skip: usize, first: bool) -> io::Result<()> {
         let Some(ref owned) = self.sock else {
             return Err(io::Error::new(

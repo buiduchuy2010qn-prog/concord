@@ -2836,6 +2836,35 @@ mod tests {
         parsed
     }
 
+    async fn collect_through_frame(
+        ctrl: &GateControl,
+        cursor: &mut usize,
+        target_cmd: u8,
+        target_sid: u32,
+    ) -> Vec<(u8, u32, Vec<u8>)> {
+        let mut parsed = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let notified = ctrl.written_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let frames = parse_wire_frames(&lock(&ctrl.written)[*cursor..]);
+                for (cmd, sid, body) in frames {
+                    *cursor += HEADER + body.len();
+                    let matched = cmd == target_cmd && sid == target_sid;
+                    parsed.push((cmd, sid, body));
+                    if matched {
+                        return;
+                    }
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("did not observe target frame on wire");
+        parsed
+    }
+
     async fn collect_until_heart(
         ctrl: &GateControl,
         cursor: &mut usize,
