@@ -1234,6 +1234,7 @@ async fn go_async_failed_same_config_reload_keeps_remembered_suffix_waiting_unti
                 let n = att.fetch_add(1, Ordering::SeqCst) + 1;
                 if n == 1 {
                     let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
+                    *lock(&b1) = Some(bridge.clone());
                     bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
                     bridge.emit_netmap(
                         &serde_json::json!({
@@ -1243,7 +1244,6 @@ async fn go_async_failed_same_config_reload_keeps_remembered_suffix_waiting_unti
                         })
                         .to_string(),
                     );
-                    *lock(&b1) = Some(bridge);
                     Ok(node)
                 } else {
                     ent2.notify_one();
@@ -1535,6 +1535,7 @@ async fn go_async_failed_between_stage_and_reconcile_keeps_remembered_suffix_wai
                 let n = att.fetch_add(1, Ordering::SeqCst) + 1;
                 if n == 1 {
                     let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
+                    *lock(&b1) = Some(bridge.clone());
                     bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
                     bridge.emit_netmap(
                         &serde_json::json!({
@@ -1544,7 +1545,6 @@ async fn go_async_failed_between_stage_and_reconcile_keeps_remembered_suffix_wai
                         })
                         .to_string(),
                     );
-                    *lock(&b1) = Some(bridge);
                     Ok(node)
                 } else {
                     let dns_handler: StubDnsHandler = Arc::new(|id, query, bridge| {
@@ -1685,6 +1685,7 @@ async fn reconcile_stalled_past_dns_deadline_fails_without_upstream_leak() {
                 let n = att.fetch_add(1, Ordering::SeqCst) + 1;
                 let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
                 if n == 1 {
+                    *lock(&b1) = Some(bridge.clone());
                     bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
                     bridge.emit_netmap(
                         &serde_json::json!({
@@ -1694,7 +1695,6 @@ async fn reconcile_stalled_past_dns_deadline_fails_without_upstream_leak() {
                         })
                         .to_string(),
                     );
-                    *lock(&b1) = Some(bridge);
                 }
                 Ok(node)
             })
@@ -3295,6 +3295,7 @@ async fn ephemeral_failed_before_stage_then_same_config_reload_waits_without_ups
                 let n = att.fetch_add(1, Ordering::SeqCst) + 1;
                 if n == 1 {
                     let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
+                    *lock(&b1) = Some(bridge.clone());
                     bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
                     bridge.emit_netmap(
                         &serde_json::json!({
@@ -3304,7 +3305,6 @@ async fn ephemeral_failed_before_stage_then_same_config_reload_waits_without_ups
                         })
                         .to_string(),
                     );
-                    *lock(&b1) = Some(bridge);
                     Ok(node)
                 } else {
                     let dns_handler: StubDnsHandler = Arc::new(|id, query, bridge| {
@@ -3873,6 +3873,7 @@ async fn reader_between_mesh_reconcile_and_install_and_frozen_subnet_routing_v5_
                 // fails to enter Sealed.
                 *lock(&b_slot) = Some(bridge);
             } else {
+                *lock(&c_slot) = Some(bridge.clone());
                 bridge.emit_addrs(r#"{"ipv4":"100.64.0.3"}"#);
                 bridge.emit_netmap(
                     &serde_json::json!({
@@ -3882,7 +3883,6 @@ async fn reader_between_mesh_reconcile_and_install_and_frozen_subnet_routing_v5_
                     })
                     .to_string(),
                 );
-                *lock(&c_slot) = Some(bridge);
             }
             Ok(launch)
         })
@@ -4134,6 +4134,7 @@ async fn same_dir_timeout_handover_seals_and_blocks_start_current_until_reapply_
                     .to_string(),
                 );
             } else {
+                *lock(&b_slot) = Some(bridge.clone());
                 bridge.emit_addrs(r#"{"ipv4":"100.64.0.10"}"#);
                 bridge.emit_netmap(
                     &serde_json::json!({
@@ -4143,7 +4144,6 @@ async fn same_dir_timeout_handover_seals_and_blocks_start_current_until_reapply_
                     })
                     .to_string(),
                 );
-                *lock(&b_slot) = Some(bridge);
             }
             Ok(launch)
         })
@@ -4806,11 +4806,11 @@ impl ClaimRig {
                         true
                     });
                     let (node, bridge) = spawn_stub(start, &tasks, None, Some(dns), Box::new(()));
+                    lock(&bridges).push(bridge.clone());
                     if stack_up {
                         bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
                     }
                     bridge.emit_netmap(CLAIMED_NETMAP);
-                    lock(&bridges).push(bridge);
                     Ok(node)
                 })
             })
