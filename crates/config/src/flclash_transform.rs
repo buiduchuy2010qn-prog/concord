@@ -2,7 +2,6 @@ use std::collections::HashSet;
 use std::net::IpAddr;
 use std::sync::OnceLock;
 
-use indexmap::IndexMap;
 use regex::Regex;
 use serde_json::{Map, Value};
 
@@ -203,7 +202,7 @@ impl TlsEvasionSpec {
 /// Applies and strips FlClash's compact `x-flclash-transform` directive directly in Rust so
 /// profiles exceeding Dart's 4 MiB YAML limit still receive Android hygiene, smart group
 /// upgrades, Anti-DPI evasion, and SNI overrides without loading the whole YAML into Dart.
-pub fn apply(root: &mut IndexMap<String, Value>) {
+pub fn apply(root: &mut Map<String, Value>) {
     let Some(spec_val) = root.shift_remove(TRANSFORM_KEY) else {
         return;
     };
@@ -295,7 +294,7 @@ fn is_dummy_proxy_map(map: &Map<String, Value>) -> bool {
     false
 }
 
-fn collect_dummy_proxy_names(root: &IndexMap<String, Value>) -> HashSet<String> {
+fn collect_dummy_proxy_names(root: &Map<String, Value>) -> HashSet<String> {
     let mut names = HashSet::new();
     let Some(proxies) = root.get("proxies").and_then(Value::as_array) else {
         return names;
@@ -342,7 +341,7 @@ fn is_safe_loopback_value(value: &Value) -> bool {
     }
 }
 
-fn sanitize_untrusted_hosts(root: &mut IndexMap<String, Value>) {
+fn sanitize_untrusted_hosts(root: &mut Map<String, Value>) {
     let Some(hosts) = root.get_mut("hosts").and_then(Value::as_object_mut) else {
         return;
     };
@@ -351,7 +350,7 @@ fn sanitize_untrusted_hosts(root: &mut IndexMap<String, Value>) {
     });
 }
 
-fn reorder_dummy_selector_proxies(root: &mut IndexMap<String, Value>) {
+fn reorder_dummy_selector_proxies(root: &mut Map<String, Value>) {
     let dummy_names = collect_dummy_proxy_names(root);
     let Some(groups) = root.get_mut("proxy-groups").and_then(Value::as_array_mut) else {
         return;
@@ -401,7 +400,7 @@ fn reorder_dummy_selector_proxies(root: &mut IndexMap<String, Value>) {
     }
 }
 
-fn upgrade_proxy_groups_to_smart(root: &mut IndexMap<String, Value>) {
+fn upgrade_proxy_groups_to_smart(root: &mut Map<String, Value>) {
     let dummy_names = collect_dummy_proxy_names(root);
     let Some(groups) = root.get_mut("proxy-groups").and_then(Value::as_array_mut) else {
         return;
@@ -787,7 +786,7 @@ fn apply_evasion_to_target(
     }
 }
 
-fn apply_tls_evasion(root: &mut IndexMap<String, Value>, spec: &TlsEvasionSpec) {
+fn apply_tls_evasion(root: &mut Map<String, Value>, spec: &TlsEvasionSpec) {
     let Some(proxies) = root.get_mut("proxies").and_then(Value::as_array_mut) else {
         return;
     };
@@ -896,7 +895,7 @@ fn rewrite_transport_hosts(proxy: &mut Map<String, Value>, safe_host: &str, pare
     }
 }
 
-fn apply_sni_override(root: &mut IndexMap<String, Value>, safe_host: &str) {
+fn apply_sni_override(root: &mut Map<String, Value>, safe_host: &str) {
     root.shift_remove("x-sni-override");
     let Some(proxies) = root.get_mut("proxies").and_then(Value::as_array_mut) else {
         return;
