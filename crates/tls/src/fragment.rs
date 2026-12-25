@@ -382,9 +382,9 @@ impl AsyncRead for FragmentStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if !this.tls_buf.is_empty() {
-            this.flush_tls_buf_to_pending();
-        }
+        // Drive already-committed delayed fragments during read so TLS/HTTP handshakes that
+        // write ClientHello without flushing do not deadlock, while keeping any partially
+        // buffered ClientHello header in `tls_buf` intact for full-duplex readers.
         if this.pending.is_some()
             && let Poll::Ready(Err(err)) = this.drain_pending(cx)
         {
@@ -842,5 +842,60 @@ mod tests {
         .await
         .expect("TCP fragment poll_read must finish draining delayed chunks");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fragment_stream_poll_read_during_partial_client_hello_preserves_fragmentation() {
+        let hello =
+            crate::decoy::plan::build_compact_client_hello("example.com").unwrap_or_default();
+        let expected_body = hello[TLS_RECORD_HEADER..].to_vec();
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let opts = TlsFragmentOptions {
+            lengths: vec![(15, 20)],
+            intervals_ms: vec![(0, 0)],
+            max_split: 0,
+            mode: FragmentMode::Tls,
+        };
+        let mut frag = FragmentStream::wrap(Box::new(client_io), opts);
+
+        // Write only the 5-byte TLS record header so it is buffered in `tls_buf`.
+        frag.write_all(&hello[..TLS_RECORD_HEADER]).await.unwrap();
+
+        // Simulate a concurrent/interleaved read poll before the ClientHello body arrives.
+        let mut scratch = [0u8; 16];
+        let mut rbuf = ReadBuf::new(&mut scratch);
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(matches!(
+            Pin::new(&mut frag).poll_read(&mut cx, &mut rbuf),
+            Poll::Pending
+        ));
+
+        // Now write the rest of ClientHello: it must STILL be fragmented into >=2 TLS records.
+        let writer = tokio::spawn(async move {
+            frag.write_all(&hello[TLS_RECORD_HEADER..]).await.unwrap();
+            frag.flush().await.unwrap();
+            frag.shutdown().await.unwrap();
+        });
+        let mut got = Vec::new();
+        server_io.read_to_end(&mut got).await.unwrap();
+        writer.await.unwrap();
+
+        let mut records = 0usize;
+        let mut body = Vec::new();
+        let mut i = 0usize;
+        while i + 5 <= got.len() {
+            assert_eq!(got.get(i), Some(&TLS_HANDSHAKE_RECORD));
+            let len = (usize::from(got[i + 3]) << 8) | usize::from(got[i + 4]);
+            body.extend_from_slice(&got[i + 5..i + 5 + len]);
+            records += 1;
+            i += 5 + len;
+        }
+        assert_eq!(i, got.len());
+        assert!(
+            records >= 2,
+            "interleaved poll_read must not flush partial TLS header and disable fragmentation; got {records} record(s)"
+        );
+        assert_eq!(body, expected_body);
     }
 }

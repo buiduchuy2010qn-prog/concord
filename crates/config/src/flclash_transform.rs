@@ -350,6 +350,8 @@ fn sanitize_untrusted_hosts(root: &mut Map<String, Value>) {
     });
 }
 
+const BUILTIN_PROXY_TARGETS: &[&str] = &["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"];
+
 fn reorder_dummy_selector_proxies(root: &mut Map<String, Value>) {
     let dummy_names = collect_dummy_proxy_names(root);
     let Some(groups) = root.get_mut("proxy-groups").and_then(Value::as_array_mut) else {
@@ -379,24 +381,27 @@ fn reorder_dummy_selector_proxies(root: &mut Map<String, Value>) {
                 dummy_names.contains(t) || is_dummy_info_proxy_name(t)
             })
         };
-        if !members.first().is_some_and(is_dummy_member) {
+        if !members.iter().any(is_dummy_member) {
             continue;
         }
-        let mut real = Vec::with_capacity(members.len());
+        let mut regular = Vec::with_capacity(members.len());
         let mut dummy = Vec::new();
+        let mut builtins = Vec::new();
         for item in members.drain(..) {
-            if is_dummy_member(&item) {
+            if item
+                .as_str()
+                .is_some_and(|s| BUILTIN_PROXY_TARGETS.contains(&s.trim()))
+            {
+                builtins.push(item);
+            } else if is_dummy_member(&item) {
                 dummy.push(item);
             } else {
-                real.push(item);
+                regular.push(item);
             }
         }
-        if real.is_empty() {
-            *members = dummy;
-        } else {
-            real.extend(dummy);
-            *members = real;
-        }
+        regular.extend(dummy);
+        regular.extend(builtins);
+        *members = regular;
     }
 }
 
@@ -1305,5 +1310,68 @@ x-flclash-transform:
             Some("smart")
         );
         assert!(provider_group.get("proxies").is_none());
+    }
+
+    #[test]
+    fn reorder_dummy_selector_keeps_builtins_after_real_nodes_even_when_dummy_not_first() {
+        let base_profile = r#"
+proxies:
+  - name: "Remaining Traffic: 10 GB"
+    type: vless
+    server: 127.0.0.1
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+  - name: "VN-1"
+    type: vless
+    server: vn.example.net
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+proxy-groups:
+  - name: "DummyFirstWithDirect"
+    type: select
+    proxies:
+      - "Remaining Traffic: 10 GB"
+      - "DIRECT"
+      - "VN-1"
+  - name: "DirectBeforeDummy"
+    type: select
+    proxies:
+      - "DIRECT"
+      - "Remaining Traffic: 10 GB"
+      - "VN-1"
+  - name: "NoDummiesKeepDirect"
+    type: select
+    proxies:
+      - "DIRECT"
+      - "VN-1"
+"#;
+        let overlay = r#"
+x-flclash-transform:
+  android-hygiene: true
+"#;
+        let merged = merge_document(base_profile.as_bytes(), overlay, None).unwrap();
+        let raw = RawConfig::from_document(merged).unwrap();
+        let members_of = |name: &str| -> Vec<&str> {
+            raw.proxy_groups
+                .iter()
+                .find(|g| g.get("name").and_then(|v| v.as_str()) == Some(name))
+                .unwrap()
+                .get("proxies")
+                .and_then(|v| v.as_array())
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect()
+        };
+
+        assert_eq!(
+            members_of("DummyFirstWithDirect"),
+            vec!["VN-1", "Remaining Traffic: 10 GB", "DIRECT"]
+        );
+        assert_eq!(
+            members_of("DirectBeforeDummy"),
+            vec!["VN-1", "Remaining Traffic: 10 GB", "DIRECT"]
+        );
+        assert_eq!(members_of("NoDummiesKeepDirect"), vec!["DIRECT", "VN-1"]);
     }
 }
