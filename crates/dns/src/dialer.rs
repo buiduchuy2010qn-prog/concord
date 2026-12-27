@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
@@ -97,7 +98,7 @@ pub(crate) struct Shared {
     pub dialer: Weak<dyn UpstreamTunnel>,
     pub sock_opts: SockOpts,
     pub trust: Arc<concord_tls::TrustStore>,
-    pub ipv6: bool,
+    pub ipv6: Arc<AtomicBool>,
     pub tasks: Tasks,
     pub mesh: Option<Arc<dyn MeshClaims>>,
 }
@@ -109,7 +110,7 @@ impl Shared {
             dialer: deps.dialer.clone(),
             sock_opts: deps.sock_opts.clone(),
             trust: deps.trust.clone(),
-            ipv6: deps.ipv6,
+            ipv6: Arc::new(AtomicBool::new(deps.ipv6)),
             tasks: deps.tasks.clone(),
             mesh: deps.mesh.clone(),
         }
@@ -213,14 +214,15 @@ impl Connector {
         if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
             return Ok(vec![concord_common::addr::unmap(ip)]);
         }
+        let ipv6 = self.shared.ipv6.load(Ordering::Relaxed);
         if let Some(mesh) = crate::mesh::holder(self.shared.mesh.as_deref(), host).await? {
-            let found = crate::mesh::lookup(mesh, host, true, self.shared.ipv6).await?;
+            let found = crate::mesh::lookup(mesh, host, true, ipv6).await?;
             return Ok(found.v4.into_iter().chain(found.v6).collect());
         }
         let Some(group) = &self.bootstrap else {
             return Err(CoreError::IpNotFound(host.to_string()).into());
         };
-        let ips = group.lookup_ips(host, self.shared.ipv6, cx).await?;
+        let ips = group.lookup_ips(host, ipv6, cx).await?;
         if ips.is_empty() {
             return Err(CoreError::IpNotFound(host.to_string()).into());
         }

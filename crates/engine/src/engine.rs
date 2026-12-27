@@ -759,6 +759,7 @@ impl Engine {
     /// so the upstream connections go with the cached answers.
     pub fn network_changed(&self) {
         self.shared.platform.network_changed();
+        concord_tls::reset_ttl_cache();
         self.reset_resolver_connections();
         self.clear_dns_cache();
         self.mitm.network_changed();

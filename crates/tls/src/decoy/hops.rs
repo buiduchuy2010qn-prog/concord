@@ -128,6 +128,12 @@ impl TtlCache {
         }
     }
 
+    pub(crate) fn clear(&self) {
+        let mut state = lock(&self.state);
+        state.entries.clear();
+        state.nets.clear();
+    }
+
     fn prune(state: &mut CacheState, now: Instant) {
         state.entries.retain(|_, e| {
             e.busy.is_some() || now.saturating_duration_since(e.at) <= TTL_LIFETIME * 2
@@ -155,8 +161,8 @@ impl TtlCache {
         let existed = state.entries.contains_key(key);
         if let Some(prev) = state.entries.get(key) {
             margin = prev.margin;
-            bad = prev.bad;
             if now.saturating_duration_since(prev.at) < TTL_LIFETIME {
+                bad = prev.bad;
                 gone = prev.gone;
                 strikes = prev.strikes;
                 max_margin_reaches = prev.max_margin_reaches;
@@ -411,5 +417,39 @@ mod tests {
             cache.reached(wifi, DecoyDrop::Ttl(ttl));
         }
         assert!(!cache.works(wifi, DecoyDrop::KIND_TTL));
+    }
+
+    #[test]
+    fn bad_flags_expire_after_ttl_lifetime_and_clear_empties_entries_and_nets() {
+        let cache = TtlCache::new(Duration::from_millis(500));
+        let now = Instant::now();
+        let key = "192.168.1.5>198.51.100.10";
+        let neighbour = "192.168.1.5>198.51.100.20";
+
+        assert_eq!(cache.decoy_ttl(key, now, || 12), 10);
+        for _ in TTL_MARGIN..=TTL_MAX_MARGIN {
+            let ttl = cache.decoy_ttl(key, now, || panic!("should not re-probe early"));
+            cache.reached(key, DecoyDrop::Ttl(ttl));
+        }
+        assert_eq!(cache.decoy_ttl(key, now, || 12), 10);
+        for _ in TTL_MARGIN..=TTL_MAX_MARGIN {
+            let ttl = cache.decoy_ttl(key, now, || panic!("should not re-probe twice"));
+            cache.reached(key, DecoyDrop::Ttl(ttl));
+        }
+        assert!(!cache.works(key, DecoyDrop::KIND_TTL));
+
+        // After TTL_LIFETIME, bad[KIND_TTL] must expire cleanly on re-measure.
+        let expired = now + TTL_LIFETIME + Duration::from_secs(1);
+        assert!(cache.decoy_ttl(key, expired, || 12) > 0);
+        assert!(cache.works(key, DecoyDrop::KIND_TTL));
+
+        // clear() must remove both entries and cached subnet hop guesses.
+        cache.clear();
+        {
+            let state = lock(&cache.state);
+            assert!(state.entries.is_empty());
+            assert!(state.nets.is_empty());
+        }
+        assert_eq!(cache.decoy_ttl(neighbour, expired, || 20), 18);
     }
 }

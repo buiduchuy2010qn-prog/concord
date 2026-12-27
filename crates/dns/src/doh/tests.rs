@@ -509,3 +509,23 @@ async fn doh_h1_failure_and_late_h2_failure_do_not_evict_unrelated_or_new_sender
         "late H2 #1 exchange failure must not evict replacement H2 #2"
     );
 }
+
+#[tokio::test]
+async fn h2_deadline_timeout_evicts_stalled_sender_from_pool() {
+    let query = build_query("stalled-h2.test", RecordType::A).unwrap();
+    let stalled = answering_h2(StatusCode::OK, Vec::new(), || {
+        Box::pin(std::future::pending())
+    })
+    .await;
+    let client = client_with_pool(Vec::new(), Some(stalled));
+    let cx = Cx {
+        initiator: Initiator::App,
+        deadline: tokio::time::Instant::now() + std::time::Duration::from_millis(50),
+    };
+    let err = client.exchange(&query, cx).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert!(
+        lock(&client.pool).h2.is_none(),
+        "stalled H2 sender must be evicted when by_deadline times out"
+    );
+}

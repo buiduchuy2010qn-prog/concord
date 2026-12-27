@@ -44,6 +44,10 @@ pub trait DecoyEnvLookup: Send + Sync + fmt::Debug {
     fn current_sockets(&self) -> Option<(Arc<dyn SocketFactory>, SockOpts)>;
 }
 
+pub fn reset_ttl_cache() {
+    hops::GLOBAL_TTLS.clear();
+}
+
 pub fn is_valid_decoy_sni(name: &str) -> bool {
     if name.is_empty() || name.len() > 253 || name.parse::<IpAddr>().is_ok() {
         return false;

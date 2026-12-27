@@ -25,6 +25,12 @@ struct Session {
     requests: Requests,
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.conn.close(0u32.into(), b"");
+    }
+}
+
 impl Session {
     fn takes_queries(&self) -> bool {
         self.conn.close_reason().is_none() && !self.requests.peer_going_away()

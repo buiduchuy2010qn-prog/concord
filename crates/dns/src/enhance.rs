@@ -1,6 +1,7 @@
 use std::io;
 use std::net::IpAddr;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use concord_common::query_trail::traced;
 use concord_common::scripts::DnsScriptAnswer;
@@ -35,11 +36,12 @@ pub(crate) struct Enhancer {
     pub fake_ttl: u32,
     pub mapping: Option<Mutex<Mapping>>,
     pub use_hosts: bool,
-    pub ipv6: bool,
+    pub config_ipv6: bool,
+    pub ipv6: Arc<AtomicBool>,
 }
 
 impl Enhancer {
-    pub(crate) fn plain(use_hosts: bool, ipv6: bool) -> Self {
+    pub(crate) fn plain(use_hosts: bool, config_ipv6: bool, ipv6: Arc<AtomicBool>) -> Self {
         Enhancer {
             mode: DnsMode::Normal,
             pool4: None,
@@ -48,8 +50,13 @@ impl Enhancer {
             fake_ttl: 1,
             mapping: None,
             use_hosts,
+            config_ipv6,
             ipv6,
         }
+    }
+
+    pub(crate) fn ipv6_enabled(&self) -> bool {
+        self.config_ipv6 && self.ipv6.load(Ordering::Relaxed)
     }
 
     pub(crate) fn with_mapping(mut self) -> Self {
@@ -290,6 +297,9 @@ impl Resolver {
                 msg::a_record(&query.name, FAKE_RECORD_TTL, ip)
             }
             RecordType::AAAA => {
+                if !en.ipv6_enabled() {
+                    return Some(msg::empty_answer(req));
+                }
                 let Some(IpAddr::V6(ip)) = en.pool6.as_ref().and_then(|pool| pool.lookup(host))
                 else {
                     return Some(msg::empty_answer(req));
@@ -324,7 +334,7 @@ impl Resolver {
     async fn resolve_asked(&self, asked: &Asked<'_>, initiator: Initiator) -> io::Result<Message> {
         let req = asked.message();
         let qtype = asked.query().query_type;
-        if !self.enhancer.ipv6 && qtype == RecordType::AAAA {
+        if !self.enhancer.ipv6_enabled() && qtype == RecordType::AAAA {
             return Ok(msg::empty_answer(req));
         }
         let group: &Arc<Group> = &self.main;
@@ -332,7 +342,7 @@ impl Resolver {
         let rcode = resp.metadata.response_code;
         msg::set_reply(&mut resp, req, rcode);
         resp.metadata.authoritative = true;
-        if !self.enhancer.ipv6 && matches!(qtype, RecordType::HTTPS | RecordType::SVCB) {
+        if !self.enhancer.ipv6_enabled() && matches!(qtype, RecordType::HTTPS | RecordType::SVCB) {
             msg::strip_ipv6_hints(&mut resp);
         }
         Ok(resp)

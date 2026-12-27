@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -125,6 +126,12 @@ impl ScriptAnswers {
         self.hooks.generation()
     }
 
+    pub(crate) fn clear_cache(&self) {
+        let mut kept = lock(&self.kept);
+        kept.answers.clear();
+        kept.replies.clear();
+    }
+
     #[cfg(test)]
     pub(crate) fn counts(&self) -> (usize, usize, usize) {
         let kept = lock(&self.kept);
@@ -242,9 +249,11 @@ impl Resolver {
         initiator: Initiator,
     ) -> io::Result<Option<LookupIps>> {
         const BOTH: [RecordType; 2] = [RecordType::A, RecordType::AAAA];
+        let ipv6_enabled = self.ipv6.load(Ordering::Relaxed);
         let wanted: &[RecordType] = match version {
             IpVersion::Ipv4 => &BOTH[..1],
             IpVersion::Ipv6 => &BOTH[1..],
+            _ if !ipv6_enabled => &BOTH[..1],
             _ => &BOTH,
         };
         let kept: Option<Vec<Message>> = wanted
@@ -258,30 +267,43 @@ impl Resolver {
                 DnsScriptAnswer::Addresses { ips, .. } => ips,
                 DnsScriptAnswer::Servers(servers) => {
                     let mut ips = Vec::new();
-                    for qtype in BOTH {
-                        let Some(query) = msg::build_query(host, qtype) else {
+                    let mut any_ok = false;
+                    let mut last_err = None;
+                    for qtype in wanted {
+                        let Some(query) = msg::build_query(host, *qtype) else {
                             continue;
                         };
-                        let asked = self
+                        match self
                             .ask_script_servers(
                                 script, host, generation, &servers, &query, initiator,
                             )
-                            .await;
-                        if let Ok(answer) = asked {
-                            ips.extend(msg::answer_ips(&answer));
+                            .await
+                        {
+                            Ok(answer) => {
+                                any_ok = true;
+                                ips.extend(msg::answer_ips(&answer));
+                            }
+                            Err(err) => last_err = Some(err),
                         }
+                    }
+                    if !any_ok && let Some(err) = last_err {
+                        return Err(err);
                     }
                     ips
                 }
                 DnsScriptAnswer::Resolve => return Ok(None),
             },
         };
-        let (v4, v6): (Vec<IpAddr>, Vec<IpAddr>) = ips.into_iter().partition(IpAddr::is_ipv4);
+        let (v4, mut v6): (Vec<IpAddr>, Vec<IpAddr>) = ips.into_iter().partition(IpAddr::is_ipv4);
+        if !ipv6_enabled {
+            v6.clear();
+        }
         Ok(match version {
             IpVersion::Ipv4 if v4.is_empty() => None,
             IpVersion::Ipv6 if v6.is_empty() => None,
             IpVersion::Ipv4 => Some(LookupIps { v4, v6: Vec::new() }),
             IpVersion::Ipv6 => Some(LookupIps { v4: Vec::new(), v6 }),
+            _ if v4.is_empty() && v6.is_empty() => None,
             _ => Some(LookupIps { v4, v6 }),
         })
     }
@@ -321,5 +343,91 @@ impl Resolver {
             })
             .collect();
         Ok(batch_exchange(&clients, req, Cx::new(initiator)).await?.msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::support::{Pressured, Sink, config, deps};
+    use concord_config::hosts::HostsConfig;
+
+    struct FixedScript(DnsScriptAnswer);
+
+    #[async_trait::async_trait]
+    impl ScriptHooks for FixedScript {
+        async fn rule(
+            &self,
+            _name: &str,
+            _request: &concord_common::scripts::RuleScriptRequest,
+        ) -> bool {
+            false
+        }
+
+        async fn dns(&self, _name: &str, _domain: &str) -> DnsScriptAnswer {
+            self.0.clone()
+        }
+    }
+
+    fn resolver_with(answer: DnsScriptAnswer, ipv6: bool, pressured: bool) -> Arc<Resolver> {
+        let mut d = deps(&Arc::new(Sink::default()));
+        d.ipv6 = ipv6;
+        d.scripts = Arc::new(FixedScript(answer));
+        if pressured {
+            d.sockets = Arc::new(concord_net::Sockets::new(Arc::new(Pressured)));
+        }
+        Resolver::new(&config(&[]), &HostsConfig::default(), d).unwrap()
+    }
+
+    #[tokio::test]
+    async fn scripted_lookup_filters_ipv6_when_disabled_and_clears_cache() {
+        let script = Arc::from("s");
+        let v6_only = resolver_with(
+            DnsScriptAnswer::Addresses {
+                ips: vec!["2001:db8::1".parse().unwrap()],
+                ttl: Some(Duration::from_secs(60)),
+            },
+            false,
+            false,
+        );
+        let got = v6_only
+            .scripted_lookup(&script, "v6.test", IpVersion::Dual, Initiator::App)
+            .await
+            .unwrap();
+        assert!(got.is_none());
+        assert_eq!(v6_only.scripts.counts().1, 1);
+        v6_only.clear_cache();
+        assert_eq!(v6_only.scripts.counts().1, 0);
+
+        let dual = resolver_with(
+            DnsScriptAnswer::Addresses {
+                ips: vec!["1.2.3.4".parse().unwrap(), "2001:db8::1".parse().unwrap()],
+                ttl: None,
+            },
+            false,
+            false,
+        );
+        let got = dual
+            .scripted_lookup(&script, "dual.test", IpVersion::Dual, Initiator::App)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.v4, vec!["1.2.3.4".parse::<IpAddr>().unwrap()]);
+        assert!(got.v6.is_empty());
+    }
+
+    #[tokio::test]
+    async fn scripted_lookup_returns_error_when_all_script_servers_fail() {
+        let script = Arc::from("s");
+        let resolver = resolver_with(
+            DnsScriptAnswer::Servers(vec!["127.0.0.1:5353".parse().unwrap()]),
+            true,
+            true,
+        );
+        let err = resolver
+            .scripted_lookup(&script, "fail.test", IpVersion::Dual, Initiator::App)
+            .await
+            .unwrap_err();
+        assert!(concord_platform::is_local_exhaustion(&err), "{err}");
     }
 }

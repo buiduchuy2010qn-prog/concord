@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use concord_common::{Address, DnsMode};
@@ -291,12 +290,17 @@ fn skipper(config: &DnsConfig, rules: &dyn RuleEnv) -> Result<Skipper, DnsError>
 fn enhancer(
     config: &DnsConfig,
     ipv6: bool,
+    shared: &Shared,
     stored: bool,
     rules: &dyn RuleEnv,
     previous: Option<&Resolver>,
 ) -> Result<Enhancer, DnsError> {
     if !config.enable {
-        return Ok(Enhancer::plain(config.use_hosts, ipv6));
+        return Ok(Enhancer::plain(
+            config.use_hosts,
+            config.ipv6,
+            Arc::clone(&shared.ipv6),
+        ));
     }
     // The previous resolver keeps answering until this one is installed: one pool for both,
     // or its later addresses are handed out again here.
@@ -307,7 +311,7 @@ fn enhancer(
             _ => Arc::new(new),
         })
     };
-    let mut enhancer = Enhancer::plain(config.use_hosts, ipv6);
+    let mut enhancer = Enhancer::plain(config.use_hosts, config.ipv6, Arc::clone(&shared.ipv6));
     match config.enhanced_mode {
         EnhancedMode::Normal => return Ok(enhancer),
         EnhancedMode::RedirHost => enhancer.mode = DnsMode::RedirHost,
@@ -388,7 +392,7 @@ impl Resolver {
         let tasks = shared.tasks.clone();
         let ipv6 = config.ipv6 && deps.ipv6;
         let rules = deps.rules.as_ref();
-        let enhancer = enhancer(config, ipv6, deps.store_fake_ip, rules, previous)?;
+        let enhancer = enhancer(config, ipv6, &shared, deps.store_fake_ip, rules, previous)?;
         let fake_ip_nets = enhancer.fake_ip_nets();
         let timeout = Duration::from_millis(u64::from(config.ipv6_timeout));
         let parts =
@@ -425,7 +429,7 @@ impl Resolver {
                 direct: None,
                 hosts,
                 enhancer,
-                ipv6: AtomicBool::new(deps.ipv6),
+                ipv6: Arc::clone(&shared.ipv6),
                 clients: builder.all,
                 system,
                 scripts: crate::scripted::ScriptAnswers::new(deps.scripts),
@@ -489,7 +493,7 @@ impl Resolver {
             default,
             hosts,
             enhancer,
-            ipv6: AtomicBool::new(deps.ipv6),
+            ipv6: Arc::clone(&shared.ipv6),
             clients: builder.all,
             system,
             scripts: crate::scripted::ScriptAnswers::new(deps.scripts),

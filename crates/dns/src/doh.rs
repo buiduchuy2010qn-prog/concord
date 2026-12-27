@@ -210,6 +210,7 @@ impl DohClient {
                 .timer(TokioTimer::new())
                 .keep_alive_interval(PING_INTERVAL)
                 .keep_alive_timeout(PING_TIMEOUT)
+                .keep_alive_while_idle(true)
                 .handshake(TokioIo::new(io))
                 .await
                 .map_err(io::Error::other)?;
@@ -239,22 +240,20 @@ impl DohClient {
     ) -> Result<Message, Failure> {
         match sender {
             Sender::H2(sender) => {
-                let answer = async {
-                    let request = self.target.request(bytes, true).map_err(Failure::Final)?;
-                    let response = (*sender)
-                        .clone()
-                        .send_request(request)
-                        .await
-                        .map_err(|err| Failure::Unanswered(io::Error::other(err)))?;
-                    self.read(response, query).await.map_err(Failure::Final)
-                }
-                .await;
-                if answer.is_err() {
-                    lock(&self.pool)
-                        .h2
-                        .take_if(|current| Arc::ptr_eq(current, &sender));
-                }
-                answer
+                // Evict this exact sender on error or cancellation (e.g. `by_deadline` timeout).
+                let mut evict = H2EvictGuard {
+                    pool: &self.pool,
+                    sender: Some(sender.clone()),
+                };
+                let request = self.target.request(bytes, true).map_err(Failure::Final)?;
+                let response = (*sender)
+                    .clone()
+                    .send_request(request)
+                    .await
+                    .map_err(|err| Failure::Unanswered(io::Error::other(err)))?;
+                let answer = self.read(response, query).await.map_err(Failure::Final)?;
+                evict.sender = None;
+                Ok(answer)
             }
             Sender::H1(mut sender) => {
                 let request = self.target.request(bytes, false).map_err(Failure::Final)?;
@@ -335,6 +334,21 @@ impl Client for DohClient {
 
     fn reset(&self) {
         lock(&self.pool).reset();
+    }
+}
+
+struct H2EvictGuard<'a> {
+    pool: &'a Mutex<SenderPool>,
+    sender: Option<H2Sender>,
+}
+
+impl Drop for H2EvictGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(sender) = self.sender.take() {
+            lock(self.pool)
+                .h2
+                .take_if(|current| Arc::ptr_eq(current, &sender));
+        }
     }
 }
 

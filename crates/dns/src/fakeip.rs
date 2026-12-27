@@ -116,6 +116,13 @@ impl FakeIpPool {
         self.network
     }
 
+    fn next_ip_bits(&self, current: u128) -> u128 {
+        match current.checked_add(1) {
+            Some(next) if next < self.last => next,
+            _ => self.first,
+        }
+    }
+
     pub fn lookup(&self, host: &str) -> Option<IpAddr> {
         let host = ascii_lowercase(host);
         let mut state = lock(&self.state);
@@ -123,11 +130,22 @@ impl FakeIpPool {
             state.by_ip.get(&ip);
             return Some(ip);
         }
-        match state.offset.checked_add(1) {
-            Some(next) if next < self.last => state.offset = next,
-            _ => state.offset = self.first,
+        let first_candidate = self.next_ip_bits(state.offset);
+        let mut candidate = first_candidate;
+        let range = self.last.saturating_sub(self.first);
+        let max_probes = range.min(state.by_ip.len() as u128 + 1);
+        let mut chosen = None;
+        for _ in 0..max_probes {
+            let ip = from_bits(candidate, self.v6);
+            if !state.by_ip.contains(&ip) {
+                chosen = Some((candidate, ip));
+                break;
+            }
+            candidate = self.next_ip_bits(candidate);
         }
-        let ip = from_bits(state.offset, self.v6);
+        let (offset, ip) =
+            chosen.unwrap_or_else(|| (first_candidate, from_bits(first_candidate, self.v6)));
+        state.offset = offset;
         insert_mapping(&mut state, ip, Host::from(host.as_ref()));
         self.mark_changed(&mut state);
         Some(ip)
@@ -524,6 +542,32 @@ mod tests {
         new.adopt(&old);
         assert_eq!(new.lookup("a.com"), Some(a));
         assert_eq!(new.lookup("b.com"), Some(ip("198.18.0.5")));
+    }
+
+    #[test]
+    fn adopt_across_cidr_change_skips_occupied_adopted_ips() {
+        let old = pool("198.18.0.1/29");
+        let a = old.lookup("a.test").unwrap();
+        let b = old.lookup("b.test").unwrap();
+        let wider = pool("198.18.0.1/28");
+        assert!(wider.adopt(&old));
+        let c = wider.lookup("c.test").unwrap();
+        assert_ne!(c, a);
+        assert_ne!(c, b);
+        assert_eq!(wider.look_back(a).as_deref(), Some("a.test"));
+        assert_eq!(wider.look_back(b).as_deref(), Some("b.test"));
+        assert_eq!(wider.look_back(c).as_deref(), Some("c.test"));
+
+        // Narrower-to-wider offset gap: adopted host sitting ahead of the cursor must be skipped.
+        let narrow = pool("198.18.0.8/29");
+        let mid = narrow.lookup("mid.test").unwrap(); // 198.18.0.12
+        let full = pool("198.18.0.1/28"); // usable .4..=.14
+        assert!(full.adopt(&narrow));
+        for i in 0..10 {
+            let assigned = full.lookup(&format!("h{i}.test")).unwrap();
+            assert_ne!(assigned, mid, "must not overwrite live adopted IP {mid}");
+        }
+        assert_eq!(full.look_back(mid).as_deref(), Some("mid.test"));
     }
 
     #[test]

@@ -76,7 +76,7 @@ pub struct Resolver {
     pub(crate) default: Arc<Group>,
     pub(crate) hosts: Hosts,
     pub(crate) enhancer: Enhancer,
-    pub(crate) ipv6: AtomicBool,
+    pub(crate) ipv6: Arc<AtomicBool>,
     pub(crate) clients: Vec<ClientRef>,
     pub(crate) system: Arc<SystemServers>,
     pub(crate) scripts: crate::scripted::ScriptAnswers,
@@ -220,6 +220,7 @@ impl Resolver {
     }
 
     fn clear_groups(&self) {
+        self.scripts.clear_cache();
         for group in self.groups() {
             group.clear_cache();
         }

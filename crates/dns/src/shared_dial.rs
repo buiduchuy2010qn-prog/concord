@@ -82,10 +82,20 @@ impl<T> SharedDial<T> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn get(
         &self,
         live: impl Fn(&T) -> bool,
         dial: impl Future<Output = io::Result<T>>,
+    ) -> io::Result<Got<T>> {
+        self.get_with_close(live, dial, |_| {}).await
+    }
+
+    pub(crate) async fn get_with_close(
+        &self,
+        live: impl Fn(&T) -> bool,
+        dial: impl Future<Output = io::Result<T>>,
+        close: impl Fn(Option<Arc<T>>),
     ) -> io::Result<Got<T>> {
         let turn = match self.join(live).await? {
             Join::Ready(got) => return Ok(got),
@@ -104,6 +114,7 @@ impl<T> SharedDial<T> {
                             reused: false,
                         })
                     } else {
+                        close(Some(value));
                         Err(overtaken())
                     }
                 }
@@ -125,11 +136,21 @@ impl<T> SharedDial<T> {
     {
         let mut may_retry = true;
         loop {
-            let session = self.get(&live, dial()).await?;
+            let session = self.get_with_close(&live, dial(), &close).await?;
+            let mut guard = ExchangeGuard {
+                slot: self,
+                session: Some(session.value.clone()),
+                close: &close,
+            };
             match round_trip(session.value.clone()).await {
-                Ok(answer) => return Ok(answer),
+                Ok(answer) => {
+                    guard.session.take();
+                    return Ok(answer);
+                }
                 Err(err) => {
-                    close(self.take_if_same(&session.value));
+                    if let Some(evicted) = guard.session.take() {
+                        close(self.take_if_same(&evicted));
+                    }
                     if !may_retry || !session.reused {
                         return Err(err);
                     }
@@ -213,5 +234,19 @@ impl<T> Drop for Turn<'_, T> {
             io::ErrorKind::Interrupted,
             "DNS session dial cancelled",
         )));
+    }
+}
+
+struct ExchangeGuard<'a, T, C: Fn(Option<Arc<T>>)> {
+    slot: &'a SharedDial<T>,
+    session: Option<Arc<T>>,
+    close: &'a C,
+}
+
+impl<T, C: Fn(Option<Arc<T>>)> Drop for ExchangeGuard<'_, T, C> {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            (self.close)(self.slot.take_if_same(&session));
+        }
     }
 }

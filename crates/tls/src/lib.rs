@@ -33,7 +33,9 @@ pub use ciphers::aes_gcm_hardware;
 pub use client_auth::{has_certificate_pem, has_private_key_pem};
 pub use conn::TlsConn;
 pub use connector::{Backend, DecoyHandshake, TlsConnector};
-pub use decoy::{DecoyDropMode, DecoyEnvLookup, DecoyMethod, DecoyOptions, is_valid_decoy_sni};
+pub use decoy::{
+    DecoyDropMode, DecoyEnvLookup, DecoyMethod, DecoyOptions, is_valid_decoy_sni, reset_ttl_cache,
+};
 pub use ech::EchLookup;
 pub use error::TlsError;
 pub use fingerprints::{ClientFingerprint, FingerprintSpec};

@@ -654,3 +654,57 @@ async fn a_query_in_flight_ends_when_its_owner_stops() {
     assert!(ended_within(&tracker, Duration::from_secs(1)).await);
     assert!(asking.await.unwrap().is_err());
 }
+
+#[tokio::test]
+async fn overtaken_dial_calls_close_before_returning() {
+    let slot = SharedDial::new();
+    let closed = Arc::new(AtomicUsize::new(0));
+    let closed_cb = Arc::clone(&closed);
+    let (send, recv) = tokio::sync::oneshot::channel::<()>();
+    let mut first = slot
+        .get_with_close(
+            live,
+            async {
+                recv.await.unwrap();
+                slot.reset();
+                Ok(42usize)
+            },
+            move |session| {
+                if let Some(value) = session {
+                    assert_eq!(*value, 42);
+                    closed_cb.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+        )
+        .boxed();
+    assert!(poll!(&mut first).is_pending());
+    send.send(()).unwrap();
+    let err = first.await.err().unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+    assert_eq!(closed.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn cancelled_exchange_evicts_and_closes_session() {
+    let slot = SharedDial::new();
+    let closed = Arc::new(AtomicUsize::new(0));
+    let closed_cb = Arc::clone(&closed);
+    let timed_out = tokio::time::timeout(
+        Duration::from_millis(20),
+        slot.exchange(
+            live,
+            || async { Ok(7usize) },
+            |_| std::future::pending::<io::Result<()>>(),
+            move |session| {
+                if let Some(value) = session {
+                    assert_eq!(*value, 7);
+                    closed_cb.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+        ),
+    )
+    .await;
+    assert!(timed_out.is_err());
+    assert_eq!(closed.load(Ordering::SeqCst), 1);
+    assert_eq!(pair(slot.get(live, async { Ok(8usize) }).await), (8, false));
+}
