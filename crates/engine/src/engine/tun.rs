@@ -110,6 +110,8 @@ impl TunSlot {
                             kind: error.kind(),
                             message: error.to_string(),
                         }));
+                        drop(slot);
+                        engine.lifecycle_changed();
                     }
                     TunSlotKind::Tether => {
                         tracing::error!(
@@ -117,10 +119,9 @@ impl TunSlot {
                             device = runner.device_name(),
                             "tether tun stack stopped"
                         );
+                        drop(slot);
                     }
                 }
-                drop(slot);
-                engine.lifecycle_changed();
             });
         }
         self.runner = Some(runner);

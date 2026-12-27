@@ -156,11 +156,14 @@ impl Resolver {
             .pool4
             .as_deref()
             .map(|pool| ("fake-ip.cache", pool));
-        let v6 = self
-            .enhancer
-            .pool6
-            .as_deref()
-            .map(|pool| ("fake-ip6.cache", pool));
+        let v6 = (self.enhancer.config_ipv6
+            && self
+                .enhancer
+                .ipv6
+                .load(std::sync::atomic::Ordering::Relaxed))
+        .then(|| self.enhancer.pool6.as_deref())
+        .flatten()
+        .map(|pool| ("fake-ip6.cache", pool));
         v4.into_iter().chain(v6)
     }
 
