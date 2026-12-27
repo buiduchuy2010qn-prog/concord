@@ -941,7 +941,7 @@ async fn delayed_negotiate_on_replaced_connection_does_not_overwrite_newer_conne
         .expect("first connection never started bandwidth negotiation");
 
     // Replace the cached session while the first connection (and its negotiate task) is still alive.
-    node.forget(&first);
+    node.current.forget(&first);
     let second = node.offer(&cx).await.unwrap();
     wait_task_finished(&second.tasks[1]).await;
     assert!(
