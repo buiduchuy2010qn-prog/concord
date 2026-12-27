@@ -152,7 +152,6 @@ impl<K: Hash + Eq + Clone, V> LruCache<K, V> {
         }
     }
 
-    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.index.len()
     }

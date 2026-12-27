@@ -95,21 +95,28 @@ struct Ssh {
 struct CancelStream<S> {
     inner: S,
     cancel: CancellationToken,
-    cancelled: Pin<Box<WaitForCancellationFutureOwned>>,
+    read_cancelled: Pin<Box<WaitForCancellationFutureOwned>>,
+    write_cancelled: Pin<Box<WaitForCancellationFutureOwned>>,
 }
 
 impl<S> CancelStream<S> {
     fn new(inner: S, cancel: CancellationToken) -> Self {
-        let cancelled = Box::pin(cancel.clone().cancelled_owned());
+        let read_cancelled = Box::pin(cancel.clone().cancelled_owned());
+        let write_cancelled = Box::pin(cancel.clone().cancelled_owned());
         Self {
             inner,
             cancel,
-            cancelled,
+            read_cancelled,
+            write_cancelled,
         }
     }
 
-    fn check_cancelled(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
-        if self.cancel.is_cancelled() || self.cancelled.as_mut().poll(cx).is_ready() {
+    fn poll_cancelled(
+        cancel: &CancellationToken,
+        fut: &mut Pin<Box<WaitForCancellationFutureOwned>>,
+        cx: &mut Context<'_>,
+    ) -> io::Result<()> {
+        if cancel.is_cancelled() || fut.as_mut().poll(cx).is_ready() {
             return Err(io::Error::from(io::ErrorKind::ConnectionAborted));
         }
         Ok(())
@@ -123,7 +130,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for CancelStream<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.check_cancelled(cx)?;
+        Self::poll_cancelled(&this.cancel, &mut this.read_cancelled, cx)?;
         Pin::new(&mut this.inner).poll_read(cx, buf)
     }
 }
@@ -135,20 +142,30 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CancelStream<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        this.check_cancelled(cx)?;
+        Self::poll_cancelled(&this.cancel, &mut this.write_cancelled, cx)?;
         Pin::new(&mut this.inner).poll_write(cx, buf)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.check_cancelled(cx)?;
+        Self::poll_cancelled(&this.cancel, &mut this.write_cancelled, cx)?;
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.check_cancelled(cx)?;
+        Self::poll_cancelled(&this.cancel, &mut this.write_cancelled, cx)?;
         Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+struct CancelOnDrop(Option<CancellationToken>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.0.take() {
+            cancel.cancel();
+        }
     }
 }
 
@@ -240,6 +257,7 @@ impl Ssh {
 
     async fn establish(&self, cx: &DialCx<'_>) -> io::Result<Arc<SshSession>> {
         let cancel = self.tasks.child_token();
+        let mut cancel_guard = CancelOnDrop(Some(cancel.clone()));
         let raw =
             FlushBeforeFirstRead::new(CancelStream::new(self.link.open(cx).await?, cancel.clone()));
         let (ended, session_ended) = oneshot::channel();
@@ -307,6 +325,7 @@ impl Ssh {
                 "ssh: unable to authenticate",
             ));
         }
+        cancel_guard.0 = None;
         Ok(Arc::new(SshSession { handle, cancel }))
     }
 }

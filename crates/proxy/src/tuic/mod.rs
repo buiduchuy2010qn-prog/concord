@@ -56,6 +56,19 @@ struct Tuic {
 }
 
 impl Tuic {
+    async fn open_bi_within(
+        cx: &DialCx<'_>,
+        conn: &quinn::Connection,
+    ) -> io::Result<(quinn::SendStream, quinn::RecvStream)> {
+        match cx.remaining() {
+            Some(left) => tokio::time::timeout(left, conn.open_bi())
+                .await
+                .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+                .map_err(io_error),
+            None => conn.open_bi().await.map_err(io_error),
+        }
+    }
+
     async fn open_stream(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         let barred = cx.barred().is_some();
         let slot = if barred {
@@ -66,16 +79,20 @@ impl Tuic {
         let counted = slot.count();
         let (live, mut send, mut recv) = {
             let live = slot.live(&self.shared, cx).await?;
-            match live.quic.conn.open_bi().await {
+            match Self::open_bi_within(cx, &live.quic.conn).await {
                 Ok((send, recv)) => (live, send, recv),
-                Err(err) if barred || cx.remaining().is_some_and(|left| left.is_zero()) => {
-                    slot.forget(&live);
-                    return Err(io_error(err));
+                Err(err)
+                    if barred
+                        || err.kind() == io::ErrorKind::TimedOut
+                        || cx.remaining().is_some_and(|left| left.is_zero()) =>
+                {
+                    slot.forget(&live).await;
+                    return Err(err);
                 }
                 Err(_) => {
-                    slot.forget(&live);
+                    slot.forget(&live).await;
                     let fresh = slot.live(&self.shared, cx).await?;
-                    let (send, recv) = fresh.quic.conn.open_bi().await.map_err(io_error)?;
+                    let (send, recv) = Self::open_bi_within(cx, &fresh.quic.conn).await?;
                     (fresh, send, recv)
                 }
             }

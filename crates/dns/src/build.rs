@@ -289,7 +289,6 @@ fn skipper(config: &DnsConfig, rules: &dyn RuleEnv) -> Result<Skipper, DnsError>
 
 fn enhancer(
     config: &DnsConfig,
-    ipv6: bool,
     shared: &Shared,
     stored: bool,
     rules: &dyn RuleEnv,
@@ -322,7 +321,7 @@ fn enhancer(
             let old4 = previous.and_then(|old| old.enhancer.pool4.as_ref());
             let old6 = previous.and_then(|old| old.enhancer.pool6.as_ref());
             enhancer.pool4 = config.fake_ip_range.map(|r| pool(r, old4)).transpose()?;
-            if ipv6 {
+            if config.ipv6 {
                 enhancer.pool6 = config.fake_ip_range6.map(|r| pool(r, old6)).transpose()?;
             }
             if enhancer.pool4.is_none() && enhancer.pool6.is_none() {
@@ -390,9 +389,8 @@ impl Resolver {
         let mut builder = Builder::new(config, &deps, Arc::clone(&system));
         let shared = Arc::clone(&builder.shared);
         let tasks = shared.tasks.clone();
-        let ipv6 = config.ipv6 && deps.ipv6;
         let rules = deps.rules.as_ref();
-        let enhancer = enhancer(config, ipv6, &shared, deps.store_fake_ip, rules, previous)?;
+        let enhancer = enhancer(config, &shared, deps.store_fake_ip, rules, previous)?;
         let fake_ip_nets = enhancer.fake_ip_nets();
         let timeout = Duration::from_millis(u64::from(config.ipv6_timeout));
         let parts =

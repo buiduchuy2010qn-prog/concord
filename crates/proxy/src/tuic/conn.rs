@@ -207,11 +207,11 @@ impl Slot {
         Ok(fresh)
     }
 
-    pub(super) fn forget(&self, target: &Arc<Live>) {
-        if let Ok(mut live) = self.live.try_lock()
-            && live
-                .as_ref()
-                .is_some_and(|(current, _)| Arc::ptr_eq(current, target))
+    pub(super) async fn forget(&self, target: &Arc<Live>) {
+        let mut live = self.live.lock().await;
+        if live
+            .as_ref()
+            .is_some_and(|(current, _)| Arc::ptr_eq(current, target))
         {
             live.take();
         }

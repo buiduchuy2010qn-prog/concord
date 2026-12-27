@@ -2538,6 +2538,7 @@ async fn tether_tun_block_quic_drops_udp_443_and_853_and_passes_53_and_12345() {
         sockets: engine.shared.sockets.clone(),
         device: Default::default(),
         block_quic: true,
+        icmp_limit: Arc::new(tokio::sync::Semaphore::new(64)),
     };
     send_udp(&blocking, 40_001, 443, quic_initial);
     assert!(
@@ -2579,6 +2580,7 @@ async fn tether_tun_block_quic_drops_udp_443_and_853_and_passes_53_and_12345() {
         sockets: engine.shared.sockets.clone(),
         device: Default::default(),
         block_quic: false,
+        icmp_limit: Arc::new(tokio::sync::Semaphore::new(64)),
     };
     send_udp(&allowing, 40_005, 443, quic_initial);
     tokio::time::timeout(Duration::from_secs(5), dials.recv())

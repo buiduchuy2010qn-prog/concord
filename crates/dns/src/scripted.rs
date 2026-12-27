@@ -250,6 +250,9 @@ impl Resolver {
     ) -> io::Result<Option<LookupIps>> {
         const BOTH: [RecordType; 2] = [RecordType::A, RecordType::AAAA];
         let ipv6_enabled = self.ipv6.load(Ordering::Relaxed);
+        if version == IpVersion::Ipv6 && !ipv6_enabled {
+            return Ok(None);
+        }
         let wanted: &[RecordType] = match version {
             IpVersion::Ipv4 => &BOTH[..1],
             IpVersion::Ipv6 => &BOTH[1..],
@@ -397,6 +400,14 @@ mod tests {
         assert!(got.is_none());
         assert_eq!(v6_only.scripts.counts().1, 1);
         v6_only.clear_cache();
+        assert_eq!(v6_only.scripts.counts().1, 0);
+        assert!(
+            v6_only
+                .scripted_lookup(&script, "v6-only.test", IpVersion::Ipv6, Initiator::App)
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(v6_only.scripts.counts().1, 0);
 
         let dual = resolver_with(

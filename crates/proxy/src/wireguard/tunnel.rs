@@ -232,12 +232,13 @@ impl Tunnel {
 
     pub(super) fn close(&self) {
         self.dropped.cancel();
-        self.driver.stop();
         let device = Arc::clone(&self.device);
+        let driver = self.driver.clone();
         self.tasks.spawn_to_end(async move {
             if let Some(device) = device.lock().await.take() {
                 device.stop().await;
             }
+            driver.stop();
         });
     }
 
