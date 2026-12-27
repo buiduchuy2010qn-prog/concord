@@ -72,7 +72,7 @@ impl Shared {
                     built = true;
                     Tunnel::build(cx, &self.egress, &self.config, &self.tasks).await
                 },
-                |_| {},
+                |tunnel| tunnel.close(),
             )
             .await?;
         if !built {
@@ -176,7 +176,9 @@ impl Outbound for WireGuard {
     }
 
     fn reset_sessions(&self) {
-        self.shared.slot.reset();
+        if let Some(tunnel) = self.shared.slot.reset() {
+            tunnel.close();
+        }
     }
 }
 

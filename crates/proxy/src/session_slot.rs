@@ -60,15 +60,19 @@ pub(crate) struct SessionSlot<T> {
 
 struct Held<T> {
     resets: Resets,
+    reset_tx: watch::Sender<u64>,
     conn: Option<Arc<T>>,
     detached: Option<watch::Receiver<Outcome<T>>>,
 }
 
 impl<T> Default for SessionSlot<T> {
     fn default() -> Self {
+        let resets = Resets::default();
+        let reset_tx = watch::Sender::new(resets.0);
         SessionSlot {
             held: Mutex::new(Held {
-                resets: Resets::default(),
+                resets,
+                reset_tx,
                 conn: None,
                 detached: None,
             }),
@@ -129,11 +133,19 @@ impl<T> SessionSlot<T> {
             return Ok(conn);
         }
         let _turn = self.dialing.lock().await;
-        let (held, ticket) = self.get(&usable);
+        let (held, ticket, mut resets) = {
+            let held = lock(&self.held);
+            let conn = held.conn.as_ref().filter(|conn| usable(conn)).cloned();
+            (conn, held.resets.ticket(), held.reset_tx.subscribe())
+        };
         if let Some(conn) = held {
             return Ok(conn);
         }
-        let conn = establish(cx).await?;
+        let conn = tokio::select! {
+            biased;
+            _ = resets.wait_for(|generation| *generation != ticket.0) => return Err(overtaken()),
+            made = establish(cx) => made?,
+        };
         self.adopt(ticket, conn, discard)
     }
 
@@ -214,6 +226,8 @@ impl<T> SessionSlot<T> {
     pub(crate) fn reset(&self) -> Option<Arc<T>> {
         let mut held = lock(&self.held);
         held.resets.bump();
+        let next = held.resets.0;
+        held.reset_tx.send_replace(next);
         held.detached = None;
         held.conn.take()
     }
@@ -316,6 +330,58 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
         assert!(discarded.load(Ordering::SeqCst));
         assert!(slot.get(|_| true).0.is_none());
+    }
+
+    #[tokio::test]
+    async fn reset_interrupts_inflight_offer_and_unblocks_next_caller() {
+        let env = crate::testing::test_env();
+        let slot = Arc::new(SessionSlot::<u8>::default());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_first = Arc::clone(&entered);
+        let slot_first = Arc::clone(&slot);
+        let env_first = env.clone();
+        let first = tokio::spawn(async move {
+            let cx = DialCx::new(&env_first, concord_common::Initiator::Other, None);
+            slot_first
+                .offer(
+                    &cx,
+                    |_| true,
+                    async |_| {
+                        entered_first.notify_one();
+                        std::future::pending::<io::Result<Arc<u8>>>().await
+                    },
+                    |_| {},
+                )
+                .await
+        });
+        entered.notified().await;
+
+        let slot_second = Arc::clone(&slot);
+        let env_second = env.clone();
+        let second = tokio::spawn(async move {
+            let cx = DialCx::new(&env_second, concord_common::Initiator::Other, None);
+            slot_second
+                .offer(&cx, |_| true, async |_| Ok(Arc::new(9u8)), |_| {})
+                .await
+        });
+        tokio::task::yield_now().await;
+        slot.reset();
+
+        let err = tokio::time::timeout(Duration::from_secs(2), first)
+            .await
+            .expect("reset did not interrupt stuck offer")
+            .unwrap()
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+
+        let recovered = tokio::time::timeout(Duration::from_secs(2), second)
+            .await
+            .expect("next caller stayed blocked after reset")
+            .unwrap()
+            .unwrap();
+        assert_eq!(*recovered, 9);
+        assert_eq!(slot.get(|_| true).0.as_deref(), Some(&9));
     }
 
     #[tokio::test]

@@ -724,6 +724,17 @@
       }
     },
     {
+      "name": "tun.pause",
+      "kind": "unary",
+      "exec": "serial",
+      "params": {
+        "$ref": "#/$defs/Empty"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    {
       "name": "tun.startTether",
       "kind": "unary",
       "exec": "serial",

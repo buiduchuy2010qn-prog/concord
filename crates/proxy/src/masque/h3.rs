@@ -31,7 +31,11 @@ impl Client {
     pub(super) async fn connect(config: &Config, cx: &DialCx<'_>) -> io::Result<Arc<Self>> {
         let mut endpoint = quinn::EndpointConfig::default();
         endpoint.cid_generator(|| Box::new(quinn_proto::RandomConnectionIdGenerator::new(20)));
-        let quic = config.link.connect_endpoint(cx, endpoint).await?;
+        let tls = config.tls.current()?;
+        let quic = config
+            .link
+            .connect_endpoint_with(cx, endpoint, &crate::quic::Crypto::Rustls(tls))
+            .await?;
         let ip = config.network != "h3-l4proxy";
         let (mut driver, requests) = builder(ip)
             .build(h3_quinn::Connection::new(quic.conn.clone()))

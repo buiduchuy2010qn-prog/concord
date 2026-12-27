@@ -3,6 +3,7 @@ mod rsa_key;
 mod tests;
 
 use std::borrow::Cow;
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -27,6 +28,7 @@ use russh::keys::{
 use russh::{Preferred, SshId};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot;
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use self::rsa_key::{RsaSigner, Sign};
 use crate::ctx::{BuildCtx, BuildError};
@@ -71,6 +73,11 @@ impl Handler for HostKeys {
     }
 }
 
+struct SshSession {
+    handle: Handle<HostKeys>,
+    cancel: CancellationToken,
+}
+
 struct Ssh {
     info: OutboundInfo,
     link: Link,
@@ -79,8 +86,70 @@ struct Ssh {
     key: Option<Key>,
     host_keys: Vec<Vec<u8>>,
     config: Arc<client::Config>,
-    session: SessionSlot<Handle<HostKeys>>,
+    session: SessionSlot<SshSession>,
     tasks: Tasks,
+}
+
+/// Aborts reads and writes immediately when `reset_sessions()` cancels the session token,
+/// so dead-network SSH sessions close without waiting on a `DISCONNECT` write.
+struct CancelStream<S> {
+    inner: S,
+    cancel: CancellationToken,
+    cancelled: Pin<Box<WaitForCancellationFutureOwned>>,
+}
+
+impl<S> CancelStream<S> {
+    fn new(inner: S, cancel: CancellationToken) -> Self {
+        let cancelled = Box::pin(cancel.clone().cancelled_owned());
+        Self {
+            inner,
+            cancel,
+            cancelled,
+        }
+    }
+
+    fn check_cancelled(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        if self.cancel.is_cancelled() || self.cancelled.as_mut().poll(cx).is_ready() {
+            return Err(io::Error::from(io::ErrorKind::ConnectionAborted));
+        }
+        Ok(())
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for CancelStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.check_cancelled(cx)?;
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for CancelStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        this.check_cancelled(cx)?;
+        Pin::new(&mut this.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.check_cancelled(cx)?;
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.check_cancelled(cx)?;
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -158,19 +227,21 @@ fn auth_error(err: russh::Error) -> io::Error {
 }
 
 impl Ssh {
-    async fn handle(&self, cx: &DialCx<'_>) -> io::Result<Arc<Handle<HostKeys>>> {
+    async fn handle(&self, cx: &DialCx<'_>) -> io::Result<Arc<SshSession>> {
         self.session
             .offer(
                 cx,
-                |handle| !handle.is_closed(),
+                |session| !session.cancel.is_cancelled() && !session.handle.is_closed(),
                 async |cx| self.establish(cx).await,
-                drop,
+                |session| session.cancel.cancel(),
             )
             .await
     }
 
-    async fn establish(&self, cx: &DialCx<'_>) -> io::Result<Arc<Handle<HostKeys>>> {
-        let raw = FlushBeforeFirstRead::new(self.link.open(cx).await?);
+    async fn establish(&self, cx: &DialCx<'_>) -> io::Result<Arc<SshSession>> {
+        let cancel = self.tasks.child_token();
+        let raw =
+            FlushBeforeFirstRead::new(CancelStream::new(self.link.open(cx).await?, cancel.clone()));
         let (ended, session_ended) = oneshot::channel();
         self.tasks.spawn_to_end(async move {
             let _ = session_ended.await;
@@ -236,7 +307,7 @@ impl Ssh {
                 "ssh: unable to authenticate",
             ));
         }
-        Ok(Arc::new(handle))
+        Ok(Arc::new(SshSession { handle, cancel }))
     }
 }
 
@@ -247,12 +318,13 @@ impl Outbound for Ssh {
     }
 
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
-        let handle = self.handle(cx).await?;
+        let session = self.handle(cx).await?;
         let host = match dst {
             Address::Domain(host, _) => host.to_string(),
             Address::Socket(addr) => addr.ip().to_string(),
         };
-        let channel = handle
+        let channel = session
+            .handle
             .channel_open_direct_tcpip(host, u32::from(dst.port()), "127.0.0.1", 0)
             .await
             .map_err(|err| match err {
@@ -275,7 +347,9 @@ impl Outbound for Ssh {
     }
 
     fn reset_sessions(&self) {
-        self.session.reset();
+        if let Some(session) = self.session.reset() {
+            session.cancel.cancel();
+        }
     }
 }
 

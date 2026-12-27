@@ -96,6 +96,7 @@ pub(crate) struct TunFlows {
     pub(crate) sockets: Arc<Sockets>,
     pub(crate) device: IpCidrSet,
     pub(crate) block_quic: bool,
+    pub(crate) icmp_limit: Arc<tokio::sync::Semaphore>,
 }
 
 fn device_set(prefixes: impl IntoIterator<Item = Prefix>) -> IpCidrSet {
@@ -182,9 +183,15 @@ impl FlowHandler for TunFlows {
         if fake || self.device.contains(dst) {
             return false;
         }
+        // Drop excess ICMP echo requests under flood to prevent FD exhaustion.
+        let Ok(permit) = Arc::clone(&self.icmp_limit).try_acquire_owned() else {
+            tracing::debug!("[ICMP] dropping echo to {dst}: concurrency limit reached");
+            return true;
+        };
         let sockets = Arc::clone(&self.sockets);
         let message = message.to_vec();
         self.tasks.spawn(async move {
+            let _permit = permit;
             match sockets
                 .ping(dst, &message, &SockOpts::default(), PING_WAIT)
                 .await
@@ -258,6 +265,7 @@ pub(crate) fn options_of(config: &TunConfig, inet4: Option<Prefix>, ipv6: bool) 
 #[cfg(unix)]
 pub(crate) fn vpn_options(
     tun: &InheritedTun,
+    applied_tun: Option<&TunConfig>,
 ) -> Result<(TunOptions, Congestion), InheritedTunError> {
     let mut options = TunOptions {
         device: Some(concord_common::PRODUCT_NAME.to_owned()),
@@ -265,6 +273,13 @@ pub(crate) fn vpn_options(
         auto_route: false,
         ..TunOptions::default()
     };
+    if let Some(cfg) = applied_tun {
+        options.disable_icmp_forwarding = cfg.disable_icmp_forwarding;
+        options.udp_timeout = u64::try_from(cfg.udp_timeout)
+            .ok()
+            .filter(|seconds| *seconds > 0)
+            .map_or_else(|| TunOptions::default().udp_timeout, Duration::from_secs);
+    }
     for address in tun.address.iter().map(|address| address.trim()) {
         if address.is_empty() {
             continue;
@@ -287,6 +302,19 @@ pub(crate) fn vpn_options(
         options
             .dns_hijack
             .push(std::net::SocketAddr::new(ip, 53).to_string());
+    }
+    if let Some(cfg) = applied_tun {
+        for entry in &cfg.dns_hijack {
+            let trimmed = entry.trim();
+            if !trimmed.is_empty()
+                && !options
+                    .dns_hijack
+                    .iter()
+                    .any(|existing| existing == trimmed)
+            {
+                options.dns_hijack.push(trimmed.to_string());
+            }
+        }
     }
     let congestion = congestion_of(tun.congestion_controller.as_deref().unwrap_or_default());
     Ok((options, congestion))
@@ -378,6 +406,7 @@ pub(crate) fn start_runner(
                 .copied(),
         ),
         block_quic,
+        icmp_limit: Arc::new(tokio::sync::Semaphore::new(64)),
     });
     TunRunner::start(
         options,
@@ -539,7 +568,7 @@ mod tests {
             congestion_controller: Some("bbr".into()),
             allow_quic: true,
         };
-        let (options, _) = vpn_options(&tun).unwrap();
+        let (options, _) = vpn_options(&tun, None).unwrap();
         assert_eq!(options.mtu, 1480);
         assert_eq!(
             options.inet4_address,
@@ -554,15 +583,52 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn vpn_options_inherit_profile_tun_fields_and_merge_dns_hijack() {
+        let tun = InheritedTun {
+            mtu: Some(1500),
+            address: vec!["172.19.0.1/30".into()],
+            dns: vec!["172.19.0.2".into()],
+            congestion_controller: Some("cubic".into()),
+            allow_quic: false,
+        };
+        let applied = TunConfig {
+            disable_icmp_forwarding: true,
+            udp_timeout: 45,
+            dns_hijack: vec![
+                "172.19.0.2:53".into(),
+                "any:53".into(),
+                "tcp://172.19.0.2:53".into(),
+                "  ".into(),
+            ],
+            ..TunConfig::default()
+        };
+        let (options, _) = vpn_options(&tun, Some(&applied)).unwrap();
+        assert!(options.disable_icmp_forwarding);
+        assert_eq!(options.udp_timeout, Duration::from_secs(45));
+        assert_eq!(
+            options.dns_hijack,
+            vec![
+                "172.19.0.2:53".to_string(),
+                "any:53".to_string(),
+                "tcp://172.19.0.2:53".to_string(),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_bad_vpn_request_is_refused() {
         let bad = |address: &str, dns: &str| {
-            vpn_options(&InheritedTun {
-                mtu: None,
-                address: vec![address.into()],
-                dns: vec![dns.into()],
-                congestion_controller: None,
-                allow_quic: true,
-            })
+            vpn_options(
+                &InheritedTun {
+                    mtu: None,
+                    address: vec![address.into()],
+                    dns: vec![dns.into()],
+                    congestion_controller: None,
+                    allow_quic: true,
+                },
+                None,
+            )
             .is_err()
         };
         assert!(bad("nonsense", ""));
@@ -581,7 +647,7 @@ mod tests {
                 congestion_controller: None,
                 allow_quic: true,
             };
-            assert_eq!(vpn_options(&tun).unwrap().0.mtu, DEFAULT_MTU);
+            assert_eq!(vpn_options(&tun, None).unwrap().0.mtu, DEFAULT_MTU);
         }
     }
 

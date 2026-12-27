@@ -14,7 +14,8 @@ const PING_INTERVAL: Duration = Duration::from_secs(30);
 
 pub(super) async fn connect(config: &Config, cx: &DialCx<'_>) -> io::Result<BoxStream> {
     let io = config.link.egress.dial(cx, &config.link.server).await?;
-    let tls = concord_tls::connect_config(&config.tls, &config.sni, io).await?;
+    let client_tls = config.tls.current()?;
+    let tls = concord_tls::connect_config(&client_tls, &config.sni, io).await?;
     if tls.negotiated_alpn() != Some(b"h2") {
         return Err(io::Error::other("MASQUE server did not negotiate h2"));
     }

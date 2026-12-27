@@ -161,28 +161,22 @@ impl ShadowQuic {
             .await
     }
 
-    fn forget(&self, conn: &Arc<SqConn>) {
-        self.current.forget(conn);
-    }
-
     async fn open(
         &self,
         cx: &DialCx<'_>,
         command: u8,
         target: &Address,
     ) -> io::Result<(Arc<SqConn>, QuicStream)> {
-        let conn = self.offer(cx).await?;
-        match conn.shared.quic.conn.open_bi().await {
-            Ok((send, recv)) => {
-                let mut stream = QuicStream::new(send, recv, Box::new(conn.clone()));
-                stream.write_all(&request(command, target)?).await?;
-                Ok((conn, stream))
-            }
-            Err(err) => {
-                self.forget(&conn);
-                Err(io_error(err))
-            }
-        }
+        let (conn, send, recv) = crate::quic::open_bi(
+            &self.current,
+            cx,
+            || self.offer(cx),
+            |conn| &conn.shared.quic.conn,
+        )
+        .await?;
+        let mut stream = QuicStream::new(send, recv, Box::new(conn.clone()));
+        stream.write_all(&request(command, target)?).await?;
+        Ok((conn, stream))
     }
 }
 

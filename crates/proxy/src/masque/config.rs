@@ -19,7 +19,7 @@ const DATAGRAM_FRAME: u64 = 16_383;
 
 pub(super) struct Config {
     pub(super) link: QuicLink,
-    pub(super) tls: Arc<rustls::ClientConfig>,
+    pub(super) tls: Arc<super::tls::TlsProvider>,
     pub(super) sni: String,
     pub(super) uri: http::Uri,
     pub(super) network: String,
@@ -36,7 +36,10 @@ impl Config {
         egress: Egress,
         ctx: &BuildCtx,
     ) -> Result<Self, BuildError> {
-        let tls = super::tls::config(opts, ctx)?;
+        let tls = Arc::new(super::tls::TlsProvider::new(opts, ctx)?);
+        let initial_tls = tls
+            .current()
+            .map_err(|e| BuildError::invalid(format!("masque TLS: {e}")))?;
         let l4 = opts.network == "h3-l4proxy";
         let sni = if opts.sni.is_empty() {
             if l4 {
@@ -81,7 +84,7 @@ impl Config {
                 egress,
                 server: concord_common::Address::new(&opts.server, opts.port),
                 server_name: Some(sni.clone()),
-                crypto: Crypto::Rustls(tls.clone()),
+                crypto: Crypto::Rustls(initial_tls),
                 transport: LinkTransport::Fixed(Arc::new(transport)),
                 obfs: ObfsSpec::None,
                 hop: None,

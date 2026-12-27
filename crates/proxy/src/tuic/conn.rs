@@ -1,5 +1,5 @@
 use std::io;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -155,7 +155,8 @@ impl Live {
 /// One connection slot of a pool. It reconnects when its connection is gone.
 pub(super) struct Slot {
     udp: bool,
-    live: tokio::sync::Mutex<Option<Arc<Live>>>,
+    live: tokio::sync::Mutex<Option<(Arc<Live>, u64)>>,
+    generation: AtomicU64,
     open: AtomicI64,
     visited: Mutex<Instant>,
 }
@@ -174,6 +175,7 @@ impl Slot {
         Arc::new(Slot {
             udp,
             live: tokio::sync::Mutex::new(None),
+            generation: AtomicU64::new(0),
             open: AtomicI64::new(0),
             visited: Mutex::new(Instant::now()),
         })
@@ -186,17 +188,39 @@ impl Slot {
 
     pub(super) async fn live(&self, shared: &Shared, cx: &DialCx<'_>) -> io::Result<Arc<Live>> {
         let mut live = self.live.lock().await;
-        if let Some(current) = live.as_ref().filter(|current| current.alive()) {
+        let generation = self.generation.load(Ordering::Acquire);
+        if let Some((current, cached_gen)) = live.as_ref()
+            && *cached_gen == generation
+            && current.alive()
+        {
             return Ok(current.clone());
         }
+        if let Some((stale, _)) = live.take() {
+            stale.quic.conn.close(quinn::VarInt::from_u32(0), b"");
+        }
         let fresh = Arc::new(Live::establish(shared, cx, self.udp).await?);
-        *live = Some(fresh.clone());
+        if self.generation.load(Ordering::Acquire) != generation {
+            fresh.quic.conn.close(quinn::VarInt::from_u32(0), b"");
+            return Err(crate::session_slot::overtaken());
+        }
+        *live = Some((fresh.clone(), generation));
         Ok(fresh)
     }
 
-    fn close(&self) {
+    pub(super) fn forget(&self, target: &Arc<Live>) {
         if let Ok(mut live) = self.live.try_lock()
-            && let Some(live) = live.take()
+            && live
+                .as_ref()
+                .is_some_and(|(current, _)| Arc::ptr_eq(current, target))
+        {
+            live.take();
+        }
+    }
+
+    fn close(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut live) = self.live.try_lock()
+            && let Some((live, _)) = live.take()
         {
             live.quic.conn.close(quinn::VarInt::from_u32(0), b"");
         }

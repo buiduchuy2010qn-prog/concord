@@ -340,7 +340,7 @@ impl Engine {
             listeners: Listeners::native(),
             state: Arc::new(AsyncMutex::new(None)),
             tun: AsyncMutex::new(TunSlot::new(owner.clone())),
-            tether_tun: AsyncMutex::new(TunSlot::default()),
+            tether_tun: AsyncMutex::new(TunSlot::new_tether(owner.clone())),
             tun_config: StdMutex::new(None),
             dns_server: AsyncMutex::new(None),
             faults: Faults::default(),

@@ -30,7 +30,7 @@ type WgDevice = Device<(WireFactory, StackSend, StackRecv)>;
 
 pub(super) struct Tunnel {
     pub(super) stack: Arc<Stack>,
-    device: Option<WgDevice>,
+    device: Arc<tokio::sync::Mutex<Option<WgDevice>>>,
     driver: StackDriver,
     tasks: Tasks,
     dropped: CancellationToken,
@@ -85,10 +85,7 @@ struct Endpoints {
 /// the driver without gotatun observing EOF.
 impl Drop for Tunnel {
     fn drop(&mut self) {
-        self.dropped.cancel();
-        if let Some(device) = self.device.take() {
-            self.tasks.spawn_to_end(device.stop());
-        }
+        self.close();
     }
 }
 
@@ -210,7 +207,7 @@ impl Tunnel {
             .map_err(|err| io::Error::other(format!("wireguard device: {err}")))?;
         let tunnel = Arc::new(Tunnel {
             stack: stack.stack,
-            device: Some(device),
+            device: Arc::new(tokio::sync::Mutex::new(Some(device))),
             driver: stack.driver,
             tasks: tasks.clone(),
             dropped: tasks.child_token(),
@@ -233,8 +230,19 @@ impl Tunnel {
         Ok(tunnel)
     }
 
+    pub(super) fn close(&self) {
+        self.dropped.cancel();
+        self.driver.stop();
+        let device = Arc::clone(&self.device);
+        self.tasks.spawn_to_end(async move {
+            if let Some(device) = device.lock().await.take() {
+                device.stop().await;
+            }
+        });
+    }
+
     pub(super) fn usable(&self) -> bool {
-        !self.broken.tripped() && !self.driver.is_finished()
+        !self.dropped.is_cancelled() && !self.broken.tripped() && !self.driver.is_finished()
     }
 
     #[cfg(test)]
@@ -322,7 +330,8 @@ impl Tunnel {
                 continue;
             }
             let key = PublicKey::from(peer.public_key);
-            let Some(device) = &self.device else { return };
+            let guard = self.device.lock().await;
+            let Some(device) = guard.as_ref() else { return };
             let updated = device
                 .write(async |device| {
                     device
@@ -330,6 +339,7 @@ impl Tunnel {
                         .await
                 })
                 .await;
+            drop(guard);
             if updated.is_ok()
                 && let Some(amnezia) = &self.amnezia
             {

@@ -1,5 +1,5 @@
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -94,6 +94,7 @@ impl Live {
 pub(crate) struct ClientSlot {
     dial_lock: tokio::sync::Mutex<()>,
     pub(super) live: Mutex<Option<Live>>,
+    generation: AtomicU64,
     streams: Arc<AtomicUsize>,
 }
 
@@ -102,6 +103,7 @@ impl ClientSlot {
         ClientSlot {
             dial_lock: tokio::sync::Mutex::new(()),
             live: Mutex::new(None),
+            generation: AtomicU64::new(0),
             streams: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -144,7 +146,9 @@ impl ClientSlot {
     }
 
     pub(crate) fn close(&self) {
-        concord_common::sync::lock(&self.live).take();
+        let mut slot = concord_common::sync::lock(&self.live);
+        self.generation.fetch_add(1, Ordering::Release);
+        slot.take();
     }
 
     pub(super) fn current(&self) -> Option<(h2::client::SendRequest<Bytes>, Arc<Activity>)> {
@@ -188,9 +192,17 @@ impl ClientSlot {
         if let Some(pair) = self.current() {
             return Ok(pair);
         }
+        let generation = self.generation.load(Ordering::Acquire);
         let (sender, activity) =
             Self::dial_fresh(dial, builder, tasks, ping_interval, scope).await?;
-        *concord_common::sync::lock(&self.live) = Some(Live::new(sender.clone(), activity.clone()));
+        let mut slot = concord_common::sync::lock(&self.live);
+        if self.generation.load(Ordering::Acquire) != generation {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "the network changed while connecting",
+            ));
+        }
+        *slot = Some(Live::new(sender.clone(), activity.clone()));
         Ok((sender, activity))
     }
 

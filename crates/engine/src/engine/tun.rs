@@ -18,10 +18,18 @@ use crate::faults::{Service, ServiceFault};
 use crate::tun::{InheritedTun, TunStartError, tether_options, vpn_options};
 use crate::tun::{KeepOffDevice, announce, congestion_of, options_of, start_runner};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TunSlotKind {
+    #[default]
+    Primary,
+    Tether,
+}
+
 /// Every start registers its receipt before awaiting anything, and every close waits for it.
 #[derive(Default)]
 pub(crate) struct TunSlot {
     owner: Weak<Engine>,
+    kind: TunSlotKind,
     runner: Option<TunRunner>,
     last: Option<Finished>,
 }
@@ -30,6 +38,15 @@ impl TunSlot {
     pub(super) fn new(owner: Weak<Engine>) -> Self {
         Self {
             owner,
+            kind: TunSlotKind::Primary,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn new_tether(owner: Weak<Engine>) -> Self {
+        Self {
+            owner,
+            kind: TunSlotKind::Tether,
             ..Self::default()
         }
     }
@@ -48,7 +65,9 @@ impl TunSlot {
 
     pub(crate) async fn close(&mut self) {
         if let Some(runner) = self.runner.take() {
-            if let Some(owner) = self.owner.upgrade() {
+            if self.kind == TunSlotKind::Primary
+                && let Some(owner) = self.owner.upgrade()
+            {
                 owner.faults.set_tun(None);
             }
             runner.stop().await;
@@ -64,13 +83,17 @@ impl TunSlot {
         announce(&runner);
         if let Some(engine) = self.owner.upgrade() {
             let owner = self.owner.clone();
+            let kind = self.kind;
             let mut exit = runner.stack_exit();
             engine.own.spawn(async move {
                 let error = exit.wait().await;
                 let Some(engine) = owner.upgrade() else {
                     return;
                 };
-                let slot = engine.tun.lock().await;
+                let slot = match kind {
+                    TunSlotKind::Primary => engine.tun.lock().await,
+                    TunSlotKind::Tether => engine.tether_tun.lock().await,
+                };
                 let Some(runner) = slot
                     .runner
                     .as_ref()
@@ -78,13 +101,24 @@ impl TunSlot {
                 else {
                     return;
                 };
-                tracing::error!(%error, "tun stack stopped");
-                engine.faults.set_tun(Some(ServiceFault {
-                    service: Service::Tun,
-                    address: runner.device_name().to_owned(),
-                    kind: error.kind(),
-                    message: error.to_string(),
-                }));
+                match kind {
+                    TunSlotKind::Primary => {
+                        tracing::error!(%error, "tun stack stopped");
+                        engine.faults.set_tun(Some(ServiceFault {
+                            service: Service::Tun,
+                            address: runner.device_name().to_owned(),
+                            kind: error.kind(),
+                            message: error.to_string(),
+                        }));
+                    }
+                    TunSlotKind::Tether => {
+                        tracing::error!(
+                            %error,
+                            device = runner.device_name(),
+                            "tether tun stack stopped"
+                        );
+                    }
+                }
                 drop(slot);
                 engine.lifecycle_changed();
             });
@@ -165,10 +199,11 @@ impl Engine {
         &self,
         fd: OwnedFd,
         tun: InheritedTun,
+        applied_tun: Option<&concord_config::tun::TunConfig>,
     ) -> Result<(), TunStartError> {
         let mut slot = self.tun.lock().await;
         slot.close().await;
-        let (options, congestion) = vpn_options(&tun)?;
+        let (options, congestion) = vpn_options(&tun, applied_tun)?;
         let starting = self.begin_tun(
             &options,
             DeviceSource::Adopt(fd),
@@ -196,7 +231,8 @@ impl Engine {
         let state = self.admitted(ticket).await.map_err(refused)?;
         let engine = Arc::clone(self);
         let started = self.own.spawn_to_end_join(async move {
-            let result = engine.replace_inherited_tun(fd, tun).await;
+            let applied_tun = state.as_ref().map(|applied| &applied.tun);
+            let result = engine.replace_inherited_tun(fd, tun, applied_tun).await;
             if result.is_ok() {
                 if !engine.running.load(Ordering::SeqCst) {
                     engine.start_admitted(&state).await;
@@ -281,6 +317,21 @@ impl Engine {
     pub async fn is_tether_tun_running(&self) -> bool {
         let slot = self.tether_tun.lock().await;
         self.is_running() && slot.running()
+    }
+
+    /// Closes inherited TUN devices without stopping the engine, listeners, or host bridge
+    /// so Android zero-route standby keeps the core alive.
+    pub async fn pause_vpn_tun(self: &Arc<Self>) {
+        let state = self.state.clone().lock_owned().await;
+        let engine = Arc::clone(self);
+        let paused = self.own.spawn_to_end_join(async move {
+            engine.tether_tun.lock().await.close().await;
+            engine.tun.lock().await.close().await;
+            drop(state);
+        });
+        if let Err(cancelled) = paused.await.map_err(rethrow_panic) {
+            tracing::warn!("pause vpn tun: {cancelled}");
+        }
     }
 
     pub async fn stop_vpn_tun(self: &Arc<Self>) {

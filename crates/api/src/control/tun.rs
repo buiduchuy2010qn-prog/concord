@@ -82,6 +82,19 @@ impl Control {
         Ok(Empty {})
     }
 
+    pub(super) async fn tun_pause(&self, _params: Empty) -> Result<Empty, ApiError> {
+        self.require_initialized()?;
+        if self.engine.is_android() {
+            #[cfg(unix)]
+            {
+                self.fds.clear();
+                self.engine.pause_vpn_tun().await;
+            }
+            self.refresh();
+        }
+        Ok(Empty {})
+    }
+
     pub(super) async fn tun_start_tether(
         &self,
         params: TunStartTetherParams,

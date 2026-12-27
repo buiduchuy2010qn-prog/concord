@@ -258,8 +258,13 @@ impl QuicLink {
         remote
     }
 
-    async fn offer(&self, cx: &DialCx<'_>, remote: SocketAddr) -> io::Result<Offer> {
-        Ok(match &self.crypto {
+    async fn offer(
+        &self,
+        cx: &DialCx<'_>,
+        remote: SocketAddr,
+        crypto: &Crypto,
+    ) -> io::Result<Offer> {
+        Ok(match crypto {
             Crypto::Rustls(tls) => Offer::Plain(Arc::new(rustls_crypto(tls.clone())?)),
             Crypto::Custom(custom) => Offer::Plain(custom.clone()),
             Crypto::Ech(tls) => {
@@ -282,10 +287,11 @@ impl QuicLink {
         cx: &DialCx<'_>,
         remote: SocketAddr,
         endpoint: EndpointConfig,
+        crypto: &Crypto,
     ) -> io::Result<QuicConn> {
         let remote = self.first_port(remote);
         let (raw, opener) = self.open_socket(cx, remote).await?;
-        let offer = self.offer(cx, remote).await?;
+        let offer = self.offer(cx, remote, crypto).await?;
         let until = handshake_deadline(cx);
         let first = self.handshake(cx, raw, opener, remote, endpoint.clone(), offer);
         let retry = match within(until, first).await? {
@@ -313,9 +319,18 @@ impl QuicLink {
         cx: &DialCx<'_>,
         endpoint: EndpointConfig,
     ) -> io::Result<QuicConn> {
+        self.connect_endpoint_with(cx, endpoint, &self.crypto).await
+    }
+
+    pub(crate) async fn connect_endpoint_with(
+        &self,
+        cx: &DialCx<'_>,
+        endpoint: EndpointConfig,
+        crypto: &Crypto,
+    ) -> io::Result<QuicConn> {
         let proxy_cx = DialCx::new(cx.env, Initiator::Proxy, cx.deadline);
         let remote = resolve_server(&proxy_cx, &self.server, self.egress.version()).await?;
-        self.connect_to(cx, remote, endpoint).await
+        self.connect_to(cx, remote, endpoint, crypto).await
     }
 
     /// Like `connect`, but over every address of the server the way mihomo's dialer
@@ -328,7 +343,12 @@ impl QuicLink {
         let proxy_cx = DialCx::new(cx.env, Initiator::Proxy, cx.deadline);
         let sockets = &cx.env.sockets;
         dial_each(&proxy_cx, &self.server, self.egress.version(), |addr| {
-            self.connect_to(cx, sockets.ip4p(addr), client_endpoint_config())
+            self.connect_to(
+                cx,
+                sockets.ip4p(addr),
+                client_endpoint_config(),
+                &self.crypto,
+            )
         })
         .await
     }
@@ -341,7 +361,7 @@ impl QuicLink {
         remote: SocketAddr,
     ) -> io::Result<QuicConn> {
         let raw = TokioRuntime.wrap_udp_socket(socket)?;
-        let offer = self.offer(cx, remote).await?;
+        let offer = self.offer(cx, remote, &self.crypto).await?;
         let until = handshake_deadline(cx);
         let handshake = self.handshake(cx, raw, None, remote, client_endpoint_config(), offer);
         within(until, handshake).await?.map_err(Failed::into_error)
@@ -429,7 +449,10 @@ where
         let opened = match cx.remaining() {
             Some(left) => tokio::time::timeout(left, quic(&conn).open_bi())
                 .await
-                .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?,
+                .map_err(|_| {
+                    slot.forget(&conn);
+                    io::Error::from(io::ErrorKind::TimedOut)
+                })?,
             None => quic(&conn).open_bi().await,
         };
         match opened {

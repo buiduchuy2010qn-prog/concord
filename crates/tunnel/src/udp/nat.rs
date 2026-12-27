@@ -276,7 +276,7 @@ fn prepare_flow_state(runtime: &Runtime, meta: FlowMeta) -> Option<(FlowState, O
         );
         return None;
     }
-    if let Err(err) = pre_handle(&mut state.clone(), &runtime.dns) {
+    if let Err(err) = pre_handle(&mut state, &runtime.dns) {
         tracing::debug!("[Metadata PreHandle] error: {err}");
         return None;
     }
@@ -348,7 +348,7 @@ pub(super) async fn establish(inner: Arc<Inner>, mut init: FlowInit) {
         if !matches!(*read(&init.flow.phase), FlowPhase::Setting) {
             return Ok(());
         }
-        let _ = pre_handle(&mut init.state, &init.runtime.dns);
+        pre_handle(&mut init.state, &init.runtime.dns).map_err(io::Error::other)?;
         if let Some(slot) = inner.interceptor.load_full()
             && slot.0.drop_quic(&init.state.intercept())
         {
@@ -578,5 +578,56 @@ pub(super) async fn flush_bound(inner: &Arc<Inner>, bound: &BoundFlow) -> bool {
             .last_active
             .store(inner.nat.now(), Ordering::Relaxed);
         consume_budget().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::udp::tests::lifecycle::{GateOutbound, profile_of, test_runtime_with_profile};
+    use concord_common::{DnsMode, InboundInfo, InboundKind, Network};
+
+    #[test]
+    fn prepare_flow_state_persists_pre_handle_fake_ip_resolution() {
+        let (tunnel, inner) = crate::udp::tests::inner();
+        let profile = profile_of(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  nameserver:\n    - 127.0.0.1:53\n",
+        );
+        let runtime = test_runtime_with_profile(
+            &tunnel,
+            &inner,
+            GateOutbound::node("DIRECT", false),
+            crate::sniff::Dispatcher::new(crate::sniff::DispatcherConfig::default()),
+            profile,
+        );
+        let fake_ip = runtime
+            .dns
+            .fake_ip_pools()
+            .next()
+            .expect("fake-ip pool must exist")
+            .1
+            .lookup("example.test")
+            .expect("fake-ip allocation must succeed");
+        let meta = FlowMeta {
+            dscp: 0,
+            network: Network::Udp,
+            inbound: InboundInfo::new(InboundKind::Tun),
+            src: "10.0.0.2:12345".parse().unwrap(),
+            dst: Address::Socket(SocketAddr::new(fake_ip, 443)),
+        };
+        let (state, _) = prepare_flow_state(&runtime, meta).expect("valid fake-ip flow");
+        assert_eq!(state.dns_mode, Some(DnsMode::FakeIp));
+        assert_eq!(state.host.as_deref(), Some("example.test"));
+        assert_eq!(state.dst_ip, None);
+
+        // Missing fake-ip must be rejected instead of leaking raw 198.18.x.x upstream.
+        let missing_meta = FlowMeta {
+            dscp: 0,
+            network: Network::Udp,
+            inbound: InboundInfo::new(InboundKind::Tun),
+            src: "10.0.0.2:12346".parse().unwrap(),
+            dst: Address::Socket("198.18.250.250:443".parse().unwrap()),
+        };
+        assert!(prepare_flow_state(&runtime, missing_meta).is_none());
     }
 }

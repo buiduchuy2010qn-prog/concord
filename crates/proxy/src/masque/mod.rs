@@ -167,6 +167,7 @@ impl Outbound for Masque {
     }
 
     fn reset_sessions(&self) {
+        self.shared.config.tls.invalidate();
         if let Some(tunnel) = self.shared.ip.reset() {
             tunnel.close();
         }

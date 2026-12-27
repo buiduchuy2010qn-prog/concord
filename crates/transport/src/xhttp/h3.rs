@@ -2,6 +2,7 @@ mod io;
 
 use std::io as stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
@@ -38,7 +39,8 @@ impl Drop for Session {
 pub(crate) struct H3Transport {
     dial: QuicDialFn,
     tasks: concord_common::Tasks,
-    session: Arc<tokio::sync::Mutex<Option<Arc<Session>>>>,
+    session: Arc<tokio::sync::Mutex<Option<(Arc<Session>, u64)>>>,
+    generation: AtomicU64,
 }
 
 impl H3Transport {
@@ -47,6 +49,7 @@ impl H3Transport {
             dial,
             tasks,
             session: Arc::new(tokio::sync::Mutex::new(None)),
+            generation: AtomicU64::new(0),
         }
     }
 
@@ -67,7 +70,7 @@ impl H3Transport {
             let _ = driver.wait_idle().await;
             if let Some(slot) = weak.and_then(|w| w.upgrade()) {
                 let mut slot = slot.lock().await;
-                if slot.as_ref().is_some_and(|s| s.conn.stable_id() == id) {
+                if slot.as_ref().is_some_and(|(s, _)| s.conn.stable_id() == id) {
                     slot.take();
                 }
             }
@@ -85,11 +88,25 @@ impl H3Transport {
             return self.dial_session(scope, false).await;
         }
         let mut slot = self.session.lock().await;
-        if let Some(session) = slot.as_ref().filter(|s| s.conn.close_reason().is_none()) {
+        let generation = self.generation.load(Ordering::Acquire);
+        if let Some((session, cached_gen)) = slot.as_ref()
+            && *cached_gen == generation
+            && session.conn.close_reason().is_none()
+        {
             return Ok(session.clone());
         }
+        if let Some((stale, _)) = slot.take() {
+            stale.conn.close(quinn::VarInt::from_u32(0x100), b"");
+        }
         let session = self.dial_session(scope, true).await?;
-        *slot = Some(session.clone());
+        if self.generation.load(Ordering::Acquire) != generation {
+            session.conn.close(quinn::VarInt::from_u32(0x100), b"");
+            return Err(stdio::Error::new(
+                stdio::ErrorKind::ConnectionAborted,
+                "the network changed while connecting",
+            ));
+        }
+        *slot = Some((session.clone(), generation));
         Ok(session)
     }
 
@@ -117,7 +134,7 @@ impl H3Transport {
                     let mut slot = self.session.lock().await;
                     if slot
                         .as_ref()
-                        .is_some_and(|cached| Arc::ptr_eq(cached, &session))
+                        .is_some_and(|(cached, _)| Arc::ptr_eq(cached, &session))
                     {
                         slot.take();
                     }
@@ -188,8 +205,9 @@ impl H3Transport {
     }
 
     pub(super) fn close(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut slot) = self.session.try_lock()
-            && let Some(session) = slot.take()
+            && let Some((session, _)) = slot.take()
         {
             session.conn.close(quinn::VarInt::from_u32(0x100), b"");
         }

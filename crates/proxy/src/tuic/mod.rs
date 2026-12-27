@@ -57,14 +57,29 @@ struct Tuic {
 
 impl Tuic {
     async fn open_stream(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
-        let slot = if cx.barred().is_some() {
+        let barred = cx.barred().is_some();
+        let slot = if barred {
             conn::Slot::new(false)
         } else {
             self.tcp.pick(false, self.max_open)
         };
-        let live = slot.live(&self.shared, cx).await?;
         let counted = slot.count();
-        let (mut send, mut recv) = live.quic.conn.open_bi().await.map_err(io_error)?;
+        let (live, mut send, mut recv) = {
+            let live = slot.live(&self.shared, cx).await?;
+            match live.quic.conn.open_bi().await {
+                Ok((send, recv)) => (live, send, recv),
+                Err(err) if barred || cx.remaining().is_some_and(|left| left.is_zero()) => {
+                    slot.forget(&live);
+                    return Err(io_error(err));
+                }
+                Err(_) => {
+                    slot.forget(&live);
+                    let fresh = slot.live(&self.shared, cx).await?;
+                    let (send, recv) = fresh.quic.conn.open_bi().await.map_err(io_error)?;
+                    (fresh, send, recv)
+                }
+            }
+        };
         let head = wire::connect(self.shared.version, dst)?;
         if self.shared.version == Version::V5 {
             let stream =

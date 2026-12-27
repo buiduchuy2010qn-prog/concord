@@ -191,6 +191,7 @@ macro_rules! with_methods {
             { kind: unary, fun: engine_stop, name: "engine.stop", exec: Serial, params: $crate::types::Empty, result: $crate::types::Empty, event: (), policy: None, cap: None }
             { kind: unary, fun: tun_start, name: "tun.start", exec: Serial, params: $crate::types::TunStartParams, result: $crate::types::Empty, event: (), policy: None, cap: None }
             { kind: unary, fun: tun_stop, name: "tun.stop", exec: Serial, params: $crate::types::Empty, result: $crate::types::Empty, event: (), policy: None, cap: None }
+            { kind: unary, fun: tun_pause, name: "tun.pause", exec: Serial, params: $crate::types::Empty, result: $crate::types::Empty, event: (), policy: None, cap: None }
             { kind: unary, fun: tun_start_tether, name: "tun.startTether", exec: Serial, params: $crate::types::TunStartTetherParams, result: $crate::types::Empty, event: (), policy: None, cap: None }
             { kind: unary, fun: tun_stop_tether, name: "tun.stopTether", exec: Serial, params: $crate::types::Empty, result: $crate::types::Empty, event: (), policy: None, cap: None }
             { kind: unary, fun: tun_tether_status, name: "tun.tetherStatus", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::TunTetherStatus, event: (), policy: None, cap: None }
