@@ -17,7 +17,6 @@ use crate::lru::LruCache;
 use crate::matchers::Skipper;
 use crate::msg;
 use crate::resolver::{Asked, Group};
-use std::sync::Arc;
 
 const MAPPING_SIZE: usize = 4096;
 const FAKE_RECORD_TTL: u32 = 600;
