@@ -587,8 +587,8 @@ mod tests {
     use crate::udp::tests::lifecycle::{GateOutbound, profile_of, test_runtime_with_profile};
     use concord_common::{DnsMode, InboundInfo, InboundKind, Network};
 
-    #[test]
-    fn prepare_flow_state_persists_pre_handle_fake_ip_resolution() {
+    #[tokio::test]
+    async fn prepare_flow_state_persists_pre_handle_fake_ip_resolution() {
         let (tunnel, inner) = crate::udp::tests::inner();
         let profile = profile_of(
             "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  nameserver:\n    - 127.0.0.1:53\n",
