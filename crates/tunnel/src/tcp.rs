@@ -857,10 +857,15 @@ mod tests {
                 false,
                 0,
             ));
+            let registration = table.register(record, 0);
+            let cancel = registration.tracked().record.cancel.clone();
             let session = MeteredSession {
                 inner: Arc::new(Kept::default()),
-                registration: table.register(record, 0),
+                registration,
                 aimed: (aimed.clone(), aimed),
+                send_cancelled: Mutex::new(Box::pin(cancel.clone().cancelled_owned())),
+                recv_cancelled: Mutex::new(Box::pin(cancel.clone().cancelled_owned())),
+                cancel,
             };
             let waiter = Arc::new(Unwoken);
             let waker = std::task::Waker::from(waiter.clone());
