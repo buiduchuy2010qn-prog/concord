@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -218,6 +218,18 @@ pub fn apply(root: &mut Map<String, Value>) {
         .get("smart-group-upgrade")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let optimize_4g_nodes = spec
+        .get("optimize-4g-nodes")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let optimize_4g_active = spec
+        .get("optimize-4g-active")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let allow_ipv6 = spec
+        .get("allow-ipv6")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let tls_evasion = spec
         .get("tls-evasion")
         .and_then(Value::as_object)
@@ -235,11 +247,221 @@ pub fn apply(root: &mut Map<String, Value>) {
     if smart_group_upgrade {
         upgrade_proxy_groups_to_smart(root);
     }
+    if optimize_4g_nodes {
+        optimize_proxy_nodes(root, allow_ipv6);
+    }
+    if optimize_4g_active {
+        disable_proxy_provider_health_checks(root);
+    }
     if let Some(sni) = sni_override.as_deref() {
         apply_sni_override(root, sni);
     }
     if let Some(evasion) = tls_evasion.as_ref() {
         apply_tls_evasion(root, evasion);
+    }
+}
+
+fn rate_bps_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^(\d+(?:\.\d+)?)\s*([kmgt]?)(bps|b/s)?$").ok())
+        .as_ref()
+}
+
+fn parse_rate_bps(raw: Option<&Value>) -> u64 {
+    let text = match raw {
+        Some(Value::String(s)) => s.trim().to_ascii_lowercase(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => return 0,
+    };
+    if text.is_empty() {
+        return 0;
+    }
+    let Some(caps) = rate_bps_regex().and_then(|re| re.captures(&text)) else {
+        return 0;
+    };
+    let num_val = caps
+        .get(1)
+        .and_then(|m| m.as_str().parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let unit = caps.get(2).map_or("", |m| m.as_str());
+    let suffix = caps.get(3).map_or("", |m| m.as_str());
+    let factor = match unit {
+        "k" => 1_000.0,
+        "m" => 1_000_000.0,
+        "g" => 1_000_000_000.0,
+        "t" => 1_000_000_000_000.0,
+        // Per Clash / Mihomo / Concord spec, bare numbers mean Mbps.
+        _ if suffix.is_empty() => 1_000_000.0,
+        _ => 1.0,
+    };
+    let rounded = (num_val * factor / 8.0).round();
+    if !rounded.is_finite() || rounded <= 0.0 {
+        return 0;
+    }
+    rounded.min(u64::MAX as f64) as u64
+}
+
+fn optimize_proxy_nodes(root: &mut Map<String, Value>, allow_ipv6: bool) {
+    let Some(proxies) = root.get_mut("proxies").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for entry in proxies.iter_mut() {
+        let Some(item) = entry.as_object_mut() else {
+            continue;
+        };
+        let ptype = item
+            .get("type")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        match ptype.as_str() {
+            "vless" | "vmess" | "trojan" | "anytls" | "ss" => {
+                optimize_stream_proxy(item, &ptype);
+            }
+            "hysteria2" => optimize_hysteria2_proxy(item),
+            "wireguard" => {
+                if let Some(mtu) = item.get("mtu").and_then(Value::as_i64)
+                    && mtu > 1280
+                {
+                    item.insert("mtu".to_string(), Value::Number(1280.into()));
+                }
+            }
+            "tuic" => {
+                item.entry("recv-window-conn".to_string())
+                    .or_insert_with(|| Value::Number((16 * 1024 * 1024u64).into()));
+                item.entry("recv-window".to_string())
+                    .or_insert_with(|| Value::Number((48 * 1024 * 1024u64).into()));
+            }
+            _ => {}
+        }
+        let server = item
+            .get("server")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        let is_ipv6_addr = server.parse::<Ipv6Addr>().is_ok();
+        if !allow_ipv6 && !is_ipv6_addr && item.get("ip-version").is_none_or(Value::is_null) {
+            item.insert("ip-version".to_string(), Value::String("ipv4".to_string()));
+        }
+    }
+}
+
+fn optimize_stream_proxy(item: &mut Map<String, Value>, ptype: &str) {
+    item.entry("udp".to_string()).or_insert(Value::Bool(true));
+    if matches!(ptype, "vless" | "vmess")
+        && item.get("packet-encoding").is_none_or(Value::is_null)
+        && item.get("udp") != Some(&Value::Bool(false))
+    {
+        item.insert(
+            "packet-encoding".to_string(),
+            Value::String("xudp".to_string()),
+        );
+    }
+    let has_reality = item.get("reality-opts").is_some_and(|v| !v.is_null());
+    let is_tls_node = ptype != "ss"
+        && item.get("tls") != Some(&Value::Bool(false))
+        && (matches!(ptype, "trojan" | "anytls")
+            || item.get("tls") == Some(&Value::Bool(true))
+            || has_reality);
+    if is_tls_node {
+        let fp = item
+            .get("client-fingerprint")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        if fp.is_empty() {
+            item.insert(
+                "client-fingerprint".to_string(),
+                Value::String(if has_reality { "chrome" } else { "chrome120" }.to_string()),
+            );
+        }
+    }
+    let network = item
+        .get("network")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !is_tls_node
+        && ptype != "ss"
+        && network == "ws"
+        && let Some(ws_opts) = item.get_mut("ws-opts").and_then(Value::as_object_mut)
+    {
+        if !matches!(ws_opts.get("headers"), Some(Value::Object(_))) {
+            ws_opts.insert("headers".to_string(), Value::Object(Map::new()));
+        }
+        if let Some(headers) = ws_opts.get_mut("headers").and_then(Value::as_object_mut)
+            && !headers
+                .keys()
+                .any(|k| k.trim().eq_ignore_ascii_case("user-agent"))
+        {
+            headers.insert(
+                "User-Agent".to_string(),
+                Value::String(
+                    "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 \
+                     (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+                        .to_string(),
+                ),
+            );
+        }
+    }
+    if ptype != "ss" && network == "grpc" {
+        if !matches!(item.get("grpc-opts"), Some(Value::Object(_))) {
+            item.insert("grpc-opts".to_string(), Value::Object(Map::new()));
+        }
+        if let Some(grpc_opts) = item.get_mut("grpc-opts").and_then(Value::as_object_mut)
+            && grpc_opts
+                .get("ping-interval")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                <= 0
+        {
+            grpc_opts.insert("ping-interval".to_string(), Value::Number(25.into()));
+        }
+    }
+}
+
+fn optimize_hysteria2_proxy(item: &mut Map<String, Value>) {
+    item.entry("udp".to_string()).or_insert(Value::Bool(true));
+    let up_bps = parse_rate_bps(item.get("up"));
+    let down_bps = parse_rate_bps(item.get("down"));
+    let max_cap = 300 * 1000 * 1000 / 8;
+    let low_up = up_bps > 0 && up_bps <= max_cap;
+    let low_down = down_bps > 0 && down_bps <= max_cap;
+    let is_low_cap = if up_bps > 0 && down_bps > 0 {
+        low_up && low_down
+    } else {
+        low_up || low_down
+    };
+    if is_low_cap {
+        item.shift_remove("up");
+        item.shift_remove("down");
+    }
+    item.entry("initial-stream-receive-window".to_string())
+        .or_insert_with(|| Value::Number((8 * 1024 * 1024u64).into()));
+    item.entry("max-stream-receive-window".to_string())
+        .or_insert_with(|| Value::Number((16 * 1024 * 1024u64).into()));
+    item.entry("initial-connection-receive-window".to_string())
+        .or_insert_with(|| Value::Number((24 * 1024 * 1024u64).into()));
+    item.entry("max-connection-receive-window".to_string())
+        .or_insert_with(|| Value::Number((48 * 1024 * 1024u64).into()));
+}
+
+fn disable_proxy_provider_health_checks(root: &mut Map<String, Value>) {
+    let Some(providers) = root
+        .get_mut("proxy-providers")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    for provider in providers.values_mut() {
+        if let Some(hc) = provider
+            .as_object_mut()
+            .and_then(|p| p.get_mut("health-check"))
+            .and_then(Value::as_object_mut)
+        {
+            hc.insert("enable".to_string(), Value::Bool(false));
+            hc.shift_remove("interval");
+        }
     }
 }
 
@@ -1373,5 +1595,245 @@ x-flclash-transform:
             vec!["VN-1", "Remaining Traffic: 10 GB", "DIRECT"]
         );
         assert_eq!(members_of("NoDummiesKeepDirect"), vec!["DIRECT", "VN-1"]);
+    }
+
+    #[test]
+    fn optimize_4g_nodes_updates_stream_hy2_wg_tuic_and_respects_ipv6() {
+        let base_profile = r#"
+proxies:
+  - name: "vless-reality"
+    type: vless
+    server: reality.example.net
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    reality-opts:
+      public-key: abc
+  - name: "vmess-ws"
+    type: vmess
+    server: ws.example.net
+    port: 80
+    uuid: 11111111-1111-1111-1111-111111111111
+    alterId: 0
+    cipher: auto
+    network: ws
+    ws-opts:
+      path: /ws
+  - name: "trojan-grpc"
+    type: trojan
+    server: grpc.example.net
+    port: 443
+    password: pw
+    network: grpc
+    grpc-opts:
+      grpc-service-name: svc
+      ping-interval: 0
+  - name: "anytls-v6"
+    type: anytls
+    server: "2001:db8::1"
+    port: 443
+    password: pw
+  - name: "ss-plain"
+    type: ss
+    server: ss.example.net
+    port: 8388
+    cipher: aes-128-gcm
+    password: pw
+  - name: "hy2-low"
+    type: hysteria2
+    server: hy2.example.net
+    port: 443
+    password: pw
+    up: "100 Mbps"
+    down: 200
+  - name: "hy2-high"
+    type: hysteria2
+    server: hy2hi.example.net
+    port: 443
+    password: pw
+    up: "100 Mbps"
+    down: "500 Mbps"
+  - name: "wg"
+    type: wireguard
+    server: wg.example.net
+    port: 51820
+    ip: 10.0.0.2
+    private-key: k1
+    public-key: k2
+    mtu: 1420
+  - name: "tuic"
+    type: tuic
+    server: tuic.example.net
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    password: pw
+"#;
+        let overlay = r#"
+x-flclash-transform:
+  optimize-4g-nodes: true
+  allow-ipv6: false
+"#;
+        let merged = merge_document(base_profile.as_bytes(), overlay, None).unwrap();
+        let raw = RawConfig::from_document(merged).unwrap();
+        let by_name = |name: &str| {
+            raw.proxies
+                .iter()
+                .find(|p| p.get("name").and_then(|v| v.as_str()) == Some(name))
+                .unwrap()
+        };
+
+        let reality = by_name("vless-reality");
+        assert_eq!(reality.get("udp").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            reality.get("packet-encoding").and_then(|v| v.as_str()),
+            Some("xudp")
+        );
+        assert_eq!(
+            reality.get("client-fingerprint").and_then(|v| v.as_str()),
+            Some("chrome")
+        );
+        assert_eq!(
+            reality.get("ip-version").and_then(|v| v.as_str()),
+            Some("ipv4")
+        );
+
+        let vmess = by_name("vmess-ws");
+        assert_eq!(vmess.get("udp").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            vmess.get("packet-encoding").and_then(|v| v.as_str()),
+            Some("xudp")
+        );
+        assert!(vmess.get("client-fingerprint").is_none());
+        let ua = vmess
+            .get("ws-opts")
+            .and_then(|v| v.as_object())
+            .and_then(|m| m.get("headers"))
+            .and_then(|v| v.as_object())
+            .and_then(|m| m.get("User-Agent"))
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert!(ua.contains("Android 14"));
+
+        let trojan = by_name("trojan-grpc");
+        assert_eq!(
+            trojan.get("client-fingerprint").and_then(|v| v.as_str()),
+            Some("chrome120")
+        );
+        assert_eq!(
+            trojan
+                .get("grpc-opts")
+                .and_then(|v| v.as_object())
+                .and_then(|m| m.get("ping-interval"))
+                .and_then(|v| v.as_i64()),
+            Some(25)
+        );
+
+        let anytls = by_name("anytls-v6");
+        assert_eq!(
+            anytls.get("client-fingerprint").and_then(|v| v.as_str()),
+            Some("chrome120")
+        );
+        assert!(
+            anytls.get("ip-version").is_none(),
+            "IPv6 literal server must not be forced to ipv4"
+        );
+
+        let ss = by_name("ss-plain");
+        assert_eq!(ss.get("udp").and_then(|v| v.as_bool()), Some(true));
+        assert!(ss.get("packet-encoding").is_none());
+        assert!(ss.get("client-fingerprint").is_none());
+
+        let hy2_low = by_name("hy2-low");
+        assert_eq!(hy2_low.get("udp").and_then(|v| v.as_bool()), Some(true));
+        assert!(hy2_low.get("up").is_none());
+        assert!(hy2_low.get("down").is_none());
+        assert_eq!(
+            hy2_low
+                .get("initial-stream-receive-window")
+                .and_then(|v| v.as_u64()),
+            Some(8 * 1024 * 1024)
+        );
+        assert_eq!(
+            hy2_low
+                .get("max-stream-receive-window")
+                .and_then(|v| v.as_u64()),
+            Some(16 * 1024 * 1024)
+        );
+        assert_eq!(
+            hy2_low
+                .get("initial-connection-receive-window")
+                .and_then(|v| v.as_u64()),
+            Some(24 * 1024 * 1024)
+        );
+        assert_eq!(
+            hy2_low
+                .get("max-connection-receive-window")
+                .and_then(|v| v.as_u64()),
+            Some(48 * 1024 * 1024)
+        );
+
+        let hy2_high = by_name("hy2-high");
+        assert_eq!(
+            hy2_high.get("up").and_then(|v| v.as_str()),
+            Some("100 Mbps")
+        );
+        assert_eq!(
+            hy2_high.get("down").and_then(|v| v.as_str()),
+            Some("500 Mbps")
+        );
+
+        let wg = by_name("wg");
+        assert_eq!(wg.get("mtu").and_then(|v| v.as_i64()), Some(1280));
+
+        let tuic = by_name("tuic");
+        assert_eq!(
+            tuic.get("recv-window-conn").and_then(|v| v.as_u64()),
+            Some(16 * 1024 * 1024)
+        );
+        assert_eq!(
+            tuic.get("recv-window").and_then(|v| v.as_u64()),
+            Some(48 * 1024 * 1024)
+        );
+    }
+
+    #[test]
+    fn optimize_4g_allow_ipv6_and_active_disables_provider_health_checks() {
+        let base_profile = r#"
+proxies:
+  - name: "node"
+    type: vless
+    server: vless.example.net
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+proxy-providers:
+  sub:
+    type: file
+    path: ./sub.yaml
+    health-check:
+      enable: true
+      interval: 300
+      url: https://www.gstatic.com/generate_204
+"#;
+        let overlay = r#"
+x-flclash-transform:
+  optimize-4g-nodes: true
+  optimize-4g-active: true
+  allow-ipv6: true
+"#;
+        let merged = merge_document(base_profile.as_bytes(), overlay, None).unwrap();
+        let raw = RawConfig::from_document(merged).unwrap();
+        assert!(raw.proxies[0].get("ip-version").is_none());
+
+        let hc = raw
+            .proxy_providers
+            .get("sub")
+            .and_then(|m| m.get("health-check"))
+            .and_then(|v| v.as_object())
+            .unwrap();
+        assert_eq!(hc.get("enable").and_then(|v| v.as_bool()), Some(false));
+        assert!(hc.get("interval").is_none());
+        assert_eq!(
+            hc.get("url").and_then(|v| v.as_str()),
+            Some("https://www.gstatic.com/generate_204")
+        );
     }
 }
