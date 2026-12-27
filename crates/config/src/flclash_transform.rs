@@ -1804,6 +1804,8 @@ proxies:
     server: vless.example.net
     port: 443
     uuid: 11111111-1111-1111-1111-111111111111
+"#;
+        let overlay = r#"
 proxy-providers:
   sub:
     type: file
@@ -1812,8 +1814,6 @@ proxy-providers:
       enable: true
       interval: 300
       url: https://www.gstatic.com/generate_204
-"#;
-        let overlay = r#"
 x-flclash-transform:
   optimize-4g-nodes: true
   optimize-4g-active: true
