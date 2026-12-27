@@ -86,7 +86,9 @@ impl Tuic {
                         || err.kind() == io::ErrorKind::TimedOut
                         || cx.remaining().is_some_and(|left| left.is_zero()) =>
                 {
-                    slot.forget(&live).await;
+                    if err.kind() != io::ErrorKind::TimedOut || !live.alive() {
+                        slot.forget(&live).await;
+                    }
                     return Err(err);
                 }
                 Err(_) => {

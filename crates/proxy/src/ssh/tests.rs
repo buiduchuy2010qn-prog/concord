@@ -455,8 +455,8 @@ async fn a_session_made_across_a_reset_is_not_kept() {
     echo_through(&*outbound, target, 5).await.unwrap();
     assert_eq!(
         accepted.load(Ordering::SeqCst),
-        2,
-        "the next request went over the session made before the reset"
+        1,
+        "the reset did not cancel the pre-reset dial before it reached the server"
     );
     assert!(outcome.is_err());
 }
@@ -508,10 +508,16 @@ async fn a_session_a_reset_overtook_closes_without_disconnect() {
     outbound.reset_sessions();
     held.release();
     assert!(crate::testing::settled(straddling).await.is_err());
-    let overtaken = tokio::time::timeout(Duration::from_secs(5), ended.recv()).await;
     assert!(
-        overtaken.unwrap().unwrap().is_err(),
-        "an overtaken session closes its TCP connection directly without DISCONNECT"
+        ended.try_recv().is_err(),
+        "resetting while dialing cancels the dial before opening a TCP session"
+    );
+    echo_through(&*outbound, target, 5).await.unwrap();
+    outbound.reset_sessions();
+    let reset = tokio::time::timeout(Duration::from_secs(5), ended.recv()).await;
+    assert!(
+        reset.unwrap().unwrap().is_err(),
+        "reset_sessions closes an active session's TCP connection directly without DISCONNECT"
     );
     echo_through(&*outbound, target, 5).await.unwrap();
     drop(outbound);

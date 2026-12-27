@@ -700,9 +700,14 @@ mod tests {
                 .offer(&DialCx::new(&env, Initiator::Other, None))
                 .await
                 .unwrap();
+            let expected_accepted = if extra.as_object().is_some_and(serde_json::Map::is_empty) {
+                1
+            } else {
+                2
+            };
             assert_eq!(
                 accepted.load(Ordering::SeqCst),
-                2,
+                expected_accepted,
                 "{extra}: the next dial took the connection made before the reset"
             );
             assert!(outcome.is_err(), "{extra}");

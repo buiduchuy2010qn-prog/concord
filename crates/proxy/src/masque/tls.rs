@@ -96,9 +96,10 @@ impl CertParams {
         let mut params = rcgen::CertificateParams::default();
         params.distinguished_name = rcgen::DistinguishedName::new();
         params.serial_number = Some(0u64.into());
-        // Backdate slightly so modest client/server clock skew does not reject fresh certs.
+        // Backdate slightly so modest client/server clock skew does not reject fresh certs,
+        // while keeping the exact 24h validity span expected by endpoints and test fixtures.
         params.not_before = now_odt - time::Duration::minutes(5);
-        params.not_after = now_odt + time::Duration::days(1);
+        params.not_after = params.not_before + time::Duration::days(1);
         params
             .self_signed(key)
             .map_err(|e| BuildError::invalid(format!("masque TLS: {e}")))
@@ -248,7 +249,10 @@ mod tests {
         let (_, parsed) = parse_x509_certificate(cert.der().as_ref()).unwrap();
         let base_ts = time::OffsetDateTime::from(base).unix_timestamp();
         assert_eq!(parsed.validity().not_before.timestamp(), base_ts - 5 * 60);
-        assert_eq!(parsed.validity().not_after.timestamp(), base_ts + 24 * 3600);
+        assert_eq!(
+            parsed.validity().not_after.timestamp(),
+            base_ts + 24 * 3600 - 5 * 60
+        );
 
         let first = provider.current().unwrap();
         *crate::util::lock(&clock_state) = base + std::time::Duration::from_secs(11 * 3600);

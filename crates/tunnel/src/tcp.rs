@@ -1,6 +1,6 @@
 use std::io;
 use std::pin::{Pin, pin};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -482,13 +482,22 @@ pub(crate) async fn associate_inner(
     let record = new_record(&flow, &decision, destination, sent.ip());
     let registration = inner.table.register(record, 0);
     let cancel = registration.tracked().record.cancel.clone();
+    let dropped = CancellationToken::new();
+    let close_inner = Arc::clone(&session);
+    let close_cancel = cancel.clone();
+    let close_dropped = dropped.clone();
+    inner.tasks.spawn_to_end(async move {
+        tokio::select! {
+            () = close_cancel.cancelled() => close_inner.close(),
+            () = close_dropped.cancelled() => {}
+        }
+    });
     Ok(Arc::new(MeteredSession {
         inner: session,
         registration,
         aimed: (own.target.clone(), sent),
-        send_cancelled: Mutex::new(Box::pin(cancel.clone().cancelled_owned())),
-        recv_cancelled: Mutex::new(Box::pin(cancel.clone().cancelled_owned())),
         cancel,
+        dropped,
     }))
 }
 
@@ -499,20 +508,12 @@ struct MeteredSession {
     /// the first go to the second, as no other lookup may pick another address for it.
     aimed: (Address, Address),
     cancel: CancellationToken,
-    send_cancelled: Mutex<Pin<Box<WaitForCancellationFutureOwned>>>,
-    recv_cancelled: Mutex<Pin<Box<WaitForCancellationFutureOwned>>>,
+    dropped: CancellationToken,
 }
 
-impl MeteredSession {
-    fn poll_cancelled(
-        &self,
-        fut: &Mutex<Pin<Box<WaitForCancellationFutureOwned>>>,
-        cx: &mut Context<'_>,
-    ) -> bool {
-        if self.cancel.is_cancelled() {
-            return true;
-        }
-        concord_common::sync::lock(fut).as_mut().poll(cx).is_ready()
+impl Drop for MeteredSession {
+    fn drop(&mut self) {
+        self.dropped.cancel();
     }
 }
 
@@ -524,7 +525,7 @@ impl PacketSession for MeteredSession {
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {
-        if self.poll_cancelled(&self.send_cancelled, cx) {
+        if self.cancel.is_cancelled() {
             self.inner.close();
             return Poll::Ready(Err(io::Error::from(io::ErrorKind::ConnectionAborted)));
         }
@@ -542,7 +543,7 @@ impl PacketSession for MeteredSession {
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>> {
-        if self.poll_cancelled(&self.recv_cancelled, cx) {
+        if self.cancel.is_cancelled() {
             self.inner.close();
             return Poll::Ready(Err(io::Error::from(io::ErrorKind::ConnectionAborted)));
         }
@@ -863,9 +864,8 @@ mod tests {
                 inner: Arc::new(Kept::default()),
                 registration,
                 aimed: (aimed.clone(), aimed),
-                send_cancelled: Mutex::new(Box::pin(cancel.clone().cancelled_owned())),
-                recv_cancelled: Mutex::new(Box::pin(cancel.clone().cancelled_owned())),
                 cancel,
+                dropped: CancellationToken::new(),
             };
             let waiter = Arc::new(Unwoken);
             let waker = std::task::Waker::from(waiter.clone());

@@ -450,7 +450,9 @@ where
             Some(left) => tokio::time::timeout(left, quic(&conn).open_bi())
                 .await
                 .map_err(|_| {
-                    slot.forget(&conn);
+                    if quic(&conn).close_reason().is_some() {
+                        slot.forget(&conn);
+                    }
                     io::Error::from(io::ErrorKind::TimedOut)
                 })?,
             None => quic(&conn).open_bi().await,

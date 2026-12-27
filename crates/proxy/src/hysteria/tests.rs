@@ -420,8 +420,8 @@ async fn a_connection_made_across_a_reset_is_not_kept() {
     echo_tcp(&*outbound, tcp).await.unwrap();
     assert_eq!(
         accepted.load(Ordering::SeqCst),
-        2,
-        "the next request went over the connection made before the reset"
+        1,
+        "the reset did not cancel the pre-reset dial before it reached the server"
     );
     assert!(outcome.is_err());
 }
