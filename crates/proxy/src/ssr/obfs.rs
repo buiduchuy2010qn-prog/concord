@@ -377,7 +377,7 @@ impl Tls {
         ]);
         data.extend_from_slice(&[0x01, 0x00]);
 
-        const MAX_SNI_HOST_LEN: usize = usize::from(u16::MAX - 5);
+        const MAX_SNI_HOST_LEN: usize = (u16::MAX - 5) as usize;
         let host = self.sni();
         let host_bytes = host.as_bytes();
         let host_bytes = host_bytes
