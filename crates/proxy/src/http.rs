@@ -112,7 +112,14 @@ pub(crate) async fn connect_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     }
     if let Some((user, pass)) = auth {
         let token = STANDARD.encode(format!("{user}:{pass}"));
-        set("Proxy-Authorization", format!("Basic {token}"));
+        let value = format!("Basic {token}");
+        match headers
+            .iter_mut()
+            .find(|(k, _)| k.eq_ignore_ascii_case("Proxy-Authorization"))
+        {
+            Some(slot) => *slot = ("Proxy-Authorization".into(), value),
+            None => headers.push(("Proxy-Authorization".into(), value)),
+        }
     }
     let mut request = format!("CONNECT {authority} HTTP/1.1\r\n");
     for (key, value) in &headers {
