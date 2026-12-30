@@ -107,10 +107,7 @@ impl Doh3Client {
         let response = stream.recv_response().await.map_err(io::Error::other)?;
         let mut body = Vec::new();
         while let Some(chunk) = stream.recv_data().await.map_err(io::Error::other)? {
-            if body.len() + chunk.remaining() > MAX_MESSAGE_BYTES {
-                return Err(io::Error::other("DoH3 response body too large"));
-            }
-            body.extend_from_slice(chunk.chunk());
+            append_buf(&mut body, chunk)?;
         }
         if response.status() != http::StatusCode::OK {
             return Err(io::Error::other(format!(
@@ -154,6 +151,15 @@ impl Client for Doh3Client {
     fn reset(&self) {
         close(self.session.reset());
     }
+}
+
+fn append_buf(body: &mut Vec<u8>, mut chunk: impl Buf) -> io::Result<()> {
+    let remaining = chunk.remaining();
+    if body.len().saturating_add(remaining) > MAX_MESSAGE_BYTES {
+        return Err(io::Error::other("DoH3 response body too large"));
+    }
+    body.extend_from_slice(&chunk.copy_to_bytes(remaining));
+    Ok(())
 }
 
 fn close(session: Option<Arc<Session>>) {
@@ -251,3 +257,30 @@ impl Client for PreferH3Client {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod buf_tests {
+    use bytes::{Buf, Bytes};
+
+    use super::*;
+
+    #[test]
+    fn append_buf_drains_all_segments_of_a_chained_buffer() {
+        let chained = Bytes::from_static(b"hello ")
+            .chain(Bytes::from_static(b"multi-"))
+            .chain(Bytes::from_static(b"chunk"));
+        assert_eq!(chained.chunk(), b"hello ");
+        assert_eq!(chained.remaining(), 17);
+
+        let mut body = Vec::new();
+        append_buf(&mut body, chained).unwrap();
+        assert_eq!(body, b"hello multi-chunk");
+    }
+
+    #[test]
+    fn append_buf_rejects_bodies_over_max_message_bytes() {
+        let mut body = vec![0u8; MAX_MESSAGE_BYTES];
+        let err = append_buf(&mut body, Bytes::from_static(b"x")).unwrap_err();
+        assert!(err.to_string().contains("too large"), "{err}");
+    }
+}

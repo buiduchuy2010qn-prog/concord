@@ -377,15 +377,20 @@ impl Tls {
         ]);
         data.extend_from_slice(&[0x01, 0x00]);
 
+        const MAX_SNI_HOST_LEN: usize = usize::from(u16::MAX - 5);
         let host = self.sni();
+        let host_bytes = host.as_bytes();
+        let host_bytes = host_bytes
+            .get(..host_bytes.len().min(MAX_SNI_HOST_LEN))
+            .unwrap_or_default();
+        let host_len = u16::try_from(host_bytes.len()).unwrap_or(u16::MAX - 5);
         let mut ext = vec![0xff, 0x01, 0x00, 0x01, 0x00];
-        let host_len = u16::try_from(host.len()).unwrap_or(u16::MAX);
         ext.extend_from_slice(&[0, 0]);
-        ext.extend_from_slice(&(host_len + 5).to_be_bytes());
-        ext.extend_from_slice(&(host_len + 3).to_be_bytes());
+        ext.extend_from_slice(&host_len.saturating_add(5).to_be_bytes());
+        ext.extend_from_slice(&host_len.saturating_add(3).to_be_bytes());
         ext.push(0);
         ext.extend_from_slice(&host_len.to_be_bytes());
-        ext.extend_from_slice(host.as_bytes());
+        ext.extend_from_slice(host_bytes);
         ext.extend_from_slice(&[0, 0x17, 0, 0]);
         let ticket = 16 * (rand_below(17) + 8);
         ext.extend_from_slice(&[0, 0x23]);
@@ -536,5 +541,33 @@ mod tests {
             more.extend_from_slice(&record(0x17, 5));
             assert_eq!(Tls::flight_len(&more), Some(flight.len()));
         }
+    }
+
+    #[test]
+    fn hello_caps_oversized_sni_without_overflowing_u16_lengths() {
+        use std::sync::Arc;
+        use std::time::SystemTime;
+
+        let (factory, _) = super::ObfsFactory::pick(
+            "tls1.2_ticket_auth",
+            "example.com",
+            443,
+            vec![1; 16],
+            16,
+            &"a".repeat(70_000),
+            Arc::new(SystemTime::now),
+        )
+        .unwrap();
+        let super::ObfsLayer::Tls(tls) = factory.layer() else {
+            panic!("expected tls obfs layer");
+        };
+        let hello = tls.hello();
+        let max_host = u16::MAX - 5;
+        let mut sni_header = vec![0, 0];
+        sni_header.extend_from_slice(&(max_host + 5).to_be_bytes());
+        sni_header.extend_from_slice(&(max_host + 3).to_be_bytes());
+        sni_header.push(0);
+        sni_header.extend_from_slice(&max_host.to_be_bytes());
+        assert!(hello.windows(sni_header.len()).any(|w| w == sni_header));
     }
 }

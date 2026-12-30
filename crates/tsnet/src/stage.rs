@@ -232,9 +232,112 @@ fn private_dir(dir: &Path) -> io::Result<()> {
     fs::DirBuilder::new().mode(0o700).create(dir)
 }
 
+#[cfg(any(windows, test))]
+fn is_matching_windows_owner(owner_sid: &str, current_sid: &str, elevated: bool) -> bool {
+    const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
+    owner_sid.eq_ignore_ascii_case(current_sid)
+        || (elevated && owner_sid.eq_ignore_ascii_case(ADMINISTRATORS_SID))
+}
+
+#[cfg(windows)]
+fn dir_owner_sid(path: &Path) -> io::Result<Option<String>> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
+    };
+
+    struct LocalMem(*mut c_void);
+    impl Drop for LocalMem {
+        fn drop(&mut self) {
+            // SAFETY: pointer came from Win32 `GetSecurityInfo` or `ConvertSidToStringSidW`.
+            unsafe {
+                LocalFree(self.0);
+            }
+        }
+    }
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: `wide` is NUL-terminated; handle is validated before wrapping in `OwnedHandle`.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a valid freshly opened handle from `CreateFileW`.
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+
+    let mut owner: PSID = null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: `handle` is open; `owner` points into `descriptor`, which `_sd` frees on drop.
+    let status = unsafe {
+        GetSecurityInfo(
+            handle.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    let _sd = LocalMem(descriptor);
+    if status != ERROR_SUCCESS || owner.is_null() {
+        return Ok(None);
+    }
+
+    let mut sid_wide: *mut u16 = null_mut();
+    // SAFETY: `owner` is a valid SID inside `descriptor`; `sid_wide` is freed via `_sid_mem`.
+    let ok = unsafe { ConvertSidToStringSidW(owner, &mut sid_wide) };
+    if ok == 0 || sid_wide.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let _sid_mem = LocalMem(sid_wide.cast());
+    // SAFETY: `ConvertSidToStringSidW` writes a NUL-terminated UTF-16 string.
+    let slice = unsafe {
+        let mut len = 0usize;
+        while *sid_wide.add(len) != 0 {
+            len += 1;
+        }
+        std::slice::from_raw_parts(sid_wide, len)
+    };
+    Ok(Some(String::from_utf16_lossy(slice)))
+}
+
 #[cfg(windows)]
 fn owned(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+    if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
+        return false;
+    }
+    let Ok(current_sid) = concord_platform::HomeDir::current_windows_sid() else {
+        return false;
+    };
+    let Ok(Some(owner_sid)) = dir_owner_sid(path) else {
+        return false;
+    };
+    is_matching_windows_owner(
+        &owner_sid,
+        &current_sid,
+        concord_platform::HomeDir::process_is_elevated(),
+    )
 }
 
 /// A protected DACL for SYSTEM, Administrators and the directory's owner, inherited by the copy:
@@ -441,5 +544,36 @@ mod tests {
                 "euid={euid}, uid={uid}",
             );
         }
+    }
+
+    #[test]
+    fn windows_owner_matching_rejects_foreign_users_even_when_elevated() {
+        const SYSTEM: &str = "S-1-5-18";
+        const ADMINS: &str = "S-1-5-32-544";
+        const ALICE: &str = "S-1-5-21-1-2-3-1001";
+        const BOB: &str = "S-1-5-21-1-2-3-1002";
+
+        assert!(is_matching_windows_owner(ALICE, ALICE, false));
+        assert!(is_matching_windows_owner(
+            &ALICE.to_ascii_lowercase(),
+            ALICE,
+            false
+        ));
+        assert!(!is_matching_windows_owner(BOB, ALICE, false));
+        assert!(!is_matching_windows_owner(ADMINS, ALICE, false));
+
+        assert!(is_matching_windows_owner(SYSTEM, SYSTEM, true));
+        assert!(is_matching_windows_owner(ADMINS, SYSTEM, true));
+        assert!(!is_matching_windows_owner(ALICE, SYSTEM, true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn owned_accepts_own_temp_dir_and_rejects_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("not-a-dir");
+        fs::write(&file, b"x").unwrap();
+        assert!(owned(temp.path()));
+        assert!(!owned(&file));
     }
 }

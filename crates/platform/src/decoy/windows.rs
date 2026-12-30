@@ -134,6 +134,10 @@ fn last_wsa_error() -> io::Error {
     io::Error::from_raw_os_error(unsafe { WSAGetLastError() })
 }
 
+fn is_native_ipv6(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_none())
+}
+
 fn ttl_sockopt(ipv6: bool) -> (i32, i32) {
     if ipv6 {
         (IPPROTO_IPV6, IPV6_UNICAST_HOPS)
@@ -434,7 +438,7 @@ fn prepare_transmit(
     let mut overlapped = Box::new(OVERLAPPED::default());
     // Low bit keeps completion off any IOCP associated with the socket.
     overlapped.hEvent = ((event as usize) | 1) as HANDLE;
-    let undo = set_drop(s, drop, remote.is_ipv6()).map_err(|source| {
+    let undo = set_drop(s, drop, is_native_ipv6(remote.ip())).map_err(|source| {
         // SAFETY: `event` was never handed to `TransmitFile` yet.
         unsafe { CloseHandle(event) };
         DecoySendError {
@@ -597,9 +601,7 @@ fn start_ttl_probe(
     if socket.bind(&local.into()).is_err() {
         return ProbeStart::Failed;
     }
-    let ipv6_ttl = remote.is_ipv6()
-        && !matches!(remote.ip(), IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some());
-    let (level, opt) = ttl_sockopt(ipv6_ttl);
+    let (level, opt) = ttl_sockopt(is_native_ipv6(remote.ip()));
     let val = ttl;
     // SAFETY: `socket` is open and `val` lives for the call.
     let rc = unsafe {
@@ -755,6 +757,21 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(500),
             "poll_hop_round should return within grace period, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_uses_ipv4_ttl_sockopt() {
+        let mapped = IpAddr::V6(std::net::Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped());
+        let v6 = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+        let v4 = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        assert!(!is_native_ipv6(v4));
+        assert!(!is_native_ipv6(mapped));
+        assert!(is_native_ipv6(v6));
+        assert_eq!(ttl_sockopt(is_native_ipv6(mapped)), (IPPROTO_IP, IP_TTL));
+        assert_eq!(
+            ttl_sockopt(is_native_ipv6(v6)),
+            (IPPROTO_IPV6, IPV6_UNICAST_HOPS)
         );
     }
 }

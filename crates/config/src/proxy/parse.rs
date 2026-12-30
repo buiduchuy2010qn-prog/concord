@@ -220,7 +220,7 @@ fn common_opts(f: &mut Fields<'_>) -> R<CommonOpts> {
 }
 
 fn headers(f: &mut Fields<'_>, key: &str) -> R<IndexMap<String, String>> {
-    Ok(f.string_map(key)?)
+    Ok(f.header_map(key)?)
 }
 
 fn server_port(f: &mut Fields<'_>) -> R<(String, u16)> {
@@ -463,14 +463,28 @@ fn parse_socks5(f: &mut Fields<'_>) -> R<Socks5Opts> {
     })
 }
 
+fn reject_http_crlf(field: &str, value: &str) -> R<()> {
+    if value.bytes().any(|b| matches!(b, b'\r' | b'\n')) {
+        return Err(Fail::Hard(ConfigError::new(format!(
+            "http: '{field}' must not contain CR or LF"
+        ))));
+    }
+    Ok(())
+}
+
 fn parse_http(f: &mut Fields<'_>) -> R<HttpProxyOpts> {
     let (server, port) = server_port(f)?;
+    reject_http_crlf("server", &server)?;
     let tls = plain_tls(f)?;
+    let username = f.string("username")?;
+    let password = f.string("password")?;
+    reject_http_crlf("username", &username)?;
+    reject_http_crlf("password", &password)?;
     Ok(HttpProxyOpts {
         server,
         port,
-        username: f.string("username")?,
-        password: f.string("password")?,
+        username,
+        password,
         tls,
         headers: headers(f, "headers")?,
     })
@@ -1276,6 +1290,39 @@ mod tests {
             parse(raw).unwrap_err().to_string(),
             "masque handshake timeout must be non-negative"
         );
+    }
+
+    #[test]
+    fn http_proxy_rejects_crlf_and_allows_username_with_empty_password() {
+        let parsed = def(json!({
+            "name": "h",
+            "type": "http",
+            "server": "proxy.test",
+            "port": 8080,
+            "username": "alice",
+            "password": "",
+            "headers": {"User-Agent": "a", "user-agent": "b"}
+        }));
+        let ProxyKind::Http(opts) = parsed.kind else {
+            panic!("expected http proxy");
+        };
+        assert_eq!(opts.username, "alice");
+        assert_eq!(opts.password, "");
+        assert_eq!(opts.headers.len(), 1);
+        assert_eq!(
+            opts.headers.get("User-Agent").map(String::as_str),
+            Some("b")
+        );
+
+        for bad in [
+            json!({"name": "h", "type": "http", "server": "proxy.test\r\nEvil: 1", "port": 8080}),
+            json!({"name": "h", "type": "http", "server": "proxy.test", "port": 8080, "username": "u\r\n"}),
+            json!({"name": "h", "type": "http", "server": "proxy.test", "port": 8080, "username": "u", "password": "p\n"}),
+            json!({"name": "h", "type": "http", "server": "proxy.test", "port": 8080, "headers": {"X-Bad\r": "1"}}),
+            json!({"name": "h", "type": "http", "server": "proxy.test", "port": 8080, "headers": {"X-Ok": "1\r\nEvil: 2"}}),
+        ] {
+            assert!(parse(bad.clone()).is_err(), "{bad}");
+        }
     }
 }
 

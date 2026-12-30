@@ -355,7 +355,7 @@ impl Group {
         let domain = (!domain.is_empty()).then_some(domain.as_str());
         let policy =
             domain.and_then(|name| self.parts.policy.iter().find_map(|p| p.clients_for(name)));
-        let mut batch = if let Some(clients) = policy {
+        let batch = if let Some(clients) = policy {
             batch_exchange(clients, req, cx).await
         } else if !ip || self.parts.fallback.is_empty() {
             batch_exchange(&self.parts.main, req, cx).await
@@ -366,7 +366,6 @@ impl Group {
         } else {
             self.ip_exchange(req, cx).await
         }?;
-        batch.cache |= ip;
         Ok(batch)
     }
 
@@ -761,5 +760,47 @@ fn note_for(initiator: Initiator, id: Option<u64>) {
         && initiator != Initiator::Proxy
     {
         query_trail::note_query(id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::RcodeClient;
+    use crate::tests::support::Sink;
+
+    #[tokio::test]
+    async fn rcode_servfail_is_not_cached_for_ip_queries() {
+        let sink = Arc::new(Sink::default());
+        let tasks = concord_common::Tasks::current(Default::default(), Default::default());
+        let group = Group::new(
+            GroupParts {
+                main: vec![Arc::new(RcodeClient::new(
+                    ResponseCode::ServFail,
+                    "servfail",
+                ))],
+                fallback: Vec::new(),
+                fallback_domain: Vec::new(),
+                fallback_ip: Vec::new(),
+                fallback_lazy: false,
+                policy: Arc::new(Vec::new()),
+                cache_algorithm: CacheAlgorithm::Lru,
+                cache_size: 64,
+                ipv6_timeout: DEFAULT_IPV6_WAIT,
+                tasks,
+                fake_ip_nets: Vec::new(),
+            },
+            sink.clone(),
+        );
+
+        let query = msg::build_query("fail.test", RecordType::A).unwrap();
+        for _ in 0..2 {
+            let resp = group.exchange(&query, Initiator::App).await.unwrap();
+            assert_eq!(resp.metadata.response_code, ResponseCode::ServFail);
+        }
+        assert!(group.cached(&query.queries[0]).is_none());
+        let records = sink.records();
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().all(|record| !record.cached));
     }
 }

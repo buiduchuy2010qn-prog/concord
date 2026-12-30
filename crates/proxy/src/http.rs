@@ -23,6 +23,54 @@ fn fail(message: impl Into<String>) -> io::Error {
     io::Error::other(message.into())
 }
 
+fn has_crlf(text: &str) -> bool {
+    text.bytes().any(|b| matches!(b, b'\r' | b'\n'))
+}
+
+fn validate_authority(authority: &str) -> io::Result<()> {
+    if authority.is_empty()
+        || authority
+            .bytes()
+            .any(|b| matches!(b, b'\r' | b'\n' | b'\0') || b.is_ascii_whitespace())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid HTTP CONNECT authority",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_header(key: &str, value: &str) -> io::Result<()> {
+    if key.is_empty()
+        || key
+            .bytes()
+            .any(|b| matches!(b, b'\r' | b'\n' | b':' | b' ' | b'\t') || b.is_ascii_control())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid HTTP header name",
+        ));
+    }
+    if has_crlf(value) || value.bytes().any(|b| b == 0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid HTTP header value",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_credentials(user: &str, pass: &str) -> io::Result<()> {
+    if has_crlf(user) || has_crlf(pass) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "HTTP proxy credentials must not contain CR or LF",
+        ));
+    }
+    Ok(())
+}
+
 fn head_end(buf: &[u8], from: usize) -> Option<usize> {
     (from..buf.len())
         .filter(|&at| buf.get(at) == Some(&b'\n'))
@@ -40,12 +88,22 @@ pub(crate) async fn connect_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     extra: &[(String, String)],
 ) -> io::Result<Bytes> {
     let authority = target.to_string();
+    validate_authority(&authority)?;
+    for (key, value) in extra {
+        validate_header(key, value)?;
+    }
+    if let Some((user, pass)) = auth {
+        validate_credentials(user, pass)?;
+    }
     let mut headers: Vec<(String, String)> = vec![
         ("Host".into(), authority.clone()),
         ("User-Agent".into(), "Go-http-client/1.1".into()),
         ("Proxy-Connection".into(), "Keep-Alive".into()),
     ];
-    let mut set = |key: &str, value: String| match headers.iter_mut().find(|(k, _)| k == key) {
+    let mut set = |key: &str, value: String| match headers
+        .iter_mut()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+    {
         Some(slot) => slot.1 = value,
         None => headers.push((key.to_string(), value)),
     };
@@ -143,9 +201,13 @@ pub(crate) fn build(
     opts: &HttpProxyOpts,
     ctx: &BuildCtx,
 ) -> Result<Arc<dyn Outbound>, BuildError> {
+    validate_credentials(&opts.username, &opts.password)
+        .map_err(|err| BuildError::invalid(err.to_string()))?;
+    for (key, value) in &opts.headers {
+        validate_header(key, value).map_err(|err| BuildError::invalid(err.to_string()))?;
+    }
     let link = simple_link(def, &opts.server, opts.port, &opts.tls, ctx)?;
-    let auth = (!opts.username.is_empty() && !opts.password.is_empty())
-        .then(|| (opts.username.clone(), opts.password.clone()));
+    let auth = (!opts.username.is_empty()).then(|| (opts.username.clone(), opts.password.clone()));
     Ok(Arc::new(HttpProxy {
         info: info_for(def, OutboundKind::Http, &opts.server, opts.port, false),
         link,
@@ -254,5 +316,153 @@ mod tests {
     #[test]
     fn ipv6_targets_are_bracketed() {
         assert_eq!(Address::new("::1", 80).to_string(), "[::1]:80");
+    }
+
+    #[tokio::test]
+    async fn connect_matches_headers_case_insensitively_and_allows_empty_password() {
+        let (mut near, task) = serve("200 Connection established").await;
+        let extra = vec![
+            ("user-agent".to_string(), "custom-ua".to_string()),
+            ("proxy-connection".to_string(), "close".to_string()),
+            ("proxy-authorization".to_string(), "Basic stale".to_string()),
+            ("x-tag".to_string(), "1".to_string()),
+            ("X-Tag".to_string(), "2".to_string()),
+        ];
+        connect_handshake(
+            &mut near,
+            &Address::new("example.com", 443),
+            Some(("alice", "")),
+            &extra,
+        )
+        .await
+        .unwrap();
+        let request = task.await.unwrap();
+        let lower = request.to_ascii_lowercase();
+        assert_eq!(lower.matches("\r\nuser-agent:").count(), 1, "{request}");
+        assert_eq!(
+            lower.matches("\r\nproxy-connection:").count(),
+            1,
+            "{request}"
+        );
+        assert_eq!(
+            lower.matches("\r\nproxy-authorization:").count(),
+            1,
+            "{request}"
+        );
+        assert_eq!(lower.matches("\r\nx-tag:").count(), 1, "{request}");
+        assert!(request.contains("User-Agent: custom-ua\r\n"), "{request}");
+        assert!(request.contains("Proxy-Connection: close\r\n"), "{request}");
+        assert!(request.contains("x-tag: 2\r\n"), "{request}");
+        assert!(
+            request.contains("Proxy-Authorization: Basic YWxpY2U6\r\n"),
+            "{request}"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_crlf_in_authority_headers_and_credentials() {
+        let (mut near, _far) = duplex(1024);
+        let bad_target = Address::new("example.com\r\nX-Injected: 1", 443);
+        assert_eq!(
+            connect_handshake(&mut near, &bad_target, None, &[])
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        for extra in [
+            vec![("X-Bad\r\n".to_string(), "1".to_string())],
+            vec![("X-Ok".to_string(), "1\r\nX-Evil: 2".to_string())],
+        ] {
+            assert_eq!(
+                connect_handshake(&mut near, &Address::new("example.com", 443), None, &extra)
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        for auth in [("u\r\n", "p"), ("u", "p\n")] {
+            assert_eq!(
+                connect_handshake(
+                    &mut near,
+                    &Address::new("example.com", 443),
+                    Some(auth),
+                    &[],
+                )
+                .await
+                .unwrap_err()
+                .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn build_allows_non_empty_username_with_empty_password_and_rejects_crlf() {
+        use concord_config::proxy::ProxyKind;
+        use concord_config::{Capabilities, ProxyParse, parse_proxy};
+        use concord_tls::TrustStore;
+        use serde_json::json;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).await.unwrap();
+                head.push(byte[0]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await
+                .unwrap();
+            String::from_utf8(head).unwrap()
+        });
+
+        let raw = json!({
+            "name": "hp",
+            "type": "http",
+            "server": "127.0.0.1",
+            "port": port,
+            "username": "alice",
+            "password": "",
+        });
+        let ProxyParse::Ok(def) =
+            parse_proxy(raw.as_object().unwrap(), &Capabilities::full()).unwrap()
+        else {
+            panic!("quarantined");
+        };
+        let ProxyKind::Http(opts) = &def.kind else {
+            unreachable!()
+        };
+        let ctx = BuildCtx::new(
+            TrustStore::new(b"", Vec::new()),
+            crate::testing::test_tasks(),
+        );
+        let node = build(&def, opts, &ctx).unwrap();
+        let env = crate::testing::test_env();
+        let cx = DialCx::new(&env, concord_common::Initiator::Direct, None);
+        let _stream = node
+            .connect(&cx, &Address::new("example.com", 443))
+            .await
+            .unwrap();
+        let request = server.await.unwrap();
+        assert!(
+            request.contains("Proxy-Authorization: Basic YWxpY2U6\r\n"),
+            "{request}"
+        );
+
+        let mut bad_user = opts.clone();
+        bad_user.username = "alice\r\n".into();
+        assert!(build(&def, &bad_user, &ctx).is_err());
+
+        let mut bad_header = opts.clone();
+        bad_header
+            .headers
+            .insert("X-Test".into(), "ok\r\nEvil: 1".into());
+        assert!(build(&def, &bad_header, &ctx).is_err());
     }
 }

@@ -1,7 +1,6 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use concord_common::{
@@ -124,14 +123,13 @@ impl Outbound for Socks5 {
         if relay.ip().is_unspecified() {
             relay.set_ip(self.server_ip(cx, control.peer_addr()).await?);
         }
-        let closed = Arc::new(AtomicBool::new(false));
-        let flag = closed.clone();
-        let task = self.link.tasks().spawn(async move {
-            let mut sink = [0u8; 256];
-            while matches!(control.read(&mut sink).await, Ok(n) if n > 0) {}
-            flag.store(true, Ordering::Relaxed);
+        let watch = Watch::start(|close| {
+            self.link.tasks().spawn(async move {
+                let mut sink = [0u8; 256];
+                while matches!(control.read(&mut sink).await, Ok(n) if n > 0) {}
+                close();
+            })
         });
-        let watch = Watch::new(closed, task);
         let session = UdpRelay::open(&self.link.egress, cx, relay, Socks5Udp, Some(watch)).await?;
         Ok(Arc::new(session))
     }
@@ -568,5 +566,47 @@ mod tests {
         })
         .await
         .expect("socks5 handshake over gun timed out");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "loopback SOCKS5 relay test")]
+    async fn control_eof_wakes_a_parked_udp_receiver() {
+        let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let relay_addr = relay.local_addr().unwrap();
+        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut control, _) = listener.accept().await.unwrap();
+            let mut greeting = [0u8; 3];
+            control.read_exact(&mut greeting).await.unwrap();
+            control.write_all(&[5, 0]).await.unwrap();
+            let mut request = [0u8; 10];
+            control.read_exact(&mut request).await.unwrap();
+            let relay_port = relay_addr.port().to_be_bytes();
+            let reply = [5, 0, 0, 1, 127, 0, 0, 1, relay_port[0], relay_port[1]];
+            control.write_all(&reply).await.unwrap();
+            let _ = drop_rx.await;
+            drop(control);
+        });
+
+        let node = outbound(&serde_json::json!({
+            "name": "s", "type": "socks5", "server": "127.0.0.1", "port": port, "udp": true,
+        }));
+        let env = test_env();
+        let cx = DialCx::new(&env, Initiator::Direct, None);
+        let session = node
+            .associate(&cx, &Address::new("203.0.113.9", 53))
+            .await
+            .unwrap();
+
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(biased; concord_common::recv_packet(&*session), async {
+                drop_tx.send(()).unwrap();
+            })
+        })
+        .await
+        .expect("UDP receiver stayed parked after SOCKS5 control EOF");
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::BrokenPipe);
     }
 }

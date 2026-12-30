@@ -1,27 +1,83 @@
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll, ready};
+use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll, Waker, ready};
 
 use concord_common::waiters::Ticket;
 use concord_common::{Address, Datagram, DialCx, PacketBuf, PacketSession};
 use concord_platform::{SplitDatagram, UDP_BATCH, UdpBatch};
+use futures_util::task::AtomicWaker;
 use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 
 use super::{Encoder, Opener};
 use crate::node::Egress;
+use crate::util::lock;
+
+struct CloseSignal {
+    closed: AtomicBool,
+    recv_waker: AtomicWaker,
+    carrier: Mutex<Option<Weak<dyn PacketSession>>>,
+}
+
+impl CloseSignal {
+    fn new() -> Arc<Self> {
+        Arc::new(CloseSignal {
+            closed: AtomicBool::new(false),
+            recv_waker: AtomicWaker::new(),
+            carrier: Mutex::new(None),
+        })
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn attach_session(&self, session: &Arc<dyn PacketSession>) {
+        let already_closed = {
+            let mut slot = lock(&self.carrier);
+            if self.closed.load(Ordering::Acquire) {
+                true
+            } else {
+                *slot = Some(Arc::downgrade(session));
+                false
+            }
+        };
+        if already_closed {
+            session.close();
+        }
+    }
+
+    fn register_recv(&self, waker: &Waker) {
+        self.recv_waker.register(waker);
+    }
+
+    fn close(&self) {
+        let session = {
+            let mut slot = lock(&self.carrier);
+            self.closed.store(true, Ordering::Release);
+            slot.take().and_then(|weak| weak.upgrade())
+        };
+        if let Some(session) = session {
+            session.close();
+        }
+        self.recv_waker.wake();
+    }
+}
 
 pub(crate) struct Watch {
-    pub(crate) closed: Arc<AtomicBool>,
+    signal: Arc<CloseSignal>,
     task: JoinHandle<()>,
 }
 
 impl Watch {
-    pub(crate) fn new(closed: Arc<AtomicBool>, task: JoinHandle<()>) -> Self {
-        Watch { closed, task }
+    pub(crate) fn start(spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> JoinHandle<()>) -> Self {
+        let signal = CloseSignal::new();
+        let closer = Arc::clone(&signal);
+        let task = spawn(Box::new(move || closer.close()));
+        Watch { signal, task }
     }
 }
 
@@ -43,8 +99,8 @@ pub(crate) struct UdpRelay<C> {
     relay: SocketAddr,
     relay_addr: Address,
     codec: C,
-    closed: Arc<AtomicBool>,
-    _watch: Option<Watch>,
+    signal: Arc<CloseSignal>,
+    watch: Option<Watch>,
 }
 
 impl<C: Encoder + Opener> UdpRelay<C> {
@@ -69,15 +125,19 @@ impl<C: Encoder + Opener> UdpRelay<C> {
     }
 
     fn with_carrier(carrier: Carrier, relay: SocketAddr, codec: C, watch: Option<Watch>) -> Self {
+        let signal = watch
+            .as_ref()
+            .map_or_else(CloseSignal::new, |w| Arc::clone(&w.signal));
+        if let Carrier::Session(session) = &carrier {
+            signal.attach_session(session);
+        }
         UdpRelay {
             carrier,
             relay,
             relay_addr: Address::Socket(relay),
             codec,
-            closed: watch
-                .as_ref()
-                .map_or_else(|| Arc::new(AtomicBool::new(false)), |w| w.closed.clone()),
-            _watch: watch,
+            signal,
+            watch,
         }
     }
 
@@ -154,7 +214,7 @@ impl<C: Encoder + Opener> PacketSession for UdpRelay<C> {
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {
-        if self.closed.load(Ordering::Relaxed) {
+        if self.signal.is_closed() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         let below = match &self.carrier {
@@ -174,7 +234,11 @@ impl<C: Encoder + Opener> PacketSession for UdpRelay<C> {
 
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>> {
         loop {
-            if self.closed.load(Ordering::Relaxed) {
+            if self.signal.is_closed() {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            self.signal.register_recv(cx.waker());
+            if self.signal.is_closed() {
                 return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
             }
             match &self.carrier {
@@ -199,9 +263,9 @@ impl<C: Encoder + Opener> PacketSession for UdpRelay<C> {
     }
 
     fn close(&self) {
-        self.closed.store(true, Ordering::Relaxed);
-        if let Carrier::Session(session) = &self.carrier {
-            session.close();
+        self.signal.close();
+        if let Some(watch) = &self.watch {
+            watch.task.abort();
         }
     }
 
@@ -214,7 +278,7 @@ impl<C: Encoder + Opener> PacketSession for UdpRelay<C> {
         cx: &mut Context<'_>,
         batch: &[Datagram<'_>],
     ) -> Poll<io::Result<usize>> {
-        if self.closed.load(Ordering::Relaxed) {
+        if self.signal.is_closed() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         let Carrier::Socket(socket, gso) = &self.carrier else {
@@ -232,13 +296,11 @@ impl<C: Encoder + Opener> PacketSession for UdpRelay<C> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
     use std::sync::atomic::AtomicU8;
-    use std::task::Waker;
+    use std::time::Duration;
 
     use super::*;
-    use crate::util::lock;
-    use concord_common::PacketSessionExt as _;
+    use concord_common::{PacketSessionExt as _, recv_packet};
 
     /// Frames with one byte, and reports the room it is given.
     struct Marked(usize);
@@ -263,6 +325,7 @@ mod tests {
     #[derive(Default)]
     struct Gate {
         blocked: AtomicBool,
+        closed: AtomicBool,
         sent: Mutex<Vec<Vec<u8>>>,
     }
 
@@ -287,6 +350,10 @@ mod tests {
             _buf: &mut PacketBuf,
         ) -> Poll<io::Result<Address>> {
             Poll::Pending
+        }
+
+        fn close(&self) {
+            self.closed.store(true, Ordering::Release);
         }
     }
 
@@ -627,5 +694,56 @@ mod tests {
         let dst = Address::new("example.com", 53);
         assert!(outer.poll_send_with(cx, None, &mut packet, &dst).is_ready());
         assert_eq!(lock(&gate.sent)[0].len(), payload.len() + 2);
+    }
+
+    #[tokio::test]
+    async fn watch_close_wakes_parked_receiver_and_closes_carrier_session() {
+        let gate = Arc::new(Gate::default());
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let watch = Watch::start(|close| {
+            tokio::spawn(async move {
+                let _ = rx.await;
+                close();
+            })
+        });
+        let relay = UdpRelay::with_carrier(
+            Carrier::Session(gate.clone()),
+            SocketAddr::from(([127, 0, 0, 1], 1)),
+            Marked(1),
+            Some(watch),
+        );
+
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(biased; recv_packet(&relay), async {
+                tx.send(()).unwrap();
+            })
+        })
+        .await
+        .expect("parked receiver was not woken when watch closed");
+
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::BrokenPipe);
+        assert!(gate.closed.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "a loopback socket")]
+    async fn close_wakes_parked_socket_receiver() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay = UdpRelay::with_carrier(
+            Carrier::Socket(socket, UdpBatch::default()),
+            SocketAddr::from(([127, 0, 0, 1], 1)),
+            Marked(1),
+            None,
+        );
+
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(biased; recv_packet(&relay), async {
+                relay.close();
+            })
+        })
+        .await
+        .expect("parked socket receiver was not woken by close");
+
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::BrokenPipe);
     }
 }

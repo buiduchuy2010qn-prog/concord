@@ -206,25 +206,77 @@ impl Reactor {
             }
             return Ok(false);
         }
-        for (token, entry) in &mut state.entries {
-            let Some(ready) = entry.ready.upgrade() else {
-                continue;
-            };
-            let fd = entry.source.as_raw_fd();
-            if local {
-                self.inner.registry.register(
+        if local {
+            let mut registered = Vec::with_capacity(state.entries.len());
+            for (&token, entry) in &state.entries {
+                if entry.local || entry.ready.upgrade().is_none() {
+                    continue;
+                }
+                let fd = entry.source.as_raw_fd();
+                if let Err(error) = self.inner.registry.register(
                     &mut SourceFd(&fd),
-                    Token(*token),
+                    Token(token),
                     interest(entry.read_only),
-                )?;
-                entry.local = true;
-                ready.set_native(None);
-            } else {
-                // Register the new observer before removing the old one, so an edge between
-                // the two cannot be lost. The driver re-polls to install its native waiters.
+                ) {
+                    for prev_token in registered {
+                        if let Some(prev) = state.entries.get(&prev_token) {
+                            let prev_fd = prev.source.as_raw_fd();
+                            let _ = self.inner.registry.deregister(&mut SourceFd(&prev_fd));
+                        }
+                    }
+                    return Err(error);
+                }
+                registered.push(token);
+            }
+            for token in registered {
+                if let Some(entry) = state.entries.get_mut(&token) {
+                    entry.local = true;
+                    if let Some(ready) = entry.ready.upgrade() {
+                        ready.set_native(None);
+                    }
+                }
+            }
+        } else {
+            // Register every new observer before removing any old poller entry, so an edge
+            // between the two cannot be lost and any failure leaves existing registrations intact.
+            let mut prepared = Vec::with_capacity(state.entries.len());
+            for (&token, entry) in &state.entries {
+                if !entry.local {
+                    continue;
+                }
+                let Some(ready) = entry.ready.upgrade() else {
+                    continue;
+                };
                 let native = Self::native(&entry.source, entry.read_only)?;
-                self.inner.registry.deregister(&mut SourceFd(&fd))?;
-                entry.local = false;
+                prepared.push((token, ready, native));
+            }
+            let mut deregistered = Vec::with_capacity(prepared.len());
+            for (idx, (token, _, _)) in prepared.iter().enumerate() {
+                let Some(entry) = state.entries.get(token) else {
+                    continue;
+                };
+                let fd = entry.source.as_raw_fd();
+                if let Err(error) = self.inner.registry.deregister(&mut SourceFd(&fd)) {
+                    for prev in deregistered {
+                        if let Some((prev_token, _, _)) = prepared.get(prev)
+                            && let Some(prev_entry) = state.entries.get(prev_token)
+                        {
+                            let prev_fd = prev_entry.source.as_raw_fd();
+                            let _ = self.inner.registry.register(
+                                &mut SourceFd(&prev_fd),
+                                Token(*prev_token),
+                                interest(prev_entry.read_only),
+                            );
+                        }
+                    }
+                    return Err(error);
+                }
+                deregistered.push(idx);
+            }
+            for (token, ready, native) in prepared {
+                if let Some(entry) = state.entries.get_mut(&token) {
+                    entry.local = false;
+                }
                 ready.set_native(Some(native));
             }
         }
@@ -856,5 +908,92 @@ mod tests {
         drop(watch);
 
         assert!(socket.upgrade().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_busy_rolls_back_partial_migration_to_local_poller() {
+        let reactor = Reactor::new().unwrap();
+        let (near1, mut far1) = UnixStream::pair().unwrap();
+        let (near2, _far2) = UnixStream::pair().unwrap();
+        near1.set_nonblocking(true).unwrap();
+        near2.set_nonblocking(true).unwrap();
+        let near1 = Arc::new(near1);
+        let near2 = Arc::new(near2);
+        let ready1 = Arc::new(SocketReady::default());
+        let ready2 = Arc::new(SocketReady::default());
+        let _lease1 = reactor
+            .register(Arc::clone(&near1), Arc::clone(&ready1))
+            .unwrap();
+        let _lease2 = reactor
+            .register(Arc::clone(&near2), Arc::clone(&ready2))
+            .unwrap();
+
+        let fd2 = near2.as_raw_fd();
+        reactor
+            .inner
+            .registry
+            .register(&mut SourceFd(&fd2), Token(usize::MAX), Interest::READABLE)
+            .unwrap();
+
+        assert!(reactor.set_busy(true).is_err());
+        {
+            let state = lock(&reactor.inner.state);
+            assert!(!state.local);
+            assert!(state.entries.values().all(|entry| !entry.local));
+        }
+
+        reactor
+            .inner
+            .registry
+            .deregister(&mut SourceFd(&fd2))
+            .unwrap();
+        far1.write_all(b"native").unwrap();
+        receive(&reactor, &ready1, near1.as_ref(), b"native").await;
+
+        assert!(reactor.set_busy(true).unwrap());
+        far1.write_all(b"local").unwrap();
+        receive(&reactor, &ready1, near1.as_ref(), b"local").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_busy_rolls_back_partial_migration_to_native_observers() {
+        let reactor = Reactor::new().unwrap();
+        assert!(reactor.set_busy(true).unwrap());
+        let (near1, mut far1) = UnixStream::pair().unwrap();
+        let (near2, _far2) = UnixStream::pair().unwrap();
+        near1.set_nonblocking(true).unwrap();
+        near2.set_nonblocking(true).unwrap();
+        let near1 = Arc::new(near1);
+        let near2 = Arc::new(near2);
+        let ready1 = Arc::new(SocketReady::default());
+        let ready2 = Arc::new(SocketReady::default());
+        let _lease1 = reactor
+            .register(Arc::clone(&near1), Arc::clone(&ready1))
+            .unwrap();
+        let lease2 = reactor
+            .register(Arc::clone(&near2), Arc::clone(&ready2))
+            .unwrap();
+
+        let fd2 = near2.as_raw_fd();
+        reactor
+            .inner
+            .registry
+            .deregister(&mut SourceFd(&fd2))
+            .unwrap();
+
+        assert!(reactor.set_busy(false).is_err());
+        {
+            let state = lock(&reactor.inner.state);
+            assert!(state.local);
+            assert!(state.entries.values().all(|entry| entry.local));
+        }
+
+        far1.write_all(b"local").unwrap();
+        receive(&reactor, &ready1, near1.as_ref(), b"local").await;
+
+        drop(lease2);
+        assert!(reactor.set_busy(false).unwrap());
+        far1.write_all(b"native").unwrap();
+        receive(&reactor, &ready1, near1.as_ref(), b"native").await;
     }
 }

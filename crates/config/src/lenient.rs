@@ -451,6 +451,44 @@ impl<'a> Fields<'a> {
         Ok(out)
     }
 
+    pub fn header_map(&mut self, key: &str) -> Result<IndexMap<String, String>> {
+        let mut out: IndexMap<String, String> = IndexMap::new();
+        if let Some(map) = self.object(key)? {
+            for (name, value) in map {
+                if name.is_empty()
+                    || name.bytes().any(|b| {
+                        matches!(b, b'\r' | b'\n' | b':' | b' ' | b'\t') || b.is_ascii_control()
+                    })
+                {
+                    return Err(ConfigError::new(format!(
+                        "'{}': invalid HTTP header name",
+                        self.name(key)
+                    )));
+                }
+                let text = match value {
+                    Value::Array(items) => items.first().and_then(scalar_text),
+                    other => scalar_text(other),
+                }
+                .unwrap_or_default();
+                if text.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+                    return Err(ConfigError::new(format!(
+                        "'{}': invalid HTTP header value",
+                        self.name(key)
+                    )));
+                }
+                if let Some((_, existing)) = out
+                    .iter_mut()
+                    .find(|(existing_name, _)| existing_name.eq_ignore_ascii_case(name))
+                {
+                    *existing = text;
+                } else {
+                    out.insert(name.clone(), text);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn list_map(&mut self, key: &str) -> Result<IndexMap<String, Vec<String>>> {
         let mut out = IndexMap::new();
         if let Some(map) = self.object(key)? {
@@ -600,5 +638,31 @@ mod tests {
         }
         let err = load("\"30.5\"").unwrap_err().to_string();
         assert!(err.contains("h-keep-alive-period"), "{err}");
+    }
+
+    #[test]
+    fn header_map_rejects_crlf_and_folds_case_duplicates() {
+        let valid = json!({
+            "headers": {
+                "User-Agent": "first",
+                "user-agent": "second",
+                "X-Custom": "ok"
+            }
+        });
+        let mut fields = Fields::new(valid.as_object().unwrap(), "proxy", true);
+        let parsed = fields.header_map("headers").unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed.get("User-Agent").map(String::as_str), Some("second"));
+        assert_eq!(parsed.get("X-Custom").map(String::as_str), Some("ok"));
+
+        for bad in [
+            json!({"headers": {"X-Bad\r\n": "1"}}),
+            json!({"headers": {"X-Bad:Name": "1"}}),
+            json!({"headers": {"X-Ok": "val\r\nInjected: 1"}}),
+            json!({"headers": {"X-Ok": "val\nInjected: 1"}}),
+        ] {
+            let mut fields = Fields::new(bad.as_object().unwrap(), "proxy", true);
+            assert!(fields.header_map("headers").is_err(), "{bad}");
+        }
     }
 }

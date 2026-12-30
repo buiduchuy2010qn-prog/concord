@@ -8,6 +8,7 @@ use std::task::{Context, Poll};
 use bytes::Bytes;
 use concord_common::{Address, PacketBuf, PacketSession, Stream, Tasks};
 use concord_quic::{DatagramHub, QuicStream};
+use futures_util::task::AtomicWaker;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
@@ -177,6 +178,7 @@ pub(crate) struct ShadowPackets {
     jobs: mpsc::Sender<Job>,
     over_stream: bool,
     closed: Arc<AtomicBool>,
+    recv_waker: AtomicWaker,
     tasks: [JoinHandle<()>; 2],
     _hold: Arc<dyn Send + Sync>,
 }
@@ -245,6 +247,7 @@ impl ShadowPackets {
             jobs,
             over_stream,
             closed,
+            recv_waker: AtomicWaker::new(),
             tasks: [reader, writer],
             _hold: hold,
         }
@@ -275,8 +278,10 @@ impl ShadowPackets {
     }
 
     fn release(&self) {
-        let ids: HashSet<u16> = lock(&self.sends).values().copied().collect();
-        self.shared.release(&ids);
+        let ids: HashSet<u16> = lock(&self.sends).drain().map(|(_, id)| id).collect();
+        if !ids.is_empty() {
+            self.shared.release(&ids);
+        }
     }
 }
 
@@ -343,30 +348,108 @@ impl PacketSession for ShadowPackets {
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>> {
-        match lock(&self.incoming).poll_recv(cx) {
+        let mut incoming = lock(&self.incoming);
+        match incoming.poll_recv(cx) {
             Poll::Ready(Some((from, data))) => {
                 buf.extend_from_slice(&data);
                 Poll::Ready(Ok(from))
             }
             Poll::Ready(None) => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                self.recv_waker.register(cx.waker());
+                if self.closed.load(Ordering::Acquire) {
+                    match incoming.poll_recv(cx) {
+                        Poll::Ready(Some((from, data))) => {
+                            buf.extend_from_slice(&data);
+                            Poll::Ready(Ok(from))
+                        }
+                        Poll::Ready(None) | Poll::Pending => {
+                            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+                        }
+                    }
+                } else {
+                    Poll::Pending
+                }
+            }
         }
     }
 
     fn close(&self) {
-        self.closed.store(true, Ordering::Relaxed);
+        self.closed.store(true, Ordering::Release);
+        for task in &self.tasks {
+            task.abort();
+        }
+        lock(&self.incoming).close();
+        self.release();
+        if let Some(inbox) = self.inbox.upgrade() {
+            let ids = std::mem::take(&mut *lock(&self.recv_ids));
+            if !ids.is_empty() {
+                self.shared.forget(&ids, &inbox);
+            }
+        }
+        self.recv_waker.wake();
     }
 }
 
 impl Drop for ShadowPackets {
     fn drop(&mut self) {
-        self.closed.store(true, Ordering::Relaxed);
-        for task in &self.tasks {
-            task.abort();
-        }
-        self.release();
-        if let Some(inbox) = self.inbox.upgrade() {
-            self.shared.forget(&lock(&self.recv_ids), &inbox);
-        }
+        self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use concord_common::{recv_packet, send_packet};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn close_wakes_parked_receiver_aborts_tasks_and_releases_ids_once() {
+        let (client, _server, _client_ep, _server_ep) =
+            crate::tuic::udp::test_quic_pair(|_| {}).await;
+        let (send, recv) = client.open_bi().await.unwrap();
+        let control = QuicStream::new(send, recv, Box::new(()));
+        let tracked = crate::testing::Tracked::new();
+        let shared = Arc::new(Shared::default());
+        let session = Arc::new(ShadowPackets::new(
+            client,
+            shared.clone(),
+            control,
+            false,
+            Arc::new(()),
+            &tracked.tasks,
+        ));
+
+        let dst = Address::new("203.0.113.9", 53);
+        let id = session.id_for(&dst).unwrap();
+        assert!(lock(&shared.send).active.contains(&id));
+
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(biased; recv_packet(&*session), async {
+                session.close();
+            })
+        })
+        .await
+        .expect("ShadowPackets::close did not wake parked receiver");
+
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::BrokenPipe);
+        assert!(tracked.ended_within(Duration::from_secs(2)).await);
+        assert!(!lock(&shared.send).active.contains(&id));
+
+        let mut pkt = PacketBuf::from_slice(b"after-close");
+        assert_eq!(
+            send_packet(&*session, &mut pkt, &dst)
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+
+        // Dropping after close must not release an id re-allocated by another association.
+        lock(&shared.send).active.insert(id);
+        drop(session);
+        assert!(lock(&shared.send).active.contains(&id));
     }
 }
