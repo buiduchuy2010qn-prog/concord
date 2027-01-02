@@ -1,3 +1,34 @@
+<div align="center">
+
+# 🦀 Concord (Modified Fork)
+
+**High-performance Rust Clash proxy core powering [`buiduchuy2010qn-prog/FlClash`](https://github.com/buiduchuy2010qn-prog/FlClash) — with rootless Anti-DPI, secondary Tether TUN &amp; 4G/5G hardening.**
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Core-Rust-EA580C?style=flat-square&logo=rust&logoColor=white" alt="Rust Core" />
+  <a href="https://github.com/buiduchuy2010qn-prog/FlClash"><img src="https://img.shields.io/badge/Powers-FlClash_Fork-3B82F6?style=flat-square" alt="Powers FlClash" /></a>
+  <img src="https://img.shields.io/badge/Platforms-Android_%C2%B7_Win_%C2%B7_Linux_%C2%B7_macOS-0F766E?style=flat-square" alt="Cross-platform" />
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-2563EB?style=flat-square" alt="GPL-3.0-or-later" /></a>
+  <a href="https://github.com/concord-net/concord"><img src="https://img.shields.io/badge/Upstream-concord--net%2Fconcord-1E293B?style=flat-square&logo=github&logoColor=white" alt="Upstream" /></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/buiduchuy2010qn-prog/FlClash">🚀 FlClash App</a> ·
+  <a href="#highlights">✨ Highlights</a> ·
+  <a href="#performance">⚡ Benchmarks</a> ·
+  <a href="#build-and-run">🛠️ Build &amp; Run</a> ·
+  <a href="./SECURITY.md">🛡️ Security</a> ·
+  <a href="./THIRD_PARTY_NOTICES.md">📜 Third-Party Notices</a>
+</p>
+
+</div>
+
+> [!NOTE]
+> **Fork &amp; Attribution Notice (GNU GPL-3.0-or-later):**
+> This repository is an independent modified fork of **[concord-net/concord](https://github.com/concord-net/concord)** maintained by **Bùi Đức Huy (`@buiduchuy2010qn-prog`)** as the embedded Rust proxy core for **[buiduchuy2010qn-prog/FlClash](https://github.com/buiduchuy2010qn-prog/FlClash)**. Key fork additions include a dedicated secondary Tether TUN interface for VPN Wi-Fi Hotspot sharing, rootless anti-DPI (Decoy SNI, TLS ClientHello fragmentation, raw TCP split), and 4G/5G keep-alive &amp; DNS hardening. All upstream copyrights and third-party notices remain intact in [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+---
+
 # Concord
 
 Concord is a proxy core written in Rust. It reads Clash profiles, routes connections by rules through proxy groups to
@@ -87,3 +118,4 @@ through the JSON-RPC API. [FlClash](https://github.com/chen08209/FlClash) is bui
 
 GPL-3.0-or-later; see [LICENSE](LICENSE). Code and designs taken from other projects are listed in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
